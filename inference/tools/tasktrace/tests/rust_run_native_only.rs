@@ -17,7 +17,8 @@ fn available_cpu() -> u32 {
     let result =
         unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
     assert_eq!(result, 0, "read test-process CPU affinity");
-    (0..libc::CPU_SETSIZE as usize)
+    // Not libc::CPU_SETSIZE: the libc crate sets it to 128 for musl.
+    (0..8 * std::mem::size_of::<libc::cpu_set_t>())
         .find(|cpu| unsafe { libc::CPU_ISSET(*cpu, &set) })
         .map(|cpu| cpu as u32)
         .expect("test process has at least one allowed CPU")

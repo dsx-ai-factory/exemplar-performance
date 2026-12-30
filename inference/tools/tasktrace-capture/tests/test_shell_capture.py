@@ -13,6 +13,8 @@ from tasktrace_capture.shell_capture import (
     COMMAND_ENV_NAME,
     MINI_SWE_TRACE_CLASS,
     MINI_SWE_TRACE_MODULE_FILE,
+    RUNTIME_IMAGE_NAME,
+    TASK_IMAGE_NAME,
     TRACE_EVENTS_NAME,
     TRACE_PERFETTO_NAME,
     TRACE_PRIOR_BASH_ENV,
@@ -590,6 +592,49 @@ def test_trace_header_records_command_env(tmp_path):
     header = next(row for row in map(json.loads, output.read_text().splitlines()) if row["record_type"] == "trace")
 
     assert header["environment"]["command_env"] == {"LC_CTYPE": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+    assert "runtime_image" not in header["environment"]
+    assert "task_image" not in header["environment"]
+
+
+def test_trace_header_records_the_task_image_and_platform(tmp_path):
+    """Replay and catalogs need the exact image the task container started from and its platform."""
+    agent_dir = tmp_path / "job" / "trial" / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / TRACE_EVENTS_NAME).write_text("")
+    image = f"org/task@sha256:{'a' * 64}"
+    (agent_dir.parent / TASK_IMAGE_NAME).write_text(json.dumps({"image": image, "platform": "linux/arm64"}))
+
+    output = finalize_trajectories(tmp_path / "job")[0]
+    header = next(row for row in map(json.loads, output.read_text().splitlines()) if row["record_type"] == "trace")
+
+    assert header["environment"]["task_image"] == {"image": image, "platform": "linux/arm64"}
+    assert "image" not in header["environment"]
+
+
+def test_trace_header_drops_openshell_variables_and_records_runtime_image(tmp_path):
+    """Replay elsewhere must not inherit OpenShell's CA paths, and must learn which image capture ran on."""
+    agent_dir = tmp_path / "job" / "trial" / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / TRACE_EVENTS_NAME).write_text("")
+    (agent_dir / COMMAND_ENV_NAME).write_text(
+        json.dumps(
+            {
+                "HOME": "/sandbox",
+                "OPENSHELL_SANDBOX": "1",
+                "SSL_CERT_FILE": "/run/openshell-supervisor-ca/material/ca-bundle.crt",
+                "NODE_EXTRA_CA_CERTS": "/run/openshell-supervisor-ca/material/ca.crt",
+                "UV_EXCLUDE_NEWER": "2026-10-12T00:00:00Z",
+            }
+        )
+    )
+    image = {"runtime": "openshell", "image": "tasktrace-capture-openshell/t:abc", "base_image": "org/t:1"}
+    (agent_dir.parent / RUNTIME_IMAGE_NAME).write_text(json.dumps(image))
+
+    output = finalize_trajectories(tmp_path / "job")[0]
+    header = next(row for row in map(json.loads, output.read_text().splitlines()) if row["record_type"] == "trace")
+
+    assert header["environment"]["command_env"] == {"HOME": "/sandbox", "UV_EXCLUDE_NEWER": "2026-10-12T00:00:00Z"}
+    assert header["environment"]["runtime_image"] == image
 
 
 def test_perfetto_llm_slice_exposes_tool_call_only_response_details(tmp_path):

@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Illustrative schema-v2 contract example; not a generated benchmark artifact.
+
+schema_version: 2
+execution_target: slurm
+
+run:
+  id: "845103"
+  experiment_id: null
+  submitted_at: "2026-11-12T10:00:00.123456Z"
+  user: alice
+  launcher_type: megatron_bridge
+  gpu_type: gb200
+  scale: 16
+  profile_enabled: false
+  llmb_install: /shared/alice/llmb-install
+  llmb_repo: /shared/alice/src/llm-benchmarking-collection
+  env_overrides:
+    NCCL_DEBUG: WARN
+  mbridge_args: []
+
+workload:
+  type: pretrain
+  framework: megatron_bridge
+  # Existing image-reference-derived value, not a verified package version.
+  fw_version: "25.07"
+  llmb_version: "26.10.02"
+  model:
+    name: llama3.1
+    size: 8b
+    overrides: {}
+  dtype: bf16
+  synthetic_dataset: true
+  proxy: false
+  strong_scaling: false
+
+cluster:
+  name: example-slurm-cluster
+  nvl_domain: 72
+  # Node counts exposed by topology, not this run's allocation.
+  nvl_block_sizes: [18]
+
+slurm:
+  job_id: "845103"
+  # Configured targets; not scheduler-observed final accounting data.
+  account: benchmarking
+  gpu_partition: gpu
+  cpu_partition: cpu
+
+containers:
+  # Recipe-declared references; launch.sh may choose a different runtime image.
+  images:
+    - "nvcr.io#nvidia/nemo:25.07"

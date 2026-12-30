@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Kubernetes equivalent of download_ckpt.sh: converts meta-llama/Llama-2-70b-hf into the
+# Megatron-Bridge checkpoint that launch.sh loads, writing it to the workdir PVC at
+# checkpoints/llama2_70b (seen as /nemo_run/checkpoints/llama2_70b by the training pods).
+# Replace the <...> placeholders, then: kubectl apply -f k8s_convert_checkpoint.yaml
+# The conversion runs on CPU (one GPU is requested only so the driver libraries are mounted) and needs about 300 GiB of memory, about 140 GiB free on the PVC,
+# and about 150 GiB of node-local ephemeral storage for the Hugging Face download.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: llama2-70b-convert-checkpoint
+  namespace: <NAMESPACE>
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      # Uncomment if your cluster needs registry credentials to pull the image.
+      # imagePullSecrets:
+      # - name: <IMAGE_PULL_SECRET>
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: convert
+        image: nvcr.io/nvidia/nemo:26.08.01
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          OUT=/nemo_run/checkpoints/llama2_70b
+          if [[ -f $OUT/.conversion_done ]]; then echo "Checkpoint already present at $OUT"; exit 0; fi
+          mkdir -p "$OUT" "$HF_HOME"
+          git clone --filter=blob:none https://github.com/NVIDIA-NeMo/Megatron-Bridge.git /tmp/Megatron-Bridge
+          cd /tmp/Megatron-Bridge
+          git checkout --quiet acd815328f9f6100020b32732d2996fe1408cd45
+          export PYTHONPATH=/tmp/Megatron-Bridge/src${PYTHONPATH:+:$PYTHONPATH}
+          python3 scripts/conversion/run_conversion.py import \
+            --device cpu \
+            --hf-model meta-llama/Llama-2-70b-hf \
+            --megatron-path "$OUT" \
+            --torch-dtype bfloat16
+          touch "$OUT/.conversion_done"
+          echo "Checkpoint conversion completed!"
+        env:
+        - name: HF_HOME
+          value: /hf_cache
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: <HF_TOKEN_SECRET>, key: <HF_TOKEN_SECRET_KEY>}
+        - name: OPENBLAS_NUM_THREADS
+          value: "1"
+        resources:
+          requests: {cpu: "32", memory: 300Gi, ephemeral-storage: 200Gi, nvidia.com/gpu: 1}
+          limits: {memory: 400Gi, ephemeral-storage: 300Gi, nvidia.com/gpu: 1}
+        volumeMounts:
+        - {name: workdir, mountPath: /nemo_run}
+        - {name: hf-cache, mountPath: /hf_cache}
+      volumes:
+      - name: workdir
+        persistentVolumeClaim: {claimName: <WORKDIR_PVC>}
+      - name: hf-cache
+        emptyDir: {sizeLimit: 300Gi}

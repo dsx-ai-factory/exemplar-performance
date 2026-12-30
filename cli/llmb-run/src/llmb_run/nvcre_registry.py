@@ -51,7 +51,7 @@ def workloadrun_name_for(local_dir: str | None) -> str | None:
         if not isinstance(entry, dict):
             continue
         job_dir = entry.get('job_dir')
-        if not job_dir or not entry.get('workloadrun_name'):
+        if not isinstance(job_dir, str) or not job_dir or not entry.get('workloadrun_name'):
             continue
         job_dir = Path(job_dir)
         # The task directory itself, or a directory inside it.

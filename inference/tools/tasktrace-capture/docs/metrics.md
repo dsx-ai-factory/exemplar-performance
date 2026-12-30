@@ -81,7 +81,7 @@ TaskTrace-capture records a five-second idle baseline before the sweep and captu
 | System: InfiniBand | `system_info.infiniband[].fw_ver` / `board_id`                      | Firmware and board identifiers.                                                                                                                 |
 | System: InfiniBand | `system_info.infiniband[].transport` / `node_guid`                  | Transport and node GUID.                                                                                                                        |
 | System: Other      | `system_info.virtualization`                                        | `bare-metal` or the detected hypervisor type.                                                                                                   |
-| System: Other      | `system_info.versions.<runtime>` / `system_info.versions.harbor`    | Selected container-runtime and Harbor versions.                                                                                                 |
+| System: Other      | `system_info.versions.<runtime>` / `system_info.versions.harbor`    | Selected container-runtime and Harbor versions; OpenShell also records `openshell_gateway` and `docker`.                                        |
 | System: Other      | `system_info.kernel_cmdline`                                        | Kernel boot parameters, including available frequency, IOMMU, and huge-page settings.                                                           |
 
 System-information fields are collected on a best-effort basis and may be absent when the required operating-system command or hardware is unavailable.
@@ -96,12 +96,14 @@ During a sweep, the default host monitor records a sample every 0.5 seconds:
 | `cpu_total`                          | Host CPU utilization across all logical cores.                                                                               |
 | `cores_active`                       | Number of logical cores above the 3% utilization threshold.                                                                  |
 | `n_cores`                            | Number of logical cores visible to the monitor.                                                                              |
-| `n_containers`                       | Running containers detected for the selected runtime.                                                                        |
+| `n_containers`                       | Running containers detected for the selected runtime, or `null` when unknown (see the OpenShell note below).                 |
 | `n_procs`                            | Workload processes detected by the host process collector; primarily meaningful for local container runtimes such as Enroot. |
 | `proc_cats`                          | Counts of workload processes by category, including Python, Git, shell, compiler, curl, package manager, and Node.           |
 | `disk_read_mb_s` / `disk_write_mb_s` | Host disk throughput during the sample interval.                                                                             |
 
 **These are host-level samples.** On a shared node, unrelated processes and disk activity can affect the values. Use isolated nodes or controlled allocations when comparing systems.
+
+With `--runtime openshell`, `n_containers` is the number of this invocation's sandboxes that are ready. It is refreshed about every 5 seconds, so it can lag sandbox creation and deletion by a few seconds, and it is `null` until the first count completes or when a count fails. `n_procs` and `proc_cats` do not include processes inside OpenShell sandboxes.
 
 ## How metrics are calculated
 
@@ -111,7 +113,7 @@ A Harbor run includes environment setup, agent initialization, verification, and
 
 1. Read `agent_execution.started_at` and `agent_execution.finished_at` from trial `result.json` files, derive the elapsed span from the earliest agent start to the latest agent finish, and use that span to select the highest-CPU sliding window.
 2. If trial timing cannot produce a usable window, select samples where workload processes were detected by the host process collector.
-3. If process detection is unavailable, select samples where containers were detected.
+3. If process detection is unavailable, select samples where containers were detected or the container count is `null` (unknown).
 4. As a last resort, use all samples.
 
 The CPU and disk summary fields in `report.json` are calculated from the selected samples.

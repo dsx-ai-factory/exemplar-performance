@@ -24,6 +24,16 @@ general:
 # declaring any images for llmb to pre-pull.
 container: {}
 
+# The gated dataset: llmb-install needs HF_TOKEN with access to it.
+downloads:
+  huggingface:
+    repos:
+      - repo_id: 'nv-camilom/agentic_coding'
+        revision: '52a9b2e46b68481ac31f72538c9460117a65d67e'
+        repo_type: dataset
+        target: workload
+        name: 'dataset'
+
 setup:
   # llmb-install creates the workload venv with uv (cli/llmb-install/README.md).
   # install_srtslurm.sh `uv pip install -e`s srtctl into it (editable
@@ -75,9 +85,9 @@ setup:
       cmd: './install_model.sh'
       job_type: local
 
-    # 5. Fetch the agentic_coding dataset from HF into
+    # 5. Unpack the downloaded agentic_coding.zip into
     #    $LLMB_WORKLOAD/dataset/agentic_coding (mounted to /dataset at run time
-    #    by config_template.yaml). Requires HF_TOKEN + dataset access.
+    #    by config_template.yaml).
     - name: download_dataset
       cmd: './download_dataset.sh'
       job_type: local

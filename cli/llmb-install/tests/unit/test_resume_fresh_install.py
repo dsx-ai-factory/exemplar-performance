@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for resume and fresh install bug fix."""
@@ -284,6 +284,7 @@ _SETUP_PATCHES = [
         'save_install_state',
         'create_llmb_run_symlink',
         'setup_compute_uv_binaries',
+        'setup_compute_managed_python',
         'get_required_images',
         'fetch_container_images',
         'download_huggingface_files_for_workloads',

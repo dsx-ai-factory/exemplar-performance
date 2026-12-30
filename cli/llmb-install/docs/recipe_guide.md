@@ -484,21 +484,18 @@ Recipe requirements:
 Launch scripts should treat values passed through `llmb-run submit --env KEY=value` or a YAML task spec `env:` block as explicit container-launch overrides.
 
 - `llmb-run` validates `--env` keys as bash-style environment variable names and exports the corresponding `KEY=value` pairs into the job environment. YAML `env:` entries from `-f` task files receive the same treatment.
-- For `sbatch` and `configured_sbatch` launchers, `llmb-run` also exports `LLMB_CONTAINER_ENV=KEY1,KEY2,...`.
-  Launch scripts that invoke `srun` should pass this through to Pyxis `--container-env`, and may append additional keys if needed.
-- For `nemo` launchers, `llmb-run` appends repeatable `-E KEY=value` flags into `CONFIG_OVERRIDES`.
-  Launch scripts should preserve that variable and may append additional override flags to it if needed.
-- For `megatron_bridge` launchers, keep recipe-generated arguments in `CONFIG_OVERRIDES` and initialize it to an empty string.
-  Append `${LLMB_MBRIDGE_EXTRA_ARGS:-}` as the final expansion in the `setup_experiment.py` command so explicit environment and workload arguments take precedence.
+- For `sbatch` and `configured_sbatch` launchers, `llmb-run` also exports `LLMB_CONTAINER_ENV=KEY1,KEY2,...`. Launch scripts that invoke `srun` should pass this through to Pyxis `--container-env`, and may append additional keys if needed.
+- For `nemo` launchers, `llmb-run` appends repeatable `-E KEY=value` flags into `CONFIG_OVERRIDES`. Launch scripts should preserve that variable and may append additional override flags to it if needed.
+- For `megatron_bridge` launchers, keep recipe-generated arguments in `CONFIG_OVERRIDES` and initialize it to an empty string. Append `${LLMB_MBRIDGE_EXTRA_ARGS:-}` as the final expansion in the `setup_experiment.py` command so explicit environment and workload arguments take precedence.
 
 This contract covers explicit `--env` values and YAML `env:` blocks. Environment variables from cluster config or workload config continue to flow through the normal job environment unless the launch script chooses to add them to its container override mechanism.
 
 Alongside `GPU_TYPE`, every launcher also exports two GPU-platform variables. Recipes whose configuration does not depend on them can ignore them.
 
-- `NVL_DOMAIN`: NVLink domain size in GPUs (e.g. `8` for H100/B200/B300, `72` for GB200/GB300/VR NVL72, `576` for NVL576), taken from the cluster's recorded `nvl_domain`, or a per-GPU-type default for installs made before it was recorded.
+- `NVL_DOMAIN`: NVLink domain size in GPUs (e.g. `8` for H100/B200/B300, `72` for GB200/GB300/VR on NVL72, `576` for NVL576), taken from the cluster's recorded `nvl_domain`, or a per-GPU-type default for installs made before it was recorded.
 - `MBRIDGE_GPU_TYPE`: the chip name Megatron-Bridge expects for this platform (e.g. `vr` -> `vr200`). It equals `GPU_TYPE` for every type Megatron-Bridge already knows by its LLMB name. Megatron-Bridge recipes should pass `--gpu "$MBRIDGE_GPU_TYPE"` to `setup_experiment.py`.
 
-Every launcher also exports `LLMB_INSTALL`, `LLMB_REPO` (the repository root from `cluster_config.yaml`, for files shared across recipes such as `llmb-tools/`), `LLMB_RECIPE_ROOT` (this recipe's directory within `LLMB_REPO`; use it instead of `$PWD` to locate the recipe's own files), and `LLMB_WORKLOAD` (`$LLMB_INSTALL/workloads/<workload_key>`).
+Every launcher also exports `LLMB_INSTALL`, `LLMB_REPO` (the repository root from `cluster_config.yaml`, for files shared across recipes such as `common/`), `LLMB_RECIPE_ROOT` (this recipe's directory within `LLMB_REPO`; use it instead of `$PWD` to locate the recipe's own files), and `LLMB_WORKLOAD` (`$LLMB_INSTALL/workloads/<workload_key>`).
 
 ### GPU Configs
 

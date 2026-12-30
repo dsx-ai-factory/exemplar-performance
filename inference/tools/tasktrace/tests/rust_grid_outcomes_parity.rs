@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Per-call mini-SWE evidence and unsupported-agent rejection agree in both readers.
+//! Per-call mini-SWE evidence and explicit Claude status must agree in both readers.
 use serde_json::{json, Value};
 use std::{env, fs, path::Path, process::Command};
 
@@ -63,7 +63,7 @@ fn run(root: &Path, payload: &Value, native: bool, accepted: bool) -> Value {
             "invalid evidence must fail before executing commands"
         );
         assert!(!work.join("actual").exists());
-        return json!({"error": String::from_utf8_lossy(&output.stderr)});
+        return Value::Null;
     }
     let report: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
@@ -170,71 +170,62 @@ fn claude(command: &str, result: Value) -> Value {
 }
 
 #[test]
-fn claude_replay_is_rejected_before_execution_in_both_readers() {
-    let payload = claude(
-        "touch actual",
-        json!({"source_call_id":"a", "extra":{"tool_result_is_error":false}}),
+fn claude_explicit_status_precedes_shell_diagnostics_and_conflicts_fail_closed() {
+    let diagnostic = "/bin/bash: line 1: tasktrace_missing_grid_command: command not found\n";
+    let explicit = json!({"source_call_id":"a","content":diagnostic,"extra":{
+        "tool_result_is_error":false,"tool_result_metadata":{"raw_tool_result":{"is_error":false}}
+    }});
+    let mut failed = explicit.clone();
+    failed["extra"]["tool_result_is_error"] = json!(true);
+    failed["extra"]["tool_result_metadata"]["raw_tool_result"]["is_error"] = json!(true);
+    let mut metadata_only = json!({"source_call_id":"a","content":diagnostic});
+    metadata_only["extra"]["tool_result_metadata"]["is_error"] = json!(false);
+    let interpreted = json!({"source_call_id":"a","content":"(Bash completed with no output)","extra":{
+        "tool_result_is_error":false,
+        "tool_result_metadata":{"tool_use_result":{"returnCodeInterpretation":"No matches found"}}
+    }});
+    let mut recorded_cwd = claude(
+        "test \"$PWD\" = /",
+        json!({"source_call_id":"a","content":"","extra":{"tool_result_is_error":false}}),
     );
-    for nested in [false, true] {
-        let mut document = payload.clone();
-        if nested {
-            document["trajectory_id"] = json!("child");
-            document = json!({"schema_version":"ATIF-v1.7", "trajectory_id":"root",
-                "agent":{"name":"codex"}, "steps":[], "subagent_trajectories":[document]});
-        }
-        for native in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let result = run(root.path(), &document, native, false);
-            assert!(result["error"]
-                .as_str()
-                .unwrap()
-                .contains("not supported in release 26.10"));
-        }
+    recorded_cwd["steps"][0]["extra"] = json!({"cwd":"/"});
+    for (payload, status) in [
+        (
+            claude("grep tasktrace_absent_needle /dev/null", interpreted),
+            "failed",
+        ),
+        (recorded_cwd, "ok"),
+        (
+            claude(
+                "tasktrace_missing_grid_command | head -20",
+                explicit.clone(),
+            ),
+            "ok",
+        ),
+        (claude("tasktrace_missing_grid_command", failed), "failed"),
+        (
+            claude(
+                "tasktrace_missing_grid_command",
+                json!({"source_call_id":"a","content":diagnostic}),
+            ),
+            "failed",
+        ),
+        (
+            claude("tasktrace_missing_grid_command | head -20", metadata_only),
+            "ok",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let native = run(root.path(), &payload, true, true);
+        assert_eq!(native, run(root.path(), &payload, false, true));
+        assert_eq!(native["actions"][0]["source_status"], status);
     }
-}
-
-#[test]
-fn claude_profile_is_rejected_before_runtime_or_output_creation() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    let input = root.path().join("trajectory.json");
-    fs::write(
-        &input,
-        claude("touch actual", json!({"source_call_id":"a","content":"ok"})).to_string(),
-    )
-    .unwrap();
-    let docker = root.path().join("docker");
-    let marker = root.path().join("docker-called");
-    fs::write(
-        &docker,
-        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
-    let output_dir = root.path().join("profile");
-    let output = Command::new(env!("CARGO_BIN_EXE_tasktrace"))
-        .args(["profile", "atif"])
-        .arg(input)
-        .args([
-            "--image",
-            "unused:latest",
-            "--allocated-cpus",
-            "1",
-            "--output-dir",
-        ])
-        .arg(&output_dir)
-        .arg("--docker")
-        .arg(docker)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not supported in release 26.10"));
-    assert!(
-        !marker.exists(),
-        "unsupported replay must not launch Docker"
-    );
-    assert!(
-        !output_dir.exists(),
-        "unsupported replay must not create output"
-    );
+    for flag in [json!(true), json!(null), json!("false")] {
+        let mut invalid = explicit.clone();
+        invalid["extra"]["tool_result_metadata"]["raw_tool_result"]["is_error"] = flag;
+        let payload = claude("touch actual", invalid);
+        let root = tempfile::tempdir().unwrap();
+        run(root.path(), &payload, true, false);
+        run(root.path(), &payload, false, false);
+    }
 }

@@ -47,6 +47,7 @@ from tasktrace_capture.runtimes._shared import (
     ensure_claude_code_cached_on_host,
     forward_env_vars,
     is_agent_command,
+    is_sensitive_key,
     wait_at_barrier,
 )
 from tasktrace_capture.shell_capture import (
@@ -74,15 +75,6 @@ def _format_mount(src: str, dst: str) -> str:
     return f"{_escape_mount_path(src)}:{_escape_mount_path(dst)}"
 
 
-_SENSITIVE_KEYWORDS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
-
-
-def _is_sensitive_key(key: str) -> bool:
-    """Return True if the env var key looks like it holds a secret."""
-    upper = key.upper()
-    return any(kw in upper for kw in _SENSITIVE_KEYWORDS)
-
-
 _ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -92,7 +84,7 @@ def _mask_cmd_for_logging(cmd: list[str]) -> list[str]:
     for arg in cmd:
         if _ENV_ASSIGNMENT_RE.match(arg):
             key, _, _ = arg.partition("=")
-            if _is_sensitive_key(key):
+            if is_sensitive_key(key):
                 masked.append(f"{key}=****")
                 continue
         masked.append(arg)
@@ -111,8 +103,11 @@ _IMAGE_ENV_EXEC_SCRIPT = (
 
 
 def image_env_exec_argv(env: dict[str, str] | None, argv: list[str]) -> list[str]:
-    assignments = [f"{key}={value}" for key, value in (env or {}).items()]
-    return ["/bin/sh", "-c", _IMAGE_ENV_EXEC_SCRIPT, "sh", *assignments, *argv]
+    env = env or {}
+    # A secret's value comes from the wrapper's own environment, never from its arguments.
+    secrets = "".join(f'set -- {key}="${key}" "$@"; ' for key in env if is_sensitive_key(key))
+    assignments = [f"{key}={value}" for key, value in env.items() if not is_sensitive_key(key)]
+    return ["/bin/sh", "-c", secrets + _IMAGE_ENV_EXEC_SCRIPT, "sh", *assignments, *argv]
 
 
 def _enroot_process_env() -> dict[str, str]:
@@ -143,25 +138,29 @@ def _bubblewrap_prefix() -> tuple[str, ...]:
     )
 
 
+def probe_failure(argv: list[str]) -> str | None:
+    """Why ``argv`` did not run cleanly (its stderr, exit status or launch error); None when it exits 0."""
+    try:
+        probe = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    if probe.returncode == 0:
+        return None
+    return probe.stderr.decode(errors="replace").strip() or f"exit {probe.returncode}"
+
+
 @functools.lru_cache(maxsize=1)
 def pid_namespace_prefix() -> tuple[str, ...]:
-    def works(argv: list[str]) -> bool:
-        try:
-            probe = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-                check=False,
-            )
-            return probe.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
-
-    if works(["unshare", "--user", "--map-current-user", "/bin/true"]):
+    if probe_failure(["unshare", "--user", "--map-current-user", "/bin/true"]) is None:
         return _unshare_prefix()
-    if works([*_bubblewrap_prefix()[:-1], "/bin/true"]):
+    if probe_failure([*_bubblewrap_prefix()[:-1], "/bin/true"]) is None:
         return _bubblewrap_prefix()
     return _unshare_prefix()
 
@@ -582,12 +581,13 @@ class EnrootEnvironment(BaseEnvironment):
         cmd: list[str],
         timeout_sec: int | None = None,
         check: bool = True,
+        env: dict[str, str] | None = None,
     ) -> ExecResult:
         self.logger.debug("Running: %s", " ".join(_mask_cmd_for_logging(cmd)))
 
         process = await asyncio.create_subprocess_exec(
             *cmd,
-            env=_enroot_process_env(),
+            env={**_enroot_process_env(), **(env or {})},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1178,11 +1178,10 @@ class EnrootEnvironment(BaseEnvironment):
         for host_path, container_path in self._mounts:
             cmd.extend(["--mount", _format_mount(host_path, container_path)])
 
-        # Pass env vars via --env. Sensitive values are masked in _run_cmd
-        # debug logging via _mask_cmd_for_logging.
-        if env:
-            for key, value in env.items():
-                cmd.extend(["--env", f"{key}={value}"])
+        # A bare --env KEY makes enroot take KEY's value from its own environment, so secrets stay off argv.
+        secrets = {key: value for key, value in env.items() if is_sensitive_key(key)}
+        for key, value in env.items():
+            cmd.extend(["--env", key if key in secrets else f"{key}={value}"])
 
         if user is not None and (str(user) == "root" or user == 0):
             cmd.append("--root")
@@ -1203,7 +1202,7 @@ class EnrootEnvironment(BaseEnvironment):
 
         cmd.extend(image_env_exec_argv(env, ["bash", "-c", full_command]))
 
-        return await self._run_cmd(cmd, timeout_sec=timeout_sec, check=False)
+        return await self._run_cmd(cmd, timeout_sec=timeout_sec, check=False, env=secrets)
 
     # -- File transfers --------------------------------------------------------
     # Use enroot start with temporary bind mounts rather than direct rootfs

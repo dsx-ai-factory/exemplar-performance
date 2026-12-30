@@ -2,37 +2,15 @@
 
 This recipe contains information and scripts to produce performance results for the GPT OSS 120B training workload. The scripts help perform environment setup and launch benchmark jobs. Configurations use weak scaling methodology (global batch size scales proportionally with GPU count).
 
-## GB300
+## VR
+
+"VR" in these docs refers to VR NVL72, the only VR system these recipes have been validated on.
 
 | GPT OSS Model Size |                 GPUs                  | Datatype  | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |  DP  | VP  | MBS |   GBS    | GA  |  CG  |
 | ------------------ | :-----------------------------------: | :-------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :--: | :-: | :-: | :------: | :-: | :--: |
 | 120b               |           64, 128, 256, 512           |   BF16    |  4096  |   36   | False |  1  |  1  |  1  | 64  |  1  | GPUs | NA  |  4  | GPUs\*20 |  5  | True |
 | 120b               |           64, 128, 256, 512           |    FP8    |  4096  |   36   | False |  1  |  1  |  1  | 16  |  1  | GPUs | NA  |  4  | GPUs\*20 |  5  | True |
 | 120b               | 72, 144, 216, 288, 360, 432, 504, 576 | BF16, FP8 |  4096  |   36   | False |  1  |  1  |  1  |  8  |  1  | GPUs | NA  |  5  | GPUs\*20 |  4  | True |
-
-## GB200
-
-| GPT OSS Model Size |  GPUs  | Datatype  | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |  DP  | VP  | MBS |   GBS    | GA  |           CG           |
-| ------------------ | :----: | :-------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :--: | :-: | :-: | :------: | :-: | :--------------------: |
-| 120b               | 64-512 | BF16, FP8 |  4096  |   36   | False |  1  |  1  |  1  | 64  |  1  | GPUs | NA  |  4  | GPUs\*20 |  5  | BF16: False, FP8: True |
-
-## B300
-
-| GPT OSS Model Size |  GPUs  | Datatype | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |  DP  | VP  | MBS |   GBS    | GA  |  CG  |
-| ------------------ | :----: | :------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :--: | :-: | :-: | :------: | :-: | :--: |
-| 120b               | 64-512 |   BF16   |  4096  |   36   | False |  1  |  1  |  1  |  8  |  1  | GPUs | NA  |  4  | GPUs\*20 |  5  | True |
-
-## B200
-
-| GPT OSS Model Size |  GPUs  | Datatype | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |  DP  | VP  | MBS |   GBS    | GA  |  CG   |
-| ------------------ | :----: | :------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :--: | :-: | :-: | :------: | :-: | :---: |
-| 120b               | 64-512 |   BF16   |  4096  |   36   | False |  1  |  1  |  1  |  8  |  1  | GPUs | NA  |  4  | GPUs\*20 |  5  | False |
-
-## H100
-
-| GPT OSS Model Size |  GPUs  | Datatype | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |   DP   | VP  | MBS |   GBS    | GA  |  CG   |
-| ------------------ | :----: | :------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :----: | :-: | :-: | :------: | :-: | :---: |
-| 120b               | 64-512 |   BF16   |  4096  |   36   | False |  1  |  4  |  1  |  8  |  1  | GPUs/4 | NA  |  1  | GPUs\*20 | 80  | False |
 
 # Performance Measurement and Analysis
 
@@ -177,7 +155,7 @@ Alternatively, you can run training directly using the launch script. This metho
 ### Command Template
 
 ```shell
-JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
+JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> MBRIDGE_GPU_TYPE=<mbridge_type> [DTYPE=<precision>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
 ```
 
 ### Environment Variables
@@ -186,26 +164,24 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [ADDITIONAL_SLURM_PA
 
 - `JOB_TOTAL_GPUS`: Number of GPUs to use (e.g. 64, 128, 256, 512)
 - `GPU_TYPE`: Type of GPU hardware
-  - `gb300` - NVIDIA GB300 GPUs
-  - `gb200` - NVIDIA GB200 GPUs
-  - `b300` - NVIDIA B300 GPUs
-  - `b200` - NVIDIA B200 GPUs
-  - `h100` - NVIDIA H100 GPUs
+  - `vr` - NVIDIA VR (Vera Rubin) GPUs
+- `MBRIDGE_GPU_TYPE`: GPU name passed to Megatron-Bridge `--gpu` (set automatically by llmb-run)
+  - Same as `GPU_TYPE`, except `vr` -> `vr200`
 
 **Optional:**
 
 - `DTYPE`: Precision format (default: `bf16`)
   - `bf16` - BFloat16 precision
-  - `fp8` - FP8 precision, GB300/GB200 only; uses the MX scaling recipe
+  - `fp8` - FP8 precision; uses the MX scaling recipe
 - `ADDITIONAL_SLURM_PARAMS`: Extra `sbatch` flags (e.g. `--nodelist`, `--reservation`), semicolon-separated
   - Example: `"nodelist=node001,node002;reservation=my_reservation;exclusive"`
 
 ### Example Commands
 
-Train GPT OSS 120B with BF16 precision on 128 GB200 GPUs:
+Train GPT OSS 120B with BF16 precision on 128 VR GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=128 GPU_TYPE=gb200 ./launch.sh
+JOB_TOTAL_GPUS=128 GPU_TYPE=vr MBRIDGE_GPU_TYPE=vr200 ./launch.sh
 ```
 
 # Output Locations
@@ -259,15 +235,15 @@ llmb-run submit -w pretrain_gpt_oss --scale 64 -p
 ### Customizing profiling behavior:
 
 - Specify job steps to profile:
-  - `RUN_CONF_PROFILE_START_STEP`: start profiling on this job step.
-    Default: 45
-  - `RUN_CONF_PROFILE_STOP_STEP`: stop profiling on this job step.
-    Default: 50
+  - `PROFILE_START_STEP`: start profiling on this job step.
+    - Default: 45
+  - `PROFILE_STOP_STEP`: stop profiling on this job step.
+    - Default: 50
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 

@@ -91,9 +91,7 @@ Required environment variables:
 - `SBATCH_ACCOUNT`: Slurm account (Slurm only)
 - `SBATCH_PARTITION`: Slurm partition (Slurm only)
 
-On Kubernetes (`CLUSTER_TYPE=kubernetes`, set by `llmb-run` when the cluster config has `execution_target: kubernetes`) the
-Slurm variables are not used. The pinned Megatron-LM checkout cannot be bind-mounted into the pod, so it is copied to the
-workdir PVC and put first on `PYTHONPATH`; `kubernetes.workdir_pvc` must therefore be set in `cluster_config.yaml`.
+On Kubernetes (`CLUSTER_TYPE=kubernetes`, set by `llmb-run` when the cluster config has `execution_target: kubernetes`) the Slurm variables are not used. The pinned Megatron-LM checkout cannot be bind-mounted into the pod, so it is copied to the workdir PVC and put first on `PYTHONPATH`; `kubernetes.workdir_pvc` must therefore be set in `cluster_config.yaml`.
 
 Optional environment variables:
 
@@ -137,10 +135,14 @@ SBATCH_PARTITION=<partition> \
 
 By default, steps 45 through 50 are profiled on every rank. Customize profiling with:
 
-- `PROFILE_START_STEP` (default: `45`)
-- `PROFILE_STOP_STEP` (default: `50`)
-- `PROFILE_RANKS` (default: all ranks)
-- `ENABLE_GPU_METRICS=true` to collect GPU metrics
+- `PROFILE_START_STEP`: start profiling on this job step.
+  - Default: 45
+- `PROFILE_STOP_STEP`: stop profiling on this job step.
+  - Default: 50
+- `PROFILE_RANKS`: comma-separated list of ranks to profile.
+  - Default: all ranks
+- `ENABLE_GPU_METRICS`: collect GPU metrics during Nsight profiling.
+  - Default: false
 
 Profiling reports are written alongside the experiment output.
 

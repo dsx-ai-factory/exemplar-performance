@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,37 +20,47 @@ import json
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, overload
 
 import yaml
 
-from llmb_collector.command_loader import (
-    REALM_CONTAINER,
-    REALM_NETWORK,
-    REALM_SYSTEM,
-    load_command_registry,
+from llmb_collector.command_loader import Realm, load_command_registry
+from llmb_collector.models import (
+    CollectReportV1,
+    CollectReportV2,
+    CommandResult,
+    CommandResultV2,
+    DomainV2,
+    RealmV2,
+)
+from llmb_collector.parsers import (
+    PARSE_ON_NONZERO_EXIT,
+    UnknownParserError,
+    parse_stdout,
 )
 
 _COMMAND_REGISTRY = load_command_registry()
 
-SYSTEM_DOMAINS = _COMMAND_REGISTRY.domains_for_realm(REALM_SYSTEM)
-SYSTEM_COMMANDS = _COMMAND_REGISTRY.commands_for_realm(REALM_SYSTEM)
-NETWORK_DOMAINS = _COMMAND_REGISTRY.domains_for_realm(REALM_NETWORK)
-NETWORK_COMMANDS = _COMMAND_REGISTRY.commands_for_realm(REALM_NETWORK)
+SYSTEM_DOMAINS = _COMMAND_REGISTRY.domains_for_realm(Realm.SYSTEM)
+SYSTEM_COMMANDS = _COMMAND_REGISTRY.commands_for_realm(Realm.SYSTEM)
+NETWORK_DOMAINS = _COMMAND_REGISTRY.domains_for_realm(Realm.NETWORK)
+NETWORK_COMMANDS = _COMMAND_REGISTRY.commands_for_realm(Realm.NETWORK)
 
 # Backward compatibility aliases.
 HOST_DOMAINS = SYSTEM_DOMAINS
 HOST_COMMANDS = SYSTEM_COMMANDS
 
-CONTAINER_DOMAINS = _COMMAND_REGISTRY.domains_for_realm(REALM_CONTAINER)
-CONTAINER_COMMANDS = _COMMAND_REGISTRY.commands_for_realm(REALM_CONTAINER)
+CONTAINER_DOMAINS = _COMMAND_REGISTRY.domains_for_realm(Realm.CONTAINER)
+CONTAINER_COMMANDS = _COMMAND_REGISTRY.commands_for_realm(Realm.CONTAINER)
 
 DEFAULT_ENV_PATTERN = (
-    r"^(SLURM_|CLOUDPERF_|RUN_CONF_|CUDA_|TORCH_|NCCL_|TRANSFORMERS_|"
-    r"TF_|XLA_|JAX_|ENABLE_|NVTE_|HOOPER_|PYTHON|CI_|CI$|GITHUB_|"
+    r"^(SLURM_|CLOUDPERF_|RUN_CONF_|CUDA_|TORCH_|NCCL_|UCX_|NVSHMEM_|OMPI_|"
+    r"PMIX_|NVIDIA_|TRANSFORMERS_|TF_|XLA_|JAX_|ENABLE_|NVTE_|HOOPER_|PYTHON|"
+    r"CI_|CI$|GITHUB_|"
     r"GITLAB_|CIRCLECI|CIRCLE_|BUILDKITE_|JENKINS_|TRAVIS_|APPVEYOR_|"
     r"AZURE_|TF_BUILD|SYSTEM_|AGENT_|TEAMCITY_|BITBUCKET_|BAMBOO_|"
     r"DRONE_|WOODPECKER_|CODEBUILD_|CODEPIPELINE_|GITEA_|FORGEJO_|"
@@ -60,10 +70,23 @@ DEFAULT_ENV_REDACT_PATTERN = (
     r"(TOKEN|SECRET|PASSWORD|PASSWD|PASS|KEY|CREDENTIAL|CREDENTIALS|AUTH|"
     r"BEARER|COOKIE|SESSION|PRIVATE|CERT|SIGNATURE)"
 )
+_KERNEL_ARG_REDACT_REGEX = re.compile(
+    r"PASSWORD|PASSWD|TOKEN|CREDENTIALS?|PRIVATE|BEARER"
+    r"|(?<![a-z0-9])(?:PASS|KEY|AUTH|CERT|SESSION|SECRET|SIGNATURE|COOKIE)(?![a-z0-9])"
+    r"|\Acifspass\Z",
+    re.IGNORECASE,
+)
+_KERNEL_ARG_REGEX = re.compile(r'(?:[^\s"]|"[^"]*(?:"|\Z))+', re.ASCII)
+_KERNEL_FIELD_REGEX = re.compile(r'(?:[^,"]|"[^"]*(?:"|\Z))+')
+_KERNEL_USERINFO_PATTERN = r"[^:/?#@\s]*:[^/?#\s]*@"
+_KERNEL_URL_USERINFO_REGEX = re.compile(rf"[a-z][a-z0-9+.-]*://{_KERNEL_USERINFO_PATTERN}", re.I | re.ASCII)
+_KERNEL_ISCSI_USERINFO_REGEX = re.compile(r"iscsi:[^:/?#@\s]*:[^@]*@", re.I | re.ASCII)
+_KERNEL_PROXY_USERINFO_REGEX = re.compile(_KERNEL_USERINFO_PATTERN, re.ASCII)
 REDACTED_VALUE = "<redacted>"
 MIN_SECRET_VALUE_LENGTH = 16
 
 NO_OUTPUT = "(no output)"
+COMMAND_TIMEOUT_S = 60
 
 
 class _BlockStyleSafeDumper(yaml.SafeDumper):
@@ -83,7 +106,7 @@ def _expand_names(
     names: list[str],
     domains: dict[str, list[str]],
     all_command_names: list[str],
-    realm_aliases: Optional[set[str]] = None,
+    realm_aliases: set[str] | None = None,
 ) -> list[str]:
     """Expand domain names to command names; pass through unknown names as-is."""
     out: list[str] = []
@@ -101,43 +124,29 @@ def _expand_names(
     return list(dict.fromkeys(out))  # preserve order, dedupe
 
 
-def _resolve_host_commands(collect_list: Optional[list[str]], exclude_list: Optional[list[str]]) -> list[str]:
-    all_names = list(SYSTEM_COMMANDS)
+_REALM_SELECTORS: dict[Realm, tuple[dict[str, list[str]], dict[str, list[str]], set[str]]] = {
+    Realm.SYSTEM: (SYSTEM_COMMANDS, SYSTEM_DOMAINS, {"host", "system"}),
+    Realm.NETWORK: (NETWORK_COMMANDS, NETWORK_DOMAINS, {"network"}),
+    Realm.CONTAINER: (CONTAINER_COMMANDS, CONTAINER_DOMAINS, {"container"}),
+}
+
+
+def _resolve_commands(realm: Realm, collect_list: list[str] | None, exclude_list: list[str] | None) -> list[str]:
+    """Return the realm's command ids, narrowed by a whitelist or a blacklist."""
+    commands, domains, realm_aliases = _REALM_SELECTORS[realm]
+    all_names = list(commands)
     if collect_list:
-        return _expand_names(collect_list, SYSTEM_DOMAINS, all_names, {"host", "system"})
-    base = all_names
+        return _expand_names(collect_list, domains, all_names, realm_aliases)
     if exclude_list:
-        exclude_set = set(_expand_names(exclude_list, SYSTEM_DOMAINS, all_names, {"host", "system"}))
-        return [n for n in base if n not in exclude_set]
-    return base
-
-
-def _resolve_network_commands(collect_list: Optional[list[str]], exclude_list: Optional[list[str]]) -> list[str]:
-    all_names = list(NETWORK_COMMANDS)
-    if collect_list:
-        return _expand_names(collect_list, NETWORK_DOMAINS, all_names, {"network"})
-    base = all_names
-    if exclude_list:
-        exclude_set = set(_expand_names(exclude_list, NETWORK_DOMAINS, all_names, {"network"}))
-        return [n for n in base if n not in exclude_set]
-    return base
-
-
-def _resolve_container_commands(collect_list: Optional[list[str]], exclude_list: Optional[list[str]]) -> list[str]:
-    all_names = list(CONTAINER_COMMANDS)
-    if collect_list:
-        return _expand_names(collect_list, CONTAINER_DOMAINS, all_names, {"container"})
-    base = all_names
-    if exclude_list:
-        exclude_set = set(_expand_names(exclude_list, CONTAINER_DOMAINS, all_names, {"container"}))
-        return [n for n in base if n not in exclude_set]
-    return base
+        exclude_set = set(_expand_names(exclude_list, domains, all_names, realm_aliases))
+        return [n for n in all_names if n not in exclude_set]
+    return all_names
 
 
 @dataclass
 class CollectConfig:
     result_dir: str = "."
-    output_path: Optional[str] = None
+    output_path: str | None = None
     format: Literal["json", "yaml", "text"] = "json"
     compact: bool = True
     host: bool = True
@@ -147,61 +156,86 @@ class CollectConfig:
     env_pattern: str = field(default_factory=lambda: DEFAULT_ENV_PATTERN)
     env_redact_pattern: str = field(default_factory=lambda: DEFAULT_ENV_REDACT_PATTERN)
     redact_env: bool = True
-    host_collect: Optional[list[str]] = None
-    host_exclude: Optional[list[str]] = None
-    network_collect: Optional[list[str]] = None
-    network_exclude: Optional[list[str]] = None
-    container_collect: Optional[list[str]] = None
-    container_exclude: Optional[list[str]] = None
+    host_collect: list[str] | None = None
+    host_exclude: list[str] | None = None
+    network_collect: list[str] | None = None
+    network_exclude: list[str] | None = None
+    container_collect: list[str] | None = None
+    container_exclude: list[str] | None = None
 
 
-def _run_cmd(cmd: list[str]) -> dict:
-    result = {
-        "cmdline": " ".join(cmd),
-        "returncode": -1,
-        "stdout": "",
-        "stderr": "",
-        "exception": None,
-    }
+def _run_command(cmd: list[str], parser: str | None = None, *, command_id: str | None = None) -> CommandResult:
+    cmdline = " ".join(cmd)
+    started_at = datetime.now(UTC).isoformat()
+    start = time.monotonic()
+
+    def _result(**fields) -> CommandResult:
+        return CommandResult(
+            cmdline=cmdline,
+            started_at=started_at,
+            duration_s=time.monotonic() - start,
+            **fields,
+        )
+
+    # Parsers match English labels, so parsed commands run in the C locale.
+    env = {**os.environ, "LC_ALL": "C"} if parser else None
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        result["returncode"] = r.returncode
-        result["stdout"] = r.stdout or ""
-        result["stderr"] = r.stderr or ""
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=COMMAND_TIMEOUT_S,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as e:
+        return _result(exception=str(e), timed_out=True)
     except Exception as e:
-        result["exception"] = str(e)
+        return _result(exception=str(e))
+    stdout = r.stdout or ""
+    if command_id in {"kernel_cmdline", "smmu_messages"} or any("/proc/cmdline" in arg for arg in cmd):
+        stdout = _redact_kernel_cmdline(stdout, quoted_lists=command_id == "smmu_messages")
+    result = _result(
+        returncode=r.returncode,
+        stdout=stdout,
+        stderr=r.stderr or "",
+    )
+    exit_ok = result.returncode == 0 or parser in PARSE_ON_NONZERO_EXIT
+    if parser and exit_ok and result.stdout.strip():
+        try:
+            result.parsed = parse_stdout(parser, result.stdout)
+        except UnknownParserError as e:
+            result.parse_error = f"config error: {e}"
+        except Exception as e:
+            result.parse_error = f"{parser}: {e}"
     return result
 
 
-def _collect_system_info(data: dict, collect_list: list[str], exclude_list: list[str]) -> None:
-    names = _resolve_host_commands(collect_list or None, exclude_list or None)
-    data["system"] = {}
-    for name in names:
-        argv = SYSTEM_COMMANDS.get(name)
-        if argv:
-            data["system"][name] = _run_cmd(argv)
+def _collect_realm(
+    realm: Realm, collect_list: list[str] | None, exclude_list: list[str] | None
+) -> dict[str, CommandResult]:
+    """Run the realm's selected commands; names that are not command ids are skipped."""
+    commands = _REALM_SELECTORS[realm][0]
+    results: dict[str, CommandResult] = {}
+    for name in _resolve_commands(realm, collect_list, exclude_list):
+        if commands.get(name):
+            spec = _COMMAND_REGISTRY.commands[name]
+            results[name] = _run_command(spec.argv, spec.parser, command_id=spec.id)
+    return results
 
 
-def _collect_network_info(data: dict, collect_list: list[str], exclude_list: list[str]) -> None:
-    names = _resolve_network_commands(collect_list or None, exclude_list or None)
-    data["network"] = {}
-    for name in names:
-        argv = NETWORK_COMMANDS.get(name)
-        if argv:
-            data["network"][name] = _run_cmd(argv)
-
-
-def _collect_container_info(data: dict, collect_list: list[str], exclude_list: list[str]) -> None:
-    names = _resolve_container_commands(collect_list or None, exclude_list or None)
-    data["container"] = {}
-    for name in names:
-        argv = CONTAINER_COMMANDS.get(name)
-        if argv:
-            data["container"][name] = _run_cmd(argv)
+def _realm_v2(results: dict[str, CommandResult]) -> RealmV2:
+    """Group a realm's results by domain, adding each command's config."""
+    domains: dict[str, dict[str, CommandResultV2]] = {}
+    for name, result in results.items():
+        spec = _COMMAND_REGISTRY.commands[name]
+        domain = domains.setdefault(spec.domain, {})
+        domain[name] = CommandResultV2.from_run(spec, result)
+    return RealmV2(domains={name: DomainV2(commands=commands) for name, commands in domains.items()})
 
 
 def _detect_secrets_flags_value(value: str) -> bool:
-    """Return whether optional detect-secrets flags an env value."""
+    """Return whether optional detect-secrets flags a value."""
     normalized = value.strip()
     if len(normalized) < MIN_SECRET_VALUE_LENGTH:
         return False
@@ -228,7 +262,7 @@ def _detect_secrets_flags_value(value: str) -> bool:
         return False
 
 
-def _redact_env_value(
+def _redact_value(
     key: str,
     value: str,
     redact_regex: re.Pattern[str] | None,
@@ -240,92 +274,109 @@ def _redact_env_value(
     return value
 
 
-def _collect_env(
-    data: dict,
-    pattern: str,
-    redact_pattern: str,
-    redact: bool,
-) -> None:
+def _redact_kernel_cmdline(stdout: str, *, quoted_lists: bool = False) -> str:
+    def has_userinfo(key: str, value: str) -> bool:
+        return bool(
+            _KERNEL_URL_USERINFO_REGEX.match(value)
+            or _KERNEL_ISCSI_USERINFO_REGEX.match(value)
+            or (key.lower().endswith("proxy") and _KERNEL_PROXY_USERINFO_REGEX.match(value))
+        )
+
+    def redact_field(match: re.Match[str]) -> str:
+        field = match[0]
+        key, sep, value = field.removeprefix('"').partition("=")
+        scan_key = key.strip(" \t\n\r\v\f")
+        if not sep or re.search(r"[:/?#@]", scan_key):
+            scan_key, sep, value = "", "", field
+        scan_value = value.strip(" \t\n\r\v\f").strip('"')
+        if (
+            has_userinfo(scan_key, scan_value)
+            or _redact_value(scan_key, scan_value, _KERNEL_ARG_REDACT_REGEX) == REDACTED_VALUE
+        ):
+            return f"{key}{sep}{REDACTED_VALUE}" if sep else REDACTED_VALUE
+        return field
+
+    def redact_arg(match: re.Match[str]) -> str:
+        arg = match[0]
+        if quoted_lists and arg.startswith('"'):
+            payload, quote, suffix = arg[1:].partition('"')
+            return f'"{_redact_kernel_cmdline(payload)}{quote}{suffix}'
+        opening = '"' if arg.startswith('"') else ""
+        closing = '"' if opening and len(arg) > 1 and arg.endswith('"') else ""
+        key, sep, value = arg.removeprefix(opening).removesuffix(closing).partition("=")
+        if not sep:
+            return arg
+        if _KERNEL_ARG_REDACT_REGEX.search(key) or has_userinfo(key, value.lstrip('"')):
+            return f"{key}={REDACTED_VALUE}"
+        quoted = re.fullmatch(r'"([^"]*)("?)', value)
+        fields = quoted[1] if quoted else value
+        redacted = _KERNEL_FIELD_REGEX.sub(redact_field, fields)
+        if redacted == REDACTED_VALUE:
+            return f"{key}={REDACTED_VALUE}"
+        if redacted != fields:
+            if quoted:
+                redacted = f'"{redacted}{quoted[2]}'
+            return f"{opening}{key}={redacted}{closing}"
+        if ("," in fields or "=" in fields) and _detect_secrets_flags_value(value.strip('"')):
+            return f"{key}={REDACTED_VALUE}"
+        return arg
+
+    return _KERNEL_ARG_REGEX.sub(redact_arg, stdout)
+
+
+def _collect_env(pattern: str, redact_pattern: str, redact: bool) -> dict[str, str]:
     regex = re.compile(pattern)
     redact_regex = re.compile(redact_pattern, re.IGNORECASE) if redact else None
-    data["env"] = {k: _redact_env_value(k, v, redact_regex) for k, v in sorted(os.environ.items()) if regex.search(k)}
+    return {k: _redact_value(k, v, redact_regex) for k, v in sorted(os.environ.items()) if regex.search(k)}
+
+
+@overload
+def collect_report(config: CollectConfig, version: Literal[1] = 1) -> CollectReportV1: ...
+@overload
+def collect_report(config: CollectConfig, version: Literal[2]) -> CollectReportV2: ...
+def collect_report(config: CollectConfig, version: Literal[1, 2] = 1) -> CollectReportV1 | CollectReportV2:
+    """Run the selected collection and return the report in the given schema version."""
+    if version not in (1, 2):
+        raise ValueError(f"unsupported schema version: {version!r}")
+    collected_at = datetime.now(UTC).isoformat()
+    selection = {
+        Realm.SYSTEM: (config.host, config.host_collect, config.host_exclude),
+        Realm.NETWORK: (config.network, config.network_collect, config.network_exclude),
+        Realm.CONTAINER: (
+            config.container,
+            config.container_collect,
+            config.container_exclude,
+        ),
+    }
+    realms = {
+        realm: _collect_realm(realm, collect_list, exclude_list) if enabled else None
+        for realm, (enabled, collect_list, exclude_list) in selection.items()
+    }
+    env = _collect_env(config.env_pattern, config.env_redact_pattern, config.redact_env) if config.env else None
+    if version == 1:
+        return CollectReportV1(
+            collected_at=collected_at,
+            env=env,
+            **{realm.value: results for realm, results in realms.items()},
+        )
+    return CollectReportV2(
+        collected_at=collected_at,
+        env=env,
+        **{realm.value: _realm_v2(results) if results is not None else None for realm, results in realms.items()},
+    )
 
 
 def collect(config: CollectConfig) -> dict:
-    data: dict = {
-        "version": "1",
-        "collected_at": datetime.now(timezone.utc).isoformat(),
-        "system": None,
-        "network": None,
-        "container": None,
-        "env": None,
-    }
-    if config.host:
-        _collect_system_info(
-            data,
-            config.host_collect or [],
-            config.host_exclude or [],
-        )
-    else:
-        data["system"] = None
-
-    if config.network:
-        _collect_network_info(
-            data,
-            config.network_collect or [],
-            config.network_exclude or [],
-        )
-    else:
-        data["network"] = None
-    if config.container:
-        _collect_container_info(
-            data,
-            config.container_collect or [],
-            config.container_exclude or [],
-        )
-    else:
-        data["container"] = None
-    if config.env:
-        _collect_env(
-            data,
-            config.env_pattern,
-            config.env_redact_pattern,
-            config.redact_env,
-        )
-    else:
-        data["env"] = None
-    return data
+    return collect_report(config, version=1).model_dump()
 
 
 def _write_to_dir(data: dict, root: Path) -> None:
     out = root / "_cloudperf"
     out.mkdir(parents=True, exist_ok=True)
-    # Env
     if data.get("env") is not None:
         (out / "job_envs.json").write_text(json.dumps(data["env"], indent=2))
-    # System
-    if data.get("system"):
-        for name, run_result in data["system"].items():
-            d = out / name
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "cmdline").write_text(run_result.get("cmdline", ""))
-            (d / "returncode").write_text(str(run_result.get("returncode", -1)))
-            (d / "stdout").write_text(run_result.get("stdout", ""))
-            (d / "stderr").write_text(run_result.get("stderr", ""))
-            (d / "exception").write_text(str(run_result.get("exception") or ""))
-    # Network
-    if data.get("network"):
-        for name, run_result in data["network"].items():
-            d = out / name
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "cmdline").write_text(run_result.get("cmdline", ""))
-            (d / "returncode").write_text(str(run_result.get("returncode", -1)))
-            (d / "stdout").write_text(run_result.get("stdout", ""))
-            (d / "stderr").write_text(run_result.get("stderr", ""))
-            (d / "exception").write_text(str(run_result.get("exception") or ""))
-    # Container
-    if data.get("container"):
-        for name, run_result in data["container"].items():
+    for realm in ("system", "network", "container"):
+        for name, run_result in (data.get(realm) or {}).items():
             d = out / name
             d.mkdir(parents=True, exist_ok=True)
             (d / "cmdline").write_text(run_result.get("cmdline", ""))
@@ -347,7 +398,7 @@ def _append_command_section(lines: list[str], title: str, section: dict, include
         lines.append("")
 
 
-def _append_env_section(lines: list[str], env: Optional[dict]) -> None:
+def _append_env_section(lines: list[str], env: dict | None) -> None:
     if env is None:
         return
     lines.append("=== Env ===")
@@ -371,7 +422,12 @@ def _serialize(data: dict, fmt: str, compact: bool) -> str:
     if fmt == "json":
         return json.dumps(serializable_data, indent=None if compact else 2)
     if fmt == "yaml":
-        yaml_data = _prepare_for_yaml(serializable_data)
+        # Schema v2 YAML must load back unchanged, so its strings are not rewritten;
+        # the dumper quotes the ones that can't be literal blocks.
+        if serializable_data.get("version") == "2":
+            yaml_data = serializable_data
+        else:
+            yaml_data = _prepare_for_yaml(serializable_data)
         # Emit block-style YAML mappings and multiline strings as literal blocks.
         return yaml.dump(
             yaml_data,
@@ -385,7 +441,7 @@ def _serialize(data: dict, fmt: str, compact: bool) -> str:
 
 def _looks_like_json_payload(text: str) -> bool:
     stripped = text.strip()
-    return stripped.startswith("{") or stripped.startswith("[")
+    return stripped.startswith(("{", "["))
 
 
 def _decode_stdout_for_yaml(key: str, value):
@@ -414,10 +470,7 @@ def _normalize_multiline_output(value: str) -> str:
         return value
     # Remove trailing spaces and tabs, and expand tabs so YAML can emit literal block style.
     lines = [line.expandtabs(8).rstrip() for line in value.split("\n")]
-    normalized = "\n".join(lines)
-    if value.endswith("\n"):
-        normalized += "\n"
-    return normalized
+    return "\n".join(lines)
 
 
 def _drop_none_collectors(data: dict) -> dict:
@@ -434,7 +487,7 @@ def _drop_none_exceptions(value):
 
 
 def _prepare_for_yaml(value):
-    """Convert JSON-looking command stdout into native objects for YAML output."""
+    """Normalize schema v1 command output for YAML and expand JSON-looking stdout."""
     if isinstance(value, dict):
         return {k: _decode_stdout_for_yaml(k, v) for k, v in value.items()}
     if isinstance(value, list):

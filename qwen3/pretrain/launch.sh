@@ -20,8 +20,6 @@ export MODEL_SIZE=${MODEL_SIZE,,}
 # Map short model size to full model size for --model_size argument
 if [ $MODEL_SIZE = "235b" ]; then
     MODEL_SIZE_FULL="235b_a22b"
-elif [ $MODEL_SIZE = "30b" ]; then
-    MODEL_SIZE_FULL="30b_a3b"
 else
     echo "Unsupported MODEL_SIZE: $MODEL_SIZE"
     exit 1
@@ -41,18 +39,10 @@ export GPU_TYPE=${GPU_TYPE:?GPU_TYPE is a required variable.}
 export GPU_TYPE=${GPU_TYPE,,}
 export JOB_TOTAL_GPUS=${JOB_TOTAL_GPUS:?JOB_TOTAL_GPUS is a required variable.}
 
-if [[ $GPU_TYPE == "h100" ]]; then
-    FW_VERSION=26.06.01
-else
-    FW_VERSION=26.08.01
-fi
+FW_VERSION=26.10.01
 
 export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
-if [ "$MODEL_SIZE" = "235b" ]; then
-    export TIME_LIMIT=${TIME_LIMIT:-"02:00:00"}
-else
-    export TIME_LIMIT=${TIME_LIMIT:-"01:00:00"}
-fi
+export TIME_LIMIT=${TIME_LIMIT:-"02:00:00"}
 export MAX_STEPS=${MAX_STEPS:-50}
 export PROFILE_START_STEP=${PROFILE_START_STEP:-45}
 export PROFILE_STOP_STEP=${PROFILE_STOP_STEP:-50}
@@ -142,11 +132,7 @@ if [[ $PROFILE_ENABLED == "true" ]]; then
     CONFIG_OVERRIDES+=" --profiling_start_step=$PROFILE_START_STEP "
     CONFIG_OVERRIDES+=" --profiling_stop_step=$PROFILE_STOP_STEP "
     CONFIG_OVERRIDES+=" --nsys_trace=cuda,nvtx "
-    if [[ $GPU_TYPE == "h100" ]]; then
-        CONFIG_OVERRIDES+=" --nsys_extra_args=--nvtx-domain-include=NCCL "
-    else
-        CONFIG_OVERRIDES+=" --nsys_extra_args=--nvtx-domain-include=NCCL,--discard-environment=true  "
-    fi
+    CONFIG_OVERRIDES+=" --nsys_extra_args=--nvtx-domain-include=NCCL,--discard-environment=true  "
     CONFIG_OVERRIDES+=" --profiling_ranks=$(seq -s, 0 $((JOB_TOTAL_GPUS - 1)) | sed 's/,$//') "
     if [[ $GPU_METRICS_ENABLED == true ]]; then
         CONFIG_OVERRIDES+=" --profiling_gpu_metrics "
@@ -159,11 +145,7 @@ if [[ $PYTORCH_PROFILE_ENABLED == "true" ]]; then
 fi
 
 if [[ $DTYPE == "fp8" ]]; then
-    if [[ $GPU_TYPE == "h100" ]]; then
-        export FP8_RECIPE=${FP8_RECIPE:-fp8_cs}
-    else
-        export FP8_RECIPE=${FP8_RECIPE:-fp8_mx}
-    fi
+    export FP8_RECIPE=${FP8_RECIPE:-fp8_mx}
     export FP8_RECIPE=${FP8_RECIPE,,}
     COMPUTE_DTYPE=$FP8_RECIPE
 else
@@ -182,7 +164,7 @@ else
     GPUS_PER_NODE=8
 fi
 
-if [[ $DTYPE == "bf16" ]] && [[ $MODEL_SIZE == "235b" ]] && [[ $GPU_TYPE != "h100" ]]; then
+if [[ $DTYPE == "bf16" ]]; then
     export NCCL_IB_QPS_PER_CONNECTION=${NCCL_IB_QPS_PER_CONNECTION:-4}
 fi
 

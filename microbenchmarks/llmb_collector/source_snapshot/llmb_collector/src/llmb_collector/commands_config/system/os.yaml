@@ -14,13 +14,76 @@
 # limitations under the License.
 
 commands:
+  dmi:
+    description: System, BIOS and board identification from DMI, without serials or UUIDs.
+    parser: dmi
+    argv:
+      - grep
+      - -s
+      - -H
+      - .
+      - /sys/class/dmi/id/sys_vendor
+      - /sys/class/dmi/id/product_name
+      - /sys/class/dmi/id/product_family
+      - /sys/class/dmi/id/product_version
+      - /sys/class/dmi/id/bios_vendor
+      - /sys/class/dmi/id/bios_version
+      - /sys/class/dmi/id/bios_date
+      - /sys/class/dmi/id/chassis_type
+      - /sys/class/dmi/id/board_vendor
+      - /sys/class/dmi/id/board_name
   hostnamectl:
     description: Host operating system and chassis metadata.
+    parser: hostnamectl
     argv:
       - hostnamectl
       - --json=pretty
   lsb_release:
     description: Linux distribution release information.
+    parser: lsb_release
     argv:
       - lsb_release
       - -a
+  os_release:
+    description: Operating system identification from /etc/os-release, or /usr/lib/os-release when it is absent.
+    parser: os_release
+    argv:
+      - sh
+      - -c
+      - "if [ -e /etc/os-release ]; then cat /etc/os-release; else cat /usr/lib/os-release; fi"
+  uname:
+    description: Kernel name, release, version and machine architecture.
+    parser: uname
+    argv:
+      - uname
+      - -s
+      - -r
+      - -v
+      - -m
+  kernel_cmdline:
+    description: Linux kernel boot arguments.
+    parser: null
+    argv:
+      - cat
+      - /proc/cmdline
+  virtualization:
+    description: Detected virtualization technology, or none on bare metal.
+    parser: null
+    argv:
+      - sh
+      - -c
+      - >-
+        output=$(systemd-detect-virt); status=$?;
+        if [ -n "$output" ]; then printf '%s\n' "$output"; fi;
+        if [ "$status" -eq 1 ] && [ "$output" = none ]; then exit 0; fi;
+        exit "$status"
+  smmu_messages:
+    description: SMMU, CMDQV, and NVDA200C messages from the kernel log, if readable.
+    parser: null
+    argv:
+      - bash
+      - -c
+      - >-
+        set -o pipefail;
+        dmesg | awk 'tolower($0) ~ /smmu|cmdqv|nvda200c/ &&
+        tolower($0) !~ /command line:|unknown kernel command line parameters/'

@@ -1,16 +1,16 @@
 {
   "projects": [
     {
-      "commit": "233bd329ea9bfcbc7d9184df00f46f2f66c0e644",
+      "commit": "ef25a21ec6c0575ecaec2734d260f9bdf9032710",
       "directory": "llmb_collector",
       "package": "llmb-collector",
-      "tag": "main"
+      "tag": "v0.6.0"
     },
     {
-      "commit": "6653e0b8f3768ba2a8ca22959b1c2739116ea12f",
+      "commit": "2eca3dd495d3d214c31549d3765833bd7036ee25",
       "directory": "llmb_capabilities",
       "package": "llmb-capabilities",
-      "tag": "main"
+      "tag": "v1.2.1"
     }
   ],
   "schema_version": 1

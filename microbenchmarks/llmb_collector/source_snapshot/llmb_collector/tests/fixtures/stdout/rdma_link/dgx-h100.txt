@@ -1,0 +1,12 @@
+link mlx5_0/1 subnet_prefix fe80:0000:0000:0000 lid 2437 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_1/1 subnet_prefix fe80:0000:0000:0000 lid 165 sm_lid 1395 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_2/1 state DOWN physical_state DISABLED netdev enp41s0f1np1 
+link mlx5_3/1 subnet_prefix fe80:0000:0000:0000 lid 2464 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_4/1 subnet_prefix fe80:0000:0000:0000 lid 1794 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_5/1 subnet_prefix fe80:0000:0000:0000 lid 2424 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_6/1 subnet_prefix fe80:0000:0000:0000 lid 1802 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_7/1 subnet_prefix fe80:0000:0000:0000 lid 432 sm_lid 1395 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_8/1 state DOWN physical_state DISABLED netdev enp170s0f1np1 
+link mlx5_9/1 subnet_prefix fe80:0000:0000:0000 lid 1831 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_10/1 subnet_prefix fe80:0000:0000:0000 lid 1818 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 
+link mlx5_11/1 subnet_prefix fe80:0000:0000:0000 lid 1786 sm_lid 24 lmc 0 state ACTIVE physical_state LINK_UP 

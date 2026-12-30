@@ -5,11 +5,11 @@
 general:
   workload: nccl
   workload_type: microbenchmark
-  framework: megatron_bridge
+  framework: nccl-tests
 
 container:
   images: 
-    - 'nvcr.io#nvidia/nemo:26.08.01'
+    - 'nvcr.io#nvidia/nemo:26.10.01'
 
 repositories:
   comms-perf:
@@ -32,8 +32,9 @@ setup:
 
 # Run
 run:
-  launcher_type: 'sbatch'
+  launcher_type: 'configured_sbatch'
   launch_script: 'launch.sh'
+  execution_targets: [slurm, kubernetes]  # on kubernetes, launch.sh submits one testset.toml test (NCCL_TEST) per WorkloadRun
 
   gpu_configs:
     gb300:

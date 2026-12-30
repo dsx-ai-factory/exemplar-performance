@@ -10,6 +10,7 @@
 //! drain, evidence, and checked cleanup path.
 
 mod cgroup_memory;
+mod openshell;
 
 use crate::network_enforcement::{
     load_network_enforcement_report, validate_workload_mount_sources, DockerNetworkBinding,
@@ -29,10 +30,10 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +50,7 @@ const PROFILER_VERSION: &str = "container-coordinated-profiler.v1";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const ATTACH_POLL: Duration = Duration::from_millis(10);
 const DESCENDANT_GRACE: Duration = Duration::from_secs(1);
+const RUNTIME_SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 const MAX_TASK_LOG_BYTES: u64 = 1 << 30;
 const MAX_TASK_CONTROL_BYTES: u64 = 4096;
@@ -194,10 +196,21 @@ pub struct ProfileConfig {
     pub network_policy_external_network: String,
     pub docker: String,
     pub enroot: String,
+    pub openshell: String,
+    /// Resolve `openshell` from a managed gateway before preflight (`crate::openshell_managed`).
+    pub openshell_managed: bool,
+    /// Extra writable OpenShell sandbox paths, such as ATIF patch roots.
+    pub openshell_read_write: Vec<String>,
     pub attach_timeout: Duration,
     pub workload_identity: Option<Value>,
     pub source_identity: Option<Value>,
     pub expected_outcome: Option<Value>,
+    /// Commit the container's files after the run, for a checkpoint, to an
+    /// image whose tag starts with this label.
+    pub checkpoint_label: Option<String>,
+    pub pause_on_launch: Option<String>,
+    /// Per-process exit accounting from an AgentScry sidecar (Docker only).
+    pub agentscry: Option<crate::process_accounting::AgentScryConfig>,
 }
 
 impl ProfileConfig {
@@ -254,10 +267,16 @@ impl ProfileConfig {
             network_policy_external_network: DEFAULT_EXTERNAL_NETWORK.to_owned(),
             docker: "docker".to_owned(),
             enroot: "enroot".to_owned(),
+            openshell: "openshell".to_owned(),
+            openshell_managed: false,
+            openshell_read_write: Vec::new(),
             attach_timeout: Duration::from_secs(20),
             workload_identity: None,
             source_identity: None,
             expected_outcome: None,
+            checkpoint_label: None,
+            pause_on_launch: None,
+            agentscry: None,
         }
     }
 
@@ -453,6 +472,7 @@ struct ParsedArguments {
     scheduler_cpu_tolerance_sec: f64,
     docker: String,
     enroot: String,
+    agentscry: crate::process_accounting::AgentScryArguments,
 }
 
 impl ParsedArguments {
@@ -642,6 +662,9 @@ fn parse_arguments(arguments: &[OsString]) -> Result<Option<ProfileConfig>, Prof
             }
             "--docker" => parsed.docker = take()?,
             "--enroot" => parsed.enroot = take()?,
+            "--agentscry-dir" => parsed.agentscry.dir = Some(take()?),
+            "--agentscry-image" => parsed.agentscry.image = Some(take()?),
+            "--agentscry-python" => parsed.agentscry.python = Some(take()?),
             "--" => {
                 return Err(ProfileError::new("unrecognized arguments after --"));
             }
@@ -880,11 +903,18 @@ fn validate_parsed(parsed: ParsedArguments) -> Result<ProfileConfig, ProfileErro
             "--verification-command requires --profile-set or --coordinated-baseline",
         ));
     }
+    let agentscry = parsed.agentscry.finish().map_err(ProfileError::new)?;
+    if agentscry.is_some() && parsed.runtime != "docker" {
+        return Err(ProfileError::new(
+            "--agentscry-dir requires --runtime docker",
+        ));
+    }
     if parsed.terminate_descendants_at_finish
         && parsed.profile_sets.is_empty()
         && !parsed.scheduler_concurrency
         && !parsed.proc_stat_comparison
         && !parsed.memory_profile
+        && agentscry.is_none()
     {
         return Err(ProfileError::new(
             "--terminate-descendants-at-finish requires an active host-side profiler",
@@ -901,6 +931,7 @@ fn validate_parsed(parsed: ParsedArguments) -> Result<ProfileConfig, ProfileErro
     Ok(ProfileConfig {
         runtime: parsed.runtime,
         run_wave_start_gate: false,
+        pause_on_launch: None,
         image,
         command,
         output_dir,
@@ -943,10 +974,15 @@ fn validate_parsed(parsed: ParsedArguments) -> Result<ProfileConfig, ProfileErro
         network_policy_external_network: parsed.network_external,
         docker: parsed.docker,
         enroot: parsed.enroot,
+        openshell: "openshell".to_owned(),
+        openshell_managed: false,
+        openshell_read_write: Vec::new(),
         attach_timeout: Duration::from_secs_f64(parsed.scheduler_attach_timeout_sec),
         workload_identity: None,
         source_identity: None,
         expected_outcome: None,
+        checkpoint_label: None,
+        agentscry,
     })
 }
 
@@ -978,6 +1014,16 @@ fn parse_mount_source(value: &str) -> Option<&str> {
     } else {
         value.split(':').next()
     }
+}
+
+fn mount_read_only(mount: &str) -> bool {
+    mount
+        .split(',')
+        .any(|value| matches!(value.trim(), "readonly" | "ro"))
+        || mount
+            .split(':')
+            .nth(2)
+            .is_some_and(|value| value.split(',').any(|option| option == "ro"))
 }
 
 fn validate_mounts(mounts: &[String]) -> Result<(), ProfileError> {
@@ -1075,6 +1121,69 @@ fn command_output(
         .args(arguments)
         .output()
         .map_err(|error| ProfileError::new(format!("unable to execute {command:?}: {error}")))
+}
+
+/// Like `command_output`, but once `timeout` passes or `cancelled` returns
+/// true it stops the command's process group and fails: SIGTERM first, which
+/// sudo relays to a client it runs as root, then SIGKILL. Output goes to
+/// memory files, so a helper that keeps them open cannot block the read.
+fn bounded_command_output(
+    command: &str,
+    arguments: &[&OsStr],
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<std::process::Output, ProfileError> {
+    let capture = || -> io::Result<File> {
+        let fd = unsafe { libc::memfd_create(b"tasktrace-output\0".as_ptr().cast(), 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    };
+    let (mut stdout, mut stderr) = (capture()?, capture()?);
+    let mut child = Command::new(command)
+        .args(arguments)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()
+        .map_err(|error| ProfileError::new(format!("unable to execute {command:?}: {error}")))?;
+    let deadline = monotonic_ns().saturating_add(timeout.as_nanos() as u64);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let reason = if cancelled() {
+            "was interrupted".to_owned()
+        } else if monotonic_ns() >= deadline {
+            format!("timed out after {timeout:?}")
+        } else {
+            thread::sleep(ATTACH_POLL);
+            continue;
+        };
+        let group = -(child.id() as libc::pid_t);
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        let grace = monotonic_ns().saturating_add(DESCENDANT_GRACE.as_nanos() as u64);
+        while matches!(child.try_wait(), Ok(None)) && monotonic_ns() < grace {
+            thread::sleep(ATTACH_POLL);
+        }
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        // Reap it once SIGKILL lands, without making the caller wait.
+        thread::spawn(move || child.wait());
+        return Err(ProfileError::new(format!("{command:?} {reason}")));
+    };
+    let read = |file: &mut File| -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: read(&mut stdout)?,
+        stderr: read(&mut stderr)?,
+    })
 }
 
 fn command_text(
@@ -1332,11 +1441,23 @@ fn preflight_runtime(config: &ProfileConfig) -> Result<Option<Value>, ProfileErr
 }
 
 fn validate_config(config: &ProfileConfig) -> Result<(), ProfileError> {
-    if !matches!(config.runtime.as_str(), "docker" | "enroot") {
+    if !matches!(config.runtime.as_str(), "docker" | "enroot" | "openshell") {
         return Err(ProfileError::new(format!(
             "unsupported container runtime: {:?}",
             config.runtime
         )));
+    }
+    if let Some(label) = &config.pause_on_launch {
+        if config.runtime != "docker" {
+            return Err(ProfileError::new(
+                "--pause-on-launch requires --runtime docker",
+            ));
+        }
+        if label.is_empty() || label.contains('=') || label.chars().any(char::is_whitespace) {
+            return Err(ProfileError::new(format!(
+                "--pause-on-launch label must be nonempty without '=' or whitespace: {label:?}"
+            )));
+        }
     }
     if config.image.trim().is_empty() {
         return Err(ProfileError::new("image must be a nonempty string"));
@@ -1346,6 +1467,14 @@ fn validate_config(config: &ProfileConfig) -> Result<(), ProfileError> {
     }
     if config.shell.trim().is_empty() {
         return Err(ProfileError::new("shell must be a nonempty string"));
+    }
+    if let Some(agentscry) = &config.agentscry {
+        if config.runtime != "docker" {
+            return Err(ProfileError::new(
+                "AgentScry process accounting requires the Docker runtime",
+            ));
+        }
+        agentscry.validate().map_err(ProfileError::new)?;
     }
     if config.string_limit == 0 {
         return Err(ProfileError::new("strace string limit must be positive"));
@@ -1394,6 +1523,9 @@ fn validate_config(config: &ProfileConfig) -> Result<(), ProfileError> {
         return enroot_runtime_config(config, harness.path.clone(), network_evidence_path)
             .validate()
             .map_err(ProfileError::from);
+    }
+    if config.runtime == "openshell" {
+        return openshell::validate(config);
     }
     if config
         .cpu_limit
@@ -1624,6 +1756,9 @@ pub fn preflight_profile(config: &ProfileConfig) -> Result<Value, ProfileError> 
     preflight_output(&config.output_dir)?;
     if config.runtime == "enroot" {
         return preflight_enroot_profile(config);
+    }
+    if config.runtime == "openshell" {
+        return openshell::preflight(config);
     }
     let scheduler_preflight = preflight_runtime(config)?;
     if config.proc_stat_comparison {
@@ -2610,7 +2745,14 @@ impl RunningContainer {
         );
         let name = format!("tasktrace-profile-{random_hex}");
         let mut command = Command::new(&config.docker);
-        command.args(["run", "--rm", "--name", &name]);
+        command.arg("run");
+        if config.checkpoint_label.is_none() {
+            command.arg("--rm");
+        }
+        command.args(["--name", &name]);
+        if let Some(label) = &config.pause_on_launch {
+            command.args(["--label", &format!("tasktrace.pause-on-launch={label}")]);
+        }
         if config.effective_strace_mode() != StraceMode::None {
             command.args(["--cap-add", "SYS_PTRACE"]);
             command.args(["--security-opt", "seccomp=unconfined"]);
@@ -2768,6 +2910,82 @@ impl RunningContainer {
             .map_err(Into::into)
     }
 
+    /// Signal one measured descendant as container root, for when the host
+    /// `kill()` returned EPERM. Like the host path, it rechecks the start time
+    /// right before signaling. Returns false when the process exited or changed.
+    fn signal_descendant(
+        &self,
+        root_pid: u32,
+        host_pid: u32,
+        start_ticks: u64,
+        signal: libc::c_int,
+        cancelled: Cancelled,
+    ) -> Result<bool, ProfileError> {
+        let docker = |arguments: &[&OsStr]| {
+            bounded_command_output(&self.docker, arguments, RUNTIME_SIGNAL_TIMEOUT, cancelled)
+            .map_err(|error| {
+                ProfileError::new(format!(
+                    "unable to signal measured descendant PID {host_pid} inside owned container: {error}"
+                ))
+            })
+        };
+        let inspection = docker(&[
+            OsStr::new("inspect"),
+            OsStr::new("--format"),
+            OsStr::new("{{.State.Pid}}"),
+            OsStr::new(&self.name),
+        ])?;
+        if !inspection.status.success()
+            || String::from_utf8_lossy(&inspection.stdout).trim() != root_pid.to_string()
+        {
+            return Err(ProfileError::new(
+                "refusing container-mediated signaling after container identity changed",
+            ));
+        }
+        let root_status = fs::read_to_string(format!("/proc/{root_pid}/status"))?;
+        let Ok(status) = fs::read_to_string(format!("/proc/{host_pid}/status")) else {
+            return Ok(false);
+        };
+        let namespace_pid = container_namespace_pid(&root_status, &status).ok_or_else(|| {
+            ProfileError::new(format!(
+                "unable to resolve container PID for measured descendant {host_pid}"
+            ))
+        })?;
+        // Exit 75: the PID is gone or now names another process. Exit 76: the
+        // process is still there but kill failed.
+        let script = r#"pid=$1 expected=$2 sig=$3
+IFS= read -r stat < "/proc/$pid/stat" || exit 75
+fields=${stat##*) }
+set -- $fields
+[ "$#" -ge 20 ] || exit 75
+shift 19
+[ "$1" = "$expected" ] || exit 75
+kill -"$sig" "$pid" || { [ ! -e "/proc/$pid" ] && exit 75; exit 76; }"#;
+        let output = docker(&[
+            OsStr::new("exec"),
+            OsStr::new("--user"),
+            OsStr::new("0"),
+            OsStr::new(&self.name),
+            OsStr::new("/bin/sh"),
+            OsStr::new("-c"),
+            OsStr::new(script),
+            OsStr::new("tasktrace-descendant-signal"),
+            OsStr::new(&namespace_pid.to_string()),
+            OsStr::new(&start_ticks.to_string()),
+            OsStr::new(&signal.to_string()),
+        ])?;
+        if output.status.success() {
+            Ok(true)
+        } else if output.status.code() == Some(75) {
+            Ok(false)
+        } else {
+            Err(ProfileError::new(format!(
+                "unable to signal measured descendant PID {host_pid} inside owned container: {}",
+                output_diagnostic(&output)
+            )))
+        }
+    }
+
     fn force_remove(&mut self) -> Result<(), ProfileError> {
         if self.cleanup_complete {
             return Ok(());
@@ -2850,6 +3068,130 @@ impl RunningContainer {
         self.cleanup_complete = true;
         Ok(())
     }
+
+    /// Save the exited container's files as a tagged image for a checkpoint,
+    /// then remove the container. A checkpoint keeps files, not processes, so
+    /// record the processes still running at the finish gate with it. The
+    /// image keeps this run's environment, so blank the optional harness
+    /// commands a later run might not set again.
+    fn commit_checkpoint(
+        &mut self,
+        label: &str,
+        environment: &[String],
+        left_running: &[Value],
+    ) -> Result<(Value, CheckpointImage), ProfileError> {
+        let tag = format!(
+            "tasktrace-checkpoint:{label}-{}",
+            self.name.trim_start_matches("tasktrace-profile-")
+        );
+        // `docker commit` leaves out the files in Docker volumes, such as a
+        // VOLUME the image declares, so record where the container has any.
+        let mounts = command_output(
+            &self.docker,
+            &[
+                "inspect",
+                "--format",
+                "{{json .Mounts}}",
+                self.name.as_str(),
+            ]
+            .map(OsStr::new),
+        )?;
+        let unsaved_volumes: Vec<String> = serde_json::from_slice::<Vec<Value>>(&mounts.stdout)
+            .ok()
+            .filter(|_| mounts.status.success())
+            .ok_or_else(|| {
+                ProfileError::new(format!(
+                    "could not list the container's mounts: {}",
+                    output_diagnostic(&mounts)
+                ))
+            })?
+            .iter()
+            .filter(|mount| mount["Type"] == "volume")
+            .filter_map(|mount| mount["Destination"].as_str().map(str::to_owned))
+            .collect();
+        // The image keeps the container's environment. Blank the commands
+        // that already ran, and the `--env` values, which can hold secrets and
+        // which a resumed profile passes again.
+        let mut arguments = vec!["commit".to_owned()];
+        for name in [
+            "TASKTRACE_PROFILE_PREPARE_COMMAND",
+            "TASKTRACE_PROFILE_VERIFICATION_COMMAND",
+        ]
+        .into_iter()
+        .chain(environment.iter().map(|assignment| {
+            assignment
+                .split_once('=')
+                .map_or(assignment.as_str(), |(name, _)| name)
+        })) {
+            arguments.extend(["--change".to_owned(), format!("ENV {name}=")]);
+        }
+        // It keeps the container's labels too. Empty the `--pause-on-launch`
+        // group, so containers started from the checkpoint are not counted in
+        // it.
+        arguments.extend([
+            "--change".to_owned(),
+            "LABEL tasktrace.pause-on-launch=".to_owned(),
+        ]);
+        arguments.extend([self.name.clone(), tag.clone()]);
+        let output = command_output(
+            &self.docker,
+            &arguments.iter().map(OsStr::new).collect::<Vec<_>>(),
+        )?;
+        if !output.status.success() {
+            return Err(ProfileError::new(format!(
+                "could not save the checkpoint image: {}",
+                output_diagnostic(&output)
+            )));
+        }
+        let image = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let saved = CheckpointImage {
+            docker: self.docker.clone(),
+            tag: Some(tag.clone()),
+        };
+        self.force_remove()?;
+        Ok((
+            json!({
+                "image": image,
+                "tag": tag,
+                "left_running": left_running,
+                "unsaved_volumes": unsaved_volumes,
+            }),
+            saved,
+        ))
+    }
+}
+
+/// The image a `--save-checkpoint` run committed. Dropping it removes the
+/// image, so a run that fails before its checkpoint is written leaves none
+/// behind.
+#[derive(Debug)]
+pub struct CheckpointImage {
+    docker: String,
+    tag: Option<String>,
+}
+
+impl CheckpointImage {
+    /// An image that `docker` removes by `tag`.
+    #[cfg(test)]
+    pub fn new(docker: &str, tag: &str) -> Self {
+        Self {
+            docker: docker.to_owned(),
+            tag: Some(tag.to_owned()),
+        }
+    }
+
+    /// Leave the image to the checkpoint written for it.
+    pub fn keep(mut self) {
+        self.tag = None;
+    }
+}
+
+impl Drop for CheckpointImage {
+    fn drop(&mut self) {
+        if let Some(tag) = &self.tag {
+            let _ = command_output(&self.docker, &["image", "rm", tag].map(OsStr::new));
+        }
+    }
 }
 
 fn output_diagnostic(output: &std::process::Output) -> String {
@@ -2921,8 +3263,7 @@ fn release_fifo(
     timeout: Duration,
     cancel_requested: Option<&dyn Fn() -> bool>,
 ) -> Result<(), ProfileError> {
-    let deadline =
-        monotonic_ns().saturating_add(timeout.min(Duration::from_secs(1)).as_nanos() as u64);
+    let deadline = monotonic_ns().saturating_add(timeout.as_nanos() as u64);
     loop {
         if cancellation_requested(cancel_requested) {
             return Err(ProfileError::new(
@@ -2951,30 +3292,103 @@ fn release_fifo(
     }
 }
 
-fn inspect_container(
+/// Pause the container, then wait until something else unpauses it; returns both timestamps.
+fn pause_until_unpaused(
     config: &ProfileConfig,
-    container: &RunningContainer,
-) -> Result<(u32, String, Option<i64>), ProfileError> {
-    let output = command_output(
+    container: &mut RunningContainer,
+    cgroup: &Path,
+    cancel_requested: Option<&dyn Fn() -> bool>,
+    observer: &mut dyn FnMut() -> Result<(), ProfileError>,
+) -> Result<(u64, u64), ProfileError> {
+    command_text(
         &config.docker,
-        &[OsStr::new("inspect"), OsStr::new(&container.name)],
+        &[OsStr::new("pause"), OsStr::new(&container.name)],
+        "docker pause",
     )?;
+    let paused_ns = monotonic_ns();
+    eprintln!(
+        "{} is paused before measurement; waiting for docker unpause (label tasktrace.pause-on-launch={})",
+        container.name,
+        config.pause_on_launch.as_deref().unwrap_or_default()
+    );
+    let events = cgroup.join("cgroup.events");
+    let wait_ms = ATTACH_POLL.as_millis().max(1) as i32;
+    loop {
+        if cancellation_requested(cancel_requested) {
+            return Err(ProfileError::new(
+                "interrupted while waiting for docker unpause",
+            ));
+        }
+        // Checked before the read: removing the container also removes its cgroup.
+        if let Some(status) = container.status()? {
+            return Err(ProfileError::new(format!(
+                "container exited while paused (status {}): {}",
+                status.code().unwrap_or(-1),
+                container.diagnostic()
+            )));
+        }
+        let mut state = String::new();
+        let file = File::open(&events)
+            .and_then(|mut file| file.read_to_string(&mut state).map(|_| file))
+            .map_err(|error| {
+                ProfileError::new(format!("unable to read {}: {error}", events.display()))
+            })?;
+        match state.lines().find_map(|line| line.strip_prefix("frozen ")) {
+            Some("0") => return Ok((paused_ns, monotonic_ns())),
+            Some("1") => {}
+            _ => {
+                return Err(ProfileError::new(format!(
+                    "no frozen state in {}",
+                    events.display()
+                )))
+            }
+        }
+        observer()?;
+        // cgroupfs raises POLLPRI once the file changes after the read above, so
+        // the thaw usually wakes this at once; the kernel sends a file at most one
+        // change notice per 10 ms. The timeout keeps sampling every ATTACH_POLL.
+        let mut change = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut change, 1, wait_ms) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(ProfileError::new(format!(
+                    "unable to wait for {} to change: {error}",
+                    events.display()
+                )));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ContainerInspection {
+    id: String,
+    name: String,
+    pid: u32,
+    cpuset_cpus: String,
+    nano_cpus: Option<i64>,
+    network_mode: Option<String>,
+}
+
+fn inspect_container(docker: &str, name: &str) -> Result<ContainerInspection, ProfileError> {
+    let output = command_output(docker, &[OsStr::new("inspect"), OsStr::new(name)])?;
     if !output.status.success() {
         return Err(ProfileError::new(format!(
-            "unable to inspect running profiler container: {}",
-            container.diagnostic()
+            "unable to inspect running container {name}: {}",
+            output_diagnostic(&output)
         )));
     }
-    let payload: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-        ProfileError::new("Docker returned malformed container inspection evidence")
-    })?;
+    let malformed = || ProfileError::new("Docker returned malformed container inspection evidence");
+    let payload: Value = serde_json::from_slice(&output.stdout).map_err(|_| malformed())?;
     let row = payload
         .as_array()
         .filter(|rows| rows.len() == 1)
         .and_then(|rows| rows[0].as_object())
-        .ok_or_else(|| {
-            ProfileError::new("Docker returned malformed container inspection evidence")
-        })?;
+        .ok_or_else(malformed)?;
     let pid = row
         .get("State")
         .and_then(Value::as_object)
@@ -2982,18 +3396,20 @@ fn inspect_container(
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value > 0)
-        .ok_or_else(|| ProfileError::new("profiler container is not running"))?;
+        .ok_or_else(|| ProfileError::new(format!("container {name} is not running")))?;
     let host = row
         .get("HostConfig")
         .and_then(Value::as_object)
         .ok_or_else(|| ProfileError::new("Docker inspection omitted HostConfig"))?;
-    let cpuset = host
-        .get("CpusetCpus")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let nano_cpus = host.get("NanoCpus").and_then(Value::as_i64);
-    Ok((pid, cpuset, nano_cpus))
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(ToOwned::to_owned);
+    Ok(ContainerInspection {
+        id: text(row.get("Id")).ok_or_else(malformed)?,
+        name: name.to_owned(),
+        pid,
+        cpuset_cpus: text(host.get("CpusetCpus")).unwrap_or_default(),
+        nano_cpus: host.get("NanoCpus").and_then(Value::as_i64),
+        network_mode: text(host.get("NetworkMode")),
+    })
 }
 
 fn read_cgroup_limit(
@@ -3217,11 +3633,10 @@ fn read_cgroup_pids(path: &Path, output: &mut BTreeSet<u32>) -> Result<(), Profi
     Ok(())
 }
 
-fn cgroup_descendants(path: &Path, root_pid: u32) -> Result<Vec<u32>, ProfileError> {
+fn cgroup_descendants(path: &Path, excluded: &BTreeSet<u32>) -> Result<Vec<u32>, ProfileError> {
     let mut pids = BTreeSet::new();
     read_cgroup_pids(path, &mut pids)?;
-    pids.remove(&root_pid);
-    Ok(pids.into_iter().collect())
+    Ok(pids.difference(excluded).copied().collect())
 }
 
 fn process_start_ticks(pid: u32) -> Option<u64> {
@@ -3262,69 +3677,178 @@ fn process_snapshot(pid: u32) -> Value {
     })
 }
 
+/// The PID of the process with `status` in the PID namespace of the container
+/// whose init has `root_status` (both `/proc/<pid>/status` texts). The init's
+/// `NSpid` depth picks the level, so the workload's own namespaces don't count.
+fn container_namespace_pid(root_status: &str, status: &str) -> Option<u32> {
+    let namespace_ids = |status: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .and_then(|value| {
+                value
+                    .split_whitespace()
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+            })
+    };
+    let root_ids = namespace_ids(root_status).filter(|ids| ids.last() == Some(&1))?;
+    namespace_ids(status)?
+        .get(root_ids.len() - 1)
+        .copied()
+        .filter(|pid| *pid > 1)
+}
+
+#[derive(Clone, Debug, Default)]
+struct SignaledDescendants {
+    pids: Vec<u32>,
+    // The subset signaled through the container runtime after EPERM.
+    through_runtime: Vec<u32>,
+}
+
+/// Whether the profile was cancelled, readable from the signaling thread.
+type Cancelled<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// Signals a descendant (host PID, start time, signal) through the container
+/// runtime after the host `kill()` returns EPERM; false when it is gone.
+type RuntimeSignal<'a> =
+    &'a (dyn Fn(u32, u64, libc::c_int, Cancelled<'_>) -> Result<bool, ProfileError> + Sync);
+
 fn signal_scoped_descendants(
     cgroup: &Path,
-    root_pid: u32,
+    excluded: &BTreeSet<u32>,
     signal: libc::c_int,
-) -> Result<Vec<u32>, ProfileError> {
-    let candidates: BTreeMap<_, _> = cgroup_descendants(cgroup, root_pid)?
+    runtime_signal: Option<RuntimeSignal>,
+    cancelled: Cancelled,
+) -> Result<SignaledDescendants, ProfileError> {
+    let candidates: BTreeMap<_, _> = cgroup_descendants(cgroup, excluded)?
         .into_iter()
         .map(|pid| (pid, process_start_ticks(pid)))
         .collect();
-    let mut signaled = Vec::new();
+    let mut signaled = SignaledDescendants::default();
     for (pid, start_ticks) in candidates {
-        if start_ticks.is_none()
-            || process_start_ticks(pid) != start_ticks
-            || !cgroup_descendants(cgroup, root_pid)?.contains(&pid)
+        let Some(start_ticks) = start_ticks else {
+            continue;
+        };
+        if process_start_ticks(pid) != Some(start_ticks)
+            || !cgroup_descendants(cgroup, excluded)?.contains(&pid)
         {
             continue;
         }
         let result = unsafe { libc::kill(pid as libc::pid_t, signal) };
         if result == 0 {
-            signaled.push(pid);
-        } else if !matches!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH)) {
-            return Err(ProfileError::new(format!(
-                "unable to signal measured descendant PID {pid}: {}",
-                io::Error::last_os_error()
-            )));
+            signaled.pids.push(pid);
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        match (error.raw_os_error(), runtime_signal) {
+            (Some(libc::ESRCH), _) => {}
+            (Some(libc::EPERM), Some(runtime_signal)) => {
+                if runtime_signal(pid, start_ticks, signal, cancelled)? {
+                    signaled.pids.push(pid);
+                    signaled.through_runtime.push(pid);
+                }
+            }
+            _ => {
+                return Err(ProfileError::new(format!(
+                    "unable to signal measured descendant PID {pid}: {error}"
+                )))
+            }
         }
     }
     Ok(signaled)
+}
+
+/// Runs one signal pass on its own thread. This thread keeps calling
+/// `observer`, so samplers keep their interval during slow Docker calls, and
+/// passes a cancellation on to the Docker call in flight.
+fn signal_scoped_descendants_observed(
+    cgroup: &Path,
+    excluded: &BTreeSet<u32>,
+    signal: libc::c_int,
+    runtime_signal: Option<RuntimeSignal>,
+    cancel_requested: Option<&dyn Fn() -> bool>,
+    mut observer: Option<&mut (dyn FnMut() -> Result<(), ProfileError> + '_)>,
+) -> Result<SignaledDescendants, ProfileError> {
+    let cancelled = AtomicBool::new(false);
+    let is_cancelled = || cancelled.load(Ordering::SeqCst);
+    thread::scope(|scope| {
+        let pass = scope.spawn(|| {
+            signal_scoped_descendants(cgroup, excluded, signal, runtime_signal, &is_cancelled)
+        });
+        let mut observed = Ok(());
+        while !pass.is_finished() {
+            if cancellation_requested(cancel_requested) {
+                cancelled.store(true, Ordering::SeqCst);
+            }
+            if let (true, Some(observer)) = (observed.is_ok(), observer.as_mut()) {
+                observed = observer();
+            }
+            thread::sleep(ATTACH_POLL);
+        }
+        let signaled = pass
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        observed.map(|()| signaled)
+    })
 }
 
 #[derive(Clone, Debug)]
 struct DescendantDrain {
     initial: Vec<Value>,
     remaining: Vec<Value>,
-    signaled_term: Vec<u32>,
-    signaled_kill: Vec<u32>,
+    signaled_term: SignaledDescendants,
+    signaled_kill: SignaledDescendants,
     waited_ns: u64,
 }
 
+impl DescendantDrain {
+    fn signaled_report(&self) -> Value {
+        json!({
+            "sigterm": self.signaled_term.pids,
+            "sigkill": self.signaled_kill.pids,
+            "through_container_runtime": {
+                "sigterm": self.signaled_term.through_runtime,
+                "sigkill": self.signaled_kill.through_runtime,
+            },
+        })
+    }
+}
+
 fn wait_for_descendants(
-    config: &ProfileConfig,
+    terminate: bool,
     cgroup: &Path,
-    root_pid: u32,
+    excluded: &BTreeSet<u32>,
+    runtime_signal: Option<RuntimeSignal>,
     cancel_requested: Option<&dyn Fn() -> bool>,
     mut observer: Option<&mut dyn FnMut() -> Result<(), ProfileError>>,
 ) -> Result<DescendantDrain, ProfileError> {
     let started = monotonic_ns();
-    let initial_pids = cgroup_descendants(cgroup, root_pid)?;
+    let initial_pids = cgroup_descendants(cgroup, excluded)?;
     let initial = initial_pids
         .iter()
         .map(|pid| process_snapshot(*pid))
         .collect();
-    let mut signaled_term = Vec::new();
-    let mut signaled_kill = Vec::new();
-    if config.terminate_descendants_at_finish && !initial_pids.is_empty() {
-        signaled_term = signal_scoped_descendants(cgroup, root_pid, libc::SIGTERM)?;
+    let mut signaled_term = SignaledDescendants::default();
+    let mut signaled_kill = SignaledDescendants::default();
+    if terminate && !initial_pids.is_empty() {
+        signaled_term = signal_scoped_descendants_observed(
+            cgroup,
+            excluded,
+            libc::SIGTERM,
+            runtime_signal,
+            cancel_requested,
+            observer.as_deref_mut(),
+        )?;
     }
-    let first_deadline = started.saturating_add(DESCENDANT_GRACE.as_nanos() as u64);
+    // From the last SIGTERM: signals sent through Docker can take a while.
+    let first_deadline = monotonic_ns().saturating_add(DESCENDANT_GRACE.as_nanos() as u64);
     loop {
         if let Some(observer) = observer.as_mut() {
             observer()?;
         }
-        let pids = cgroup_descendants(cgroup, root_pid)?;
+        let pids = cgroup_descendants(cgroup, excluded)?;
         if pids.is_empty() {
             return Ok(DescendantDrain {
                 initial,
@@ -3342,14 +3866,21 @@ fn wait_for_descendants(
         }
         thread::sleep(ATTACH_POLL);
     }
-    if config.terminate_descendants_at_finish {
-        signaled_kill = signal_scoped_descendants(cgroup, root_pid, libc::SIGKILL)?;
+    if terminate {
+        signaled_kill = signal_scoped_descendants_observed(
+            cgroup,
+            excluded,
+            libc::SIGKILL,
+            runtime_signal,
+            cancel_requested,
+            observer.as_deref_mut(),
+        )?;
         let deadline = monotonic_ns().saturating_add(DESCENDANT_GRACE.as_nanos() as u64);
         loop {
             if let Some(observer) = observer.as_mut() {
                 observer()?;
             }
-            let pids = cgroup_descendants(cgroup, root_pid)?;
+            let pids = cgroup_descendants(cgroup, excluded)?;
             if pids.is_empty() || monotonic_ns() >= deadline {
                 break;
             }
@@ -3359,7 +3890,7 @@ fn wait_for_descendants(
             thread::sleep(ATTACH_POLL);
         }
     }
-    let remaining_pids = cgroup_descendants(cgroup, root_pid)?;
+    let remaining_pids = cgroup_descendants(cgroup, excluded)?;
     Ok(DescendantDrain {
         initial,
         remaining: remaining_pids
@@ -3775,7 +4306,7 @@ fn mount_provenance(mounts: &[String], controller_digest: &str) -> Result<Value,
         rows.push(json!({
             "kind": "bind",
             "target": target,
-            "read_only": mount.split(',').any(|value| matches!(value.trim(), "readonly" | "ro")) || mount.split(':').nth(2).is_some_and(|value| value.split(',').any(|option| option == "ro")),
+            "read_only": mount_read_only(mount),
             "source_identity": source_identity,
             "options": {},
         }));
@@ -3827,7 +4358,9 @@ fn execution_plan(
         NetworkMode::Allowlist => Value::String("tasktrace-allowlist".to_owned()),
     };
     let mut comparable_network_policy = config.network_policy.to_comparability_payload();
-    if config.network_policy.effective_mode() == NetworkMode::Allowlist {
+    if config.network_policy.effective_mode() == NetworkMode::Allowlist
+        && config.runtime != "openshell"
+    {
         let enforcement = load_network_enforcement_report(&config.output_dir)
             .map_err(|error| ProfileError::new(error.to_string()))?;
         let comparable = enforcement.get("comparability").cloned().ok_or_else(|| {
@@ -3838,7 +4371,7 @@ fn execution_plan(
             .expect("network policy comparability is an object")
             .insert("enforcement".to_owned(), comparable);
     }
-    let image_reference = if config.runtime == "docker" {
+    let image_reference = if matches!(config.runtime.as_str(), "docker" | "openshell") {
         image_identity["id"].clone()
     } else {
         image_identity
@@ -3864,7 +4397,11 @@ fn execution_plan(
         "extensions": {
             "network_policy": comparable_network_policy,
             "cpuset_cpus": config.cpuset_cpus,
-            "cpuset_contract": if config.runtime == "enroot" { "requested-taskset-launch-affinity-not-cpu-containment" } else { "docker-cpuset-enforced-and-validated" },
+            "cpuset_contract": match config.runtime.as_str() {
+                "enroot" => "requested-taskset-launch-affinity-not-cpu-containment",
+                "openshell" => "docker-update-cpuset-on-openshell-workload-enforced-and-validated",
+                _ => "docker-cpuset-enforced-and-validated",
+            },
             "enroot_executable": if config.runtime == "enroot" { json!(config.enroot) } else { Value::Null },
             "cpu_limit": config.cpu_limit,
             "memory_limit_bytes": config.memory_limit_bytes,
@@ -5844,7 +6381,9 @@ fn network_report_with_enforcement(
                 }),
             );
             enforcement
-        } else if config.network_policy.effective_mode() == NetworkMode::Allowlist {
+        } else if config.network_policy.effective_mode() == NetworkMode::Allowlist
+            && config.runtime != "openshell"
+        {
             load_network_enforcement_report(&config.output_dir)
                 .map_err(|error| ProfileError::new(error.to_string()))?
         } else {
@@ -6402,12 +6941,14 @@ fn build_profile_report(
     Ok(report)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ProfileRun {
     pub report: Value,
     pub report_path: PathBuf,
     pub evidence_bundle_path: Option<PathBuf>,
     pub command_exit_code: i32,
+    /// The image a `--save-checkpoint` run committed.
+    pub checkpoint_image: Option<CheckpointImage>,
 }
 
 fn read_enroot_control(path: &Path, label: &str) -> Result<String, ProfileError> {
@@ -7002,6 +7543,7 @@ fn run_enroot_profile(
         report_path,
         evidence_bundle_path: None,
         command_exit_code,
+        checkpoint_image: None,
     })
 }
 
@@ -7239,6 +7781,10 @@ impl NativeSchedulerTracer {
     }
 }
 
+/// BCC compiles AgentScry's probes at start and drains its buffer at stop;
+/// both can take longer than the gate timeout on a busy host.
+const AGENTSCRY_MINIMUM_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn with_scheduler_cleanup<T>(
     primary: Result<T, ProfileError>,
     cleanup: impl FnOnce() -> Result<(), ProfileError>,
@@ -7264,6 +7810,9 @@ pub fn run_profile(
     validate_config(&config)?;
     if config.runtime == "enroot" {
         return run_enroot_profile(config, cancel_requested);
+    }
+    if config.runtime == "openshell" {
+        return openshell::run(config, cancel_requested);
     }
     preflight_output(&config.output_dir)?;
     let _scheduler_preflight = preflight_runtime(&config)?;
@@ -7342,6 +7891,7 @@ pub fn run_profile(
 
     let mut scheduler_tracer = None;
     let mut hardware_profiler = None;
+    let mut agentscry: Option<crate::process_accounting::AgentScrySidecar> = None;
     let execution = (|| -> Result<ProfileRun, ProfileError> {
         wait_for_marker(
             &task_exchange,
@@ -7352,11 +7902,18 @@ pub fn run_profile(
             cancel_requested,
             None,
         )?;
-        let (root_pid, docker_cpuset, nano_cpus) = inspect_container(&config, &container)?;
+        let inspection = inspect_container(&config.docker, &container.name)
+            .map_err(|error| ProfileError::new(format!("{error}; {}", container.diagnostic())))?;
+        let root_pid = inspection.pid;
         let cgroup = cgroup_for_pid(root_pid)?;
         let metadata = cgroup.metadata()?;
-        let placement =
-            validate_cpu_placement(&config, root_pid, &cgroup, &docker_cpuset, nano_cpus)?;
+        let placement = validate_cpu_placement(
+            &config,
+            root_pid,
+            &cgroup,
+            &inspection.cpuset_cpus,
+            inspection.nano_cpus,
+        )?;
         let memory_enforcement = if config.memory_enabled() {
             Some(inspect_memory_enforcement(&config, &container, &cgroup)?)
         } else {
@@ -7527,6 +8084,68 @@ pub fn run_profile(
         } else {
             None
         };
+        // AgentScry follows only processes forked after its probes attach, so
+        // it must be ready while the workload is still blocked on the gate.
+        // The attached observers keep sampling while BCC compiles.
+        if let Some(settings) = &config.agentscry {
+            let mut poll = || -> Result<(), String> {
+                if cancellation_requested(cancel_requested) {
+                    return Err("profile cancelled while AgentScry was attaching".to_owned());
+                }
+                if let Some(sampler) = memory_sampler.as_mut() {
+                    sampler
+                        .poll()
+                        .map_err(|error| format!("cgroup memory sampling failed: {error}"))?;
+                }
+                if let Some(scheduler) = scheduler_tracer.as_mut() {
+                    scheduler
+                        .poll()
+                        .map_err(|error| format!("scheduler recorder failed: {error}"))?;
+                }
+                if let Some(hardware) = hardware_profiler.as_mut() {
+                    hardware.poll().map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            };
+            agentscry = Some(
+                crate::process_accounting::AgentScrySidecar::start(
+                    &config.docker,
+                    settings,
+                    &output_dir,
+                    root_pid,
+                    config.attach_timeout.max(AGENTSCRY_MINIMUM_TIMEOUT),
+                    &mut poll,
+                )
+                .map_err(ProfileError::new)?,
+            );
+        }
+        let launch_pause = if config.pause_on_launch.is_some() {
+            let mut sample = || {
+                if let Some(sampler) = memory_sampler.as_mut() {
+                    sampler.poll().map_err(|error| {
+                        ProfileError::new(format!("cgroup memory sampling failed: {error}"))
+                    })?;
+                }
+                if let Some(scheduler) = scheduler_tracer.as_mut() {
+                    scheduler.poll().map_err(|error| {
+                        ProfileError::new(format!("scheduler recorder failed: {error}"))
+                    })?;
+                }
+                if let Some(hardware) = hardware_profiler.as_mut() {
+                    hardware.poll()?;
+                }
+                Ok(())
+            };
+            Some(pause_until_unpaused(
+                &config,
+                &mut container,
+                &cgroup,
+                cancel_requested,
+                &mut sample,
+            )?)
+        } else {
+            None
+        };
         if let Some(sampler) = memory_sampler.as_mut() {
             sampler.mark("command_start").map_err(|error| {
                 ProfileError::new(format!("unable to mark memory command start: {error}"))
@@ -7620,9 +8239,12 @@ pub fn run_profile(
                 Ok(())
             };
             wait_for_descendants(
-                &config,
+                config.terminate_descendants_at_finish,
                 &cgroup,
-                root_pid,
+                &BTreeSet::from([root_pid]),
+                Some(&|pid, start_ticks, signal, cancelled| {
+                    container.signal_descendant(root_pid, pid, start_ticks, signal, cancelled)
+                }),
                 cancel_requested,
                 Some(&mut sample),
             )?
@@ -7655,6 +8277,30 @@ pub fn run_profile(
             Some(report)
         } else {
             None
+        };
+        // Stop after the descendant drain so every workload exit is recorded,
+        // after the host-pressure window so AgentScry's drain is not in it, and
+        // before the finish gate so verification is not traced.
+        let mut process_accounting = match agentscry.as_mut() {
+            Some(sidecar) => {
+                let mut poll = || -> Result<(), String> {
+                    if let Some(sampler) = memory_sampler.as_mut() {
+                        sampler
+                            .poll()
+                            .map_err(|error| format!("cgroup memory sampling failed: {error}"))?;
+                    }
+                    Ok(())
+                };
+                Some(
+                    sidecar
+                        .stop(
+                            config.attach_timeout.max(AGENTSCRY_MINIMUM_TIMEOUT),
+                            &mut poll,
+                        )
+                        .map_err(ProfileError::new)?,
+                )
+            }
+            None => None,
         };
         // Import only the tiny exit/status controls needed to finalize the
         // memory profiler. Large task logs remain outside every measurement
@@ -7847,7 +8493,7 @@ pub fn run_profile(
             );
             object.insert(
                 "descendants_signaled_at_finish".to_owned(),
-                json!({"sigterm": drain.signaled_term, "sigkill": drain.signaled_kill}),
+                drain.signaled_report(),
             );
             object.insert(
                 "descendant_drain_wait_sec".to_owned(),
@@ -7991,7 +8637,14 @@ pub fn run_profile(
         )?;
         let status = wait_for_container_exit(&mut container, cancel_requested)?;
         let docker_returncode = exit_code(status);
-        container.verify_removed()?;
+        let (checkpoint_image, saved_image) = if let Some(label) = &config.checkpoint_label {
+            let (report, image) =
+                container.commit_checkpoint(label, &config.environment, &drain.initial)?;
+            (Some(report), Some(image))
+        } else {
+            container.verify_removed()?;
+            (None, None)
+        };
         publish_verification_artifacts(&config, &task_exchange, &output_dir)?;
         task_exchange.cleanup()?;
         let run_end_ns = monotonic_ns();
@@ -8008,6 +8661,10 @@ pub fn run_profile(
         if let Some((baseline_start_ns, baseline_end_ns)) = proc_baseline_window {
             markers.push(marker("proc_stat_baseline_start", baseline_start_ns));
             markers.push(marker("proc_stat_baseline_end", baseline_end_ns));
+        }
+        if let Some((paused_ns, unpaused_ns)) = launch_pause {
+            markers.push(marker("launch_paused", paused_ns));
+            markers.push(marker("launch_unpaused", unpaused_ns));
         }
         markers.extend([
             marker("measured_work_start", measured_start_ns),
@@ -8046,14 +8703,17 @@ pub fn run_profile(
             "descendant_processes_at_finish_gate": drain.initial,
             "remaining_descendant_processes_at_finish_gate": drain.remaining,
             "remaining_descendant_pids_at_finish_gate": drain.remaining.iter().filter_map(|value| value["pid"].as_u64()).collect::<Vec<_>>(),
-            "descendants_signaled_at_finish": {"sigterm": drain.signaled_term, "sigkill": drain.signaled_kill},
+            "descendants_signaled_at_finish": drain.signaled_report(),
             "descendant_drain_wait_sec": round(drain.waited_ns as f64 / 1_000_000_000.0, 9),
             "stdout": fs::read_to_string(&container.stdout_path).unwrap_or_default(),
             "stderr": fs::read_to_string(&container.stderr_path).unwrap_or_default(),
             "verification": verification,
         });
+        if let Some(section) = process_accounting.as_mut() {
+            crate::process_accounting::add_cgroup_comparison(section, cpu["usage_sec"].as_f64());
+        }
         let (evidence_path, evidence_digest) = if config.is_coordinated() {
-            let bundle = build_evidence_bundle(
+            let mut bundle = build_evidence_bundle(
                 &config,
                 &profile_run_id,
                 &scope_id,
@@ -8072,6 +8732,14 @@ pub fn run_profile(
                 &verification,
                 &output_dir,
             )?;
+            if let Some(section) = &process_accounting {
+                crate::process_accounting::add_to_evidence_bundle(
+                    &mut bundle,
+                    section,
+                    &output_dir,
+                )
+                .map_err(ProfileError::new)?;
+            }
             let path = output_dir.join("evidence_bundle.json");
             write_json(&path, &bundle)?;
             let digest = sha256_file(&path)?;
@@ -8079,7 +8747,7 @@ pub fn run_profile(
         } else {
             (None, None)
         };
-        let report = build_profile_report(
+        let mut report = build_profile_report(
             &config,
             &image,
             &profile_run_id,
@@ -8102,6 +8770,38 @@ pub fn run_profile(
             &scope,
             &plan,
         )?;
+        if let Some(image) = checkpoint_image {
+            report["checkpoint_image"] = image;
+        }
+        if let (Some(label), Some((paused_ns, unpaused_ns))) =
+            (&config.pause_on_launch, launch_pause)
+        {
+            report["launch_pause"] = json!({
+                "label": label,
+                "clock_id": "host-monotonic",
+                "paused_ns": paused_ns,
+                "unpaused_ns": unpaused_ns,
+                "held_sec": round((unpaused_ns - paused_ns) as f64 / 1_000_000_000.0, 9),
+                "outside_measured_window": true,
+            });
+        }
+        if let (Some(section), Some(object)) = (process_accounting, report.as_object_mut()) {
+            if section["status"] != "valid" {
+                crate::process_accounting::invalidate_profile(
+                    object,
+                    crate::process_accounting::PROFILER_ID,
+                    &section["reasons"],
+                );
+            }
+            // Match the evidence bundle written above.
+            if let Some(summary) = object
+                .get_mut("evidence_bundle")
+                .and_then(Value::as_object_mut)
+            {
+                crate::process_accounting::add_to_bundle_summary(summary, &section);
+            }
+            object.insert("process_accounting".to_owned(), section);
+        }
         let report_path = output_dir.join("profile_report.json");
         write_json(&report_path, &report)?;
         Ok(ProfileRun {
@@ -8109,6 +8809,7 @@ pub fn run_profile(
             report_path,
             evidence_bundle_path: evidence_path,
             command_exit_code,
+            checkpoint_image: saved_image,
         })
     })();
 
@@ -8118,6 +8819,14 @@ pub fn run_profile(
             .map(NativeSchedulerTracer::close_checked)
             .transpose()
             .map(|_| ())
+    });
+    let execution = with_scheduler_cleanup(execution, || {
+        agentscry
+            .as_mut()
+            .map(crate::process_accounting::AgentScrySidecar::close)
+            .transpose()
+            .map(|_| ())
+            .map_err(ProfileError::new)
     });
     let execution = with_scheduler_cleanup(execution, || {
         hardware_profiler
@@ -8228,6 +8937,9 @@ fn print_help(program: &str) {
     );
     println!("  --scheduler-backend perf    native cgroup-wide perf scheduler tracing");
     println!("  --memory-profile            cgroup-v2 charged-memory detail");
+    for line in crate::process_accounting::HELP_LINES {
+        println!("{line}");
+    }
     println!();
     println!("native existing-Docker-container diagnostic mode:");
     println!("  --container NAME            inherit the exact running container cgroup/network");
@@ -8440,6 +9152,194 @@ fn existing_container_main(arguments: &[OsString], public_program: &str) -> i32 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_namespace_pid_uses_the_container_init_depth() {
+        let root = "Name:\tsh\nNSpid:\t4100\t1\n";
+        assert_eq!(container_namespace_pid(root, "NSpid:\t4107\t7\n"), Some(7));
+        assert_eq!(
+            container_namespace_pid(root, "NSpid:\t4108\t8\t1\n"),
+            Some(8)
+        );
+        assert_eq!(container_namespace_pid(root, "NSpid:\t4107\n"), None);
+        assert_eq!(container_namespace_pid(root, "NSpid:\t4100\t1\n"), None);
+        assert_eq!(
+            container_namespace_pid("NSpid:\t4100\n", "NSpid:\t4107\t7\n"),
+            None
+        );
+        assert_eq!(container_namespace_pid(root, "Name:\tsleep\n"), None);
+    }
+
+    #[test]
+    fn host_kill_eperm_signals_through_the_container_runtime() {
+        // Signal 0 checks permission without delivering anything. PID 1 is
+        // owned by root, so an unprivileged test process gets EPERM from it.
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("cgroup.procs"), "1\n").unwrap();
+        let Some(start_ticks) = process_start_ticks(1) else {
+            return;
+        };
+        let host_can_signal = unsafe { libc::kill(1, 0) } == 0;
+        let calls = std::sync::Mutex::new(Vec::new());
+        let route = |answer: Result<bool, ProfileError>| {
+            let answer = std::sync::Mutex::new(Some(answer));
+            let runtime = |pid: u32, ticks: u64, signal: libc::c_int, _: Cancelled| {
+                calls.lock().unwrap().push((pid, ticks, signal));
+                answer.lock().unwrap().take().unwrap()
+            };
+            signal_scoped_descendants(root.path(), &BTreeSet::new(), 0, Some(&runtime), &|| false)
+        };
+
+        let signaled = route(Ok(true)).unwrap();
+        assert_eq!(signaled.pids, [1]);
+        if host_can_signal {
+            assert!(signaled.through_runtime.is_empty());
+            assert!(calls.lock().unwrap().is_empty());
+            return;
+        }
+        assert_eq!(signaled.through_runtime, [1]);
+        assert_eq!(*calls.lock().unwrap(), [(1, start_ticks, 0)]);
+
+        let gone = route(Ok(false)).unwrap();
+        assert!(gone.pids.is_empty() && gone.through_runtime.is_empty());
+        let error = route(Err(ProfileError::new("exec failed"))).unwrap_err();
+        assert!(error.to_string().contains("exec failed"));
+        let error = signal_scoped_descendants(root.path(), &BTreeSet::new(), 0, None, &|| false)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unable to signal measured descendant PID 1"));
+    }
+
+    #[test]
+    fn bounded_command_output_returns_the_output_or_gives_up() {
+        let sh = |script: &str, timeout: Duration, cancelled: &dyn Fn() -> bool| {
+            bounded_command_output(
+                "/bin/sh",
+                &[OsStr::new("-c"), OsStr::new(script)],
+                timeout,
+                cancelled,
+            )
+        };
+        let output = sh(
+            "echo out; echo err >&2; exit 3",
+            Duration::from_secs(30),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+
+        // A helper that outlives the command and keeps its output open.
+        let started = monotonic_ns();
+        let output = sh("sleep 30 & echo out", Duration::from_secs(30), &|| false).unwrap();
+        assert_eq!(output.stdout, b"out\n");
+
+        // A timeout stops the whole process group, not only the command, and
+        // reaps a command that ignores SIGTERM.
+        let directory = tempfile::tempdir().unwrap();
+        let state = |name: &str| {
+            let pid = fs::read_to_string(directory.path().join(name)).unwrap();
+            fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default()
+        };
+        let script = format!(
+            "sleep 300 & echo $! > {0}/helper; trap '' TERM; echo $$ > {0}/command; sleep 300",
+            directory.path().display()
+        );
+        let error = sh(&script, Duration::from_millis(500), &|| false).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        let helper = state("helper");
+        assert!(helper.is_empty() || helper.contains(") Z "), "{helper}");
+        let reaped = monotonic_ns() + 2_000_000_000;
+        while !state("command").is_empty() && monotonic_ns() < reaped {
+            thread::sleep(ATTACH_POLL);
+        }
+        assert_eq!(state("command"), "");
+        let polls = AtomicU64::new(0);
+        let error = sh("sleep 30", Duration::from_secs(30), &|| {
+            polls.fetch_add(1, Ordering::SeqCst) >= 3
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        assert!(monotonic_ns() - started < 10_000_000_000);
+    }
+
+    #[test]
+    fn a_slow_runtime_sigterm_keeps_samplers_polling_and_the_full_grace_period() {
+        // Only a process that gets EPERM from PID 1 may run this: anything else
+        // would really signal it. The fake runtime delivers nothing.
+        if unsafe { libc::kill(1, 0) } == 0 || process_start_ticks(1).is_none() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("cgroup.procs"), "1\n").unwrap();
+        let sent = std::sync::Mutex::new(Vec::new());
+        let runtime = |_: u32, _: u64, signal: libc::c_int, _: Cancelled| {
+            let started = monotonic_ns();
+            if signal == libc::SIGTERM {
+                thread::sleep(DESCENDANT_GRACE / 2);
+            }
+            sent.lock().unwrap().push((signal, started, monotonic_ns()));
+            Ok(true)
+        };
+        let mut observed = Vec::new();
+        let mut observer = || -> Result<(), ProfileError> {
+            observed.push(monotonic_ns());
+            Ok(())
+        };
+        let drain = wait_for_descendants(
+            true,
+            root.path(),
+            &BTreeSet::new(),
+            Some(&runtime),
+            None,
+            Some(&mut observer),
+        )
+        .unwrap();
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(
+            sent.iter().map(|(signal, ..)| *signal).collect::<Vec<_>>(),
+            [libc::SIGTERM, libc::SIGKILL]
+        );
+        let (_, term_started, term_sent) = sent[0];
+        let (_, kill_started, _) = sent[1];
+        assert!(observed
+            .iter()
+            .any(|at| (term_started..term_sent).contains(at)));
+        assert!(kill_started - term_sent >= DESCENDANT_GRACE.as_nanos() as u64);
+        assert_eq!(drain.signaled_term.through_runtime, [1]);
+        assert_eq!(drain.signaled_kill.through_runtime, [1]);
+        assert_eq!(drain.remaining.len(), 1);
+    }
+
+    #[test]
+    fn a_cancellation_reaches_the_runtime_signal_in_flight() {
+        if unsafe { libc::kill(1, 0) } == 0 || process_start_ticks(1).is_none() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("cgroup.procs"), "1\n").unwrap();
+        let runtime = |_: u32, _: u64, _: libc::c_int, cancelled: Cancelled| {
+            let started = monotonic_ns();
+            while !cancelled() && monotonic_ns() - started < 10_000_000_000 {
+                thread::sleep(ATTACH_POLL);
+            }
+            Err(ProfileError::new(format!("cancelled: {}", cancelled())))
+        };
+        let polls = AtomicU64::new(0);
+        let cancel = || polls.fetch_add(1, Ordering::SeqCst) >= 3;
+        let error = signal_scoped_descendants_observed(
+            root.path(),
+            &BTreeSet::new(),
+            0,
+            Some(&runtime),
+            Some(&cancel),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled: true"), "{error}");
+    }
 
     fn write_enroot_clock_artifacts(output_dir: &Path, offset: &str) {
         for (name, value) in [
@@ -9263,6 +10163,82 @@ mod tests {
     }
 
     #[test]
+    fn pause_on_launch_needs_docker_and_a_plain_label() {
+        let mut config = ProfileConfig::new("image", "true", "/tmp/out");
+        for label in ["", "wave=1", "wave 1"] {
+            config.pause_on_launch = Some(label.to_owned());
+            assert!(validate_config(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("--pause-on-launch label"));
+        }
+        config.pause_on_launch = Some("wave-1".to_owned());
+        config.runtime = "enroot".to_owned();
+        assert!(validate_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("requires --runtime docker"));
+    }
+
+    #[test]
+    fn pause_on_launch_waits_for_the_cgroup_to_thaw() {
+        let directory = tempfile::tempdir().unwrap();
+        let events = directory.path().join("cgroup.events");
+        let write_events = |content: &str| {
+            let staged = directory.path().join("cgroup.events.staged");
+            fs::write(&staged, content).unwrap();
+            fs::rename(&staged, &events).unwrap();
+        };
+        write_events("populated 1\nfrozen 1\n");
+        let mut config = ProfileConfig::new("image", "true", directory.path());
+        config.docker = "true".to_owned();
+        let mut container = RunningContainer {
+            docker: "true".to_owned(),
+            name: "paused".to_owned(),
+            child: Some(Command::new("sleep").arg("30").spawn().unwrap()),
+            stdout_path: directory.path().join("stdout"),
+            stderr_path: directory.path().join("stderr"),
+            cleanup_complete: true,
+        };
+        let mut polls = 0;
+        let mut count_polls = || -> Result<(), ProfileError> {
+            polls += 1;
+            Ok(())
+        };
+        let (paused_ns, unpaused_ns) = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                write_events("populated 1\nfrozen 0\n");
+            });
+            pause_until_unpaused(
+                &config,
+                &mut container,
+                directory.path(),
+                None,
+                &mut count_polls,
+            )
+            .unwrap()
+        });
+        assert!(unpaused_ns - paused_ns >= 100_000_000);
+        assert!(polls > 1);
+
+        write_events("populated 1\n");
+        let mut idle = || -> Result<(), ProfileError> { Ok(()) };
+        let mut failure = |container: &mut RunningContainer| {
+            pause_until_unpaused(&config, container, directory.path(), None, &mut idle)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(failure(&mut container).contains("no frozen state"));
+        fs::remove_file(&events).unwrap();
+        assert!(failure(&mut container).contains("unable to read"));
+        let child = container.child.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(failure(&mut container).contains("container exited while paused"));
+    }
+
+    #[test]
     fn memory_detail_manifest_selects_memory_without_certifying_cpu() {
         let mut config = ProfileConfig::new("image", "true", "/tmp/out");
         config.cpuset_cpus = Some("0".to_owned());
@@ -9780,6 +10756,7 @@ mod tests {
             report_path: PathBuf::from("report.json"),
             evidence_bundle_path: None,
             command_exit_code: 0,
+            checkpoint_image: None,
         };
         assert_eq!(public_result_exit_code(&invalid_run), 1);
     }
@@ -9936,8 +10913,8 @@ mod tests {
         let drain = DescendantDrain {
             initial: Vec::new(),
             remaining: Vec::new(),
-            signaled_term: Vec::new(),
-            signaled_kill: Vec::new(),
+            signaled_term: SignaledDescendants::default(),
+            signaled_kill: SignaledDescendants::default(),
             waited_ns: 0,
         };
         let report = cpu_report(
@@ -10010,6 +10987,7 @@ mod tests {
             report_path: PathBuf::from("report.json"),
             evidence_bundle_path: None,
             command_exit_code,
+            checkpoint_image: None,
         };
         assert_eq!(public_result_exit_code(&make(0, Some(true))), 0);
         assert_eq!(public_result_exit_code(&make(1, Some(true))), 1);

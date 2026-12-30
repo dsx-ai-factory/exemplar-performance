@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Behavior tests for shared-venv workload cloning in installer flows."""
@@ -55,6 +55,7 @@ def setup_common_mocks(monkeypatch):
     # Downloads uv tarballs from github.com otherwise: ~15 MB per test run,
     # and an outright failure on networks that block GitHub.
     monkeypatch.setattr("llmb_install.core.installer.setup_compute_uv_binaries", Mock())
+    monkeypatch.setattr("llmb_install.core.installer.setup_compute_managed_python", Mock())
     monkeypatch.setattr("llmb_install.core.installer.install_state_exists", Mock(return_value=False))
     monkeypatch.setattr("llmb_install.core.installer.clear_install_state", Mock())
     monkeypatch.setattr("llmb_install.core.installer.save_install_state", Mock())

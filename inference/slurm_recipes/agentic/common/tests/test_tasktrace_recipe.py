@@ -11,6 +11,7 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import urllib.error
 
 import pytest
@@ -1588,36 +1589,91 @@ def test_missing_sacct_is_flagged(tmp_path, monkeypatch):
     assert outcome == "RUNNING" and "sacct unavailable" in reason
 
 
-# ---------------------------------------------------------------- gpu recipes: cpuset split, image name, server info
+# ---------------------------------------------------------------- gpu recipes: CPU pinning, server info
 
 
-def test_cpuset_skip_and_all_remaining(monkeypatch, capsys):
-    assert run(["cpuset", "--count", "2", "--skip", "4"], monkeypatch, "0-7\n") == 0
-    assert capsys.readouterr().out.strip() == "4,5"
-    assert run(["cpuset", "--skip", "4", "--all-remaining", "--min", "2"], monkeypatch, "0-7\n") == 0
-    assert capsys.readouterr().out.strip() == "4,5,6,7"
-    with pytest.raises(SystemExit) as info:
-        run(["cpuset", "--skip", "4", "--all-remaining", "--min", "8"], monkeypatch, "0-7\n")
-    assert "4 are left for the server, need at least 8" in str(info.value.code)
-    with pytest.raises(SystemExit) as info:
-        run(["cpuset", "--skip", "4", "--count", "6"], monkeypatch, "0-7\n")
-    assert "exposes 8 CPUs, need 10" in str(info.value.code)
-    with pytest.raises(SystemExit):
-        run(["cpuset"], monkeypatch, "0-7\n")
-    with pytest.raises(SystemExit) as info:
-        run(["cpuset", "--count", "2", "--skip", "-1"], monkeypatch, "0-7\n")
-    assert "--skip must be 0 or more" in str(info.value.code)
-    with pytest.raises(SystemExit) as info:
-        run(["cpuset", "--all-remaining", "--min", "0"], monkeypatch, "0-7\n")
-    assert "--min must be at least 1" in str(info.value.code)
+def pinned(argv, monkeypatch, capsys, affinity):
+    assert run(["pin", *argv], monkeypatch, affinity) == 0
+    return dict(line.split("=", 1) for line in capsys.readouterr().out.split())
 
 
-def test_image_file_name_command(capsys):
-    ref = (
-        "nvcr.io#nvidia/ai-dynamo/vllm-runtime:sha256:9fefbd10b63c52030326e22ed0eb9d87082fee53709fe327b5b2773e267792bc"
+def test_pin_gives_each_replay_its_own_slice_and_the_rest_to_the_model_calls(monkeypatch, capsys):
+    assert pinned(["--cpus", "4"], monkeypatch, capsys, "0-11\n") == {
+        "TOOL_CPUSET": "0,1,2,3",
+        "REST_CPUSET": "4,5,6,7,8,9,10,11",
+    }
+    assert pinned(["--cpus", "4", "--index", "2", "--replays", "3"], monkeypatch, capsys, "0-11\n") == {
+        "TOOL_CPUSET": "8,9,10,11",
+        "REST_CPUSET": "0,1,2,3,4,5,6,7",
+    }
+    # cores shared through a CPU quota: too few for a slice each, so every replay takes the first ones
+    assert pinned(["--cpus", "4", "--index", "1", "--replays", "2"], monkeypatch, capsys, "0-5\n")["TOOL_CPUSET"] == (
+        "0,1,2,3"
     )
-    assert run(["image-file-name", "--image-ref", ref]) == 0
-    assert capsys.readouterr().out.strip() == "ai-dynamo+vllm-runtime+sha256-9fefbd10b63c.sqsh"
+    assert pinned(["--cpus", "4", "--fixed", "4-7"], monkeypatch, capsys, "0-11\n") == {
+        "TOOL_CPUSET": "4,5,6,7",
+        "REST_CPUSET": "0,1,2,3,8,9,10,11",
+    }
+    # no taskset: nothing is pinned
+    assert pinned(["--cpus", "4"], monkeypatch, capsys, "") == {"TOOL_CPUSET": "''", "REST_CPUSET": "''"}
+
+
+@pytest.mark.parametrize(
+    "argv, affinity, message",
+    [
+        (["--cpus", "4"], "0-2", "may use 3 CPUs (0,1,2), fewer than TT_CPUS=4"),
+        (["--cpus", "4", "--fixed", "4-6"], "0-11", "TT_CPUSET names 3 CPUs but TT_CPUS is 4"),
+        (["--cpus", "4", "--fixed", "4-7", "--replays", "2"], "0-11", "pins one replay; 2 replays at once"),
+        (["--cpus", "4", "--fixed", "10-13"], "0-11", "CPUs [12, 13] are not among this container's CPUs"),
+        (["--cpus", "4", "--index", "1"], "0-11", "0 <= --index < --replays"),
+    ],
+)
+def test_pin_refuses(monkeypatch, argv, affinity, message):
+    with pytest.raises(SystemExit) as info:
+        run(["pin", *argv], monkeypatch, affinity)
+    assert message in str(info.value.code)
+
+
+@pytest.mark.parametrize(
+    "affinity, status, output",
+    [
+        ("0-11", 0, "taskset -c 4,5,6,7,8,9,10,11 vllm serve"),
+        ("0-10", 1, "exposes 11 CPUs; after the 4 pinned for the replay, 7 are left for the server, need at least 8"),
+    ],
+)
+def test_vllm_serve_keeps_off_the_replay_cpus(tmp_path, affinity, status, output):
+    """tasktrace_vllm_serve.sh runs vLLM on what `pin` leaves beside the replay's CPUs: at least 8 of them."""
+    taskset = tmp_path / "taskset"
+    taskset.write_text(f'#!/bin/sh\n[ "$1" = -cp ] && echo "affinity list: {affinity}" || echo "taskset $*"\n')
+    taskset.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(MODULE.parent / "tasktrace_vllm_serve.sh"), "serve"],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "TT_CPUS": "4"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == status and output in result.stdout + result.stderr
+
+
+def test_cpu_regime_reads_the_cgroup(tmp_path, monkeypatch):
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    (cgroup / "cpuset.cpus.effective").write_text("0-3\n")
+    (cgroup / "cpu.max").write_text("400000 100000\n")
+    monkeypatch.setattr(tr.os, "cpu_count", lambda: 16)
+    out = tmp_path / "cpu_regime.json"
+    argv = ["cpu-regime", "--out", str(out), "--pinned", "0,1", "--affinity", "0-3", "--cpus", "2"]
+    assert run([*argv, "--cgroup", str(cgroup), "--container-cpu", "4"]) == 0
+    regime = json.loads(out.read_text())
+    assert regime["regime"] == "exclusive-cores" and regime["pinned_cpuset"] == "0,1"
+    assert regime["cpu_max"] == "400000 100000" and regime["requested_cpus"] == 2
+    assert regime["container_cpu_limit"] == "4" and regime["node_cpu_count"] == 16
+    (cgroup / "cpuset.cpus.effective").write_text("0-15\n")
+    assert run([*argv, "--cgroup", str(cgroup)]) == 0
+    assert json.loads(out.read_text())["regime"] == "shared-cores"
+    assert run([*argv, "--cgroup", str(tmp_path / "missing")]) == 0
+    regime = json.loads(out.read_text())
+    assert regime["regime"] == "unknown" and regime["container_cpu_limit"] is None
 
 
 def _server_env(monkeypatch, **overrides):
@@ -1710,266 +1766,9 @@ def test_stage_records_the_live_server(tmp_path, monkeypatch, capsys):
 # ---------------------------------------------------------------- gpu recipes: llm replay
 
 
-def _llm_trace(tmp_path, calls, actions=()):
-    rows = [{"record_type": "trace", "schema_version": "tasktrace-capture-cpu-trace.v1", "replay_supported": True}]
-    for i, (start, wall, prompt, cached, completion) in enumerate(calls, 1):
-        rows.append(
-            {
-                "record_type": "llm",
-                "llm_index": i,
-                "started_at_epoch": start,
-                "finished_at_epoch": start + wall,
-                "wall_time_sec": wall,
-                "prompt_tokens": prompt,
-                "cached_prompt_tokens": cached,
-                "completion_tokens": completion,
-            }
-        )
-    for j, start in enumerate(actions, 1):
-        rows.append(
-            {
-                "record_type": "action",
-                "action_index": j,
-                "command": "ls",
-                "started_at_epoch": start,
-                "finished_at_epoch": start + 0.5,
-                "wall_time_sec": 0.5,
-            }
-        )
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    path = tmp_path / "trajectory.jsonl"
-    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-    return path
-
-
-class _Stream:
-    """A fake urlopen response: the SSE lines of a streamed completion, each one advancing the clock."""
-
-    def __init__(self, lines, tick):
-        self._lines, self._tick = lines, tick
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def __iter__(self):
-        for line in self._lines:
-            self._tick()
-            yield line
-
-
-def _sse(prompt_tokens, completion_tokens, cached=0):
-    usage = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "prompt_tokens_details": {"cached_tokens": cached},
-    }
-    return [
-        b": keep-alive\n",
-        b"\n",
-        b'data: {"choices": [{"text": "", "index": 0}]}\n',  # an empty first chunk is not the first token
-        b'data: {"choices": [{"text": "tok", "index": 0}]}\n',
-        b"data: not json\n",
-        b'data: {"choices": [{"text": "tok", "index": 0}]}\n',
-        ("data: " + json.dumps({"choices": [], "usage": usage}) + "\n").encode(),
-        b"data: [DONE]\n",
-    ]
-
-
-def _llm_args(trace, out, pacing="recorded", extra=()):
-    argv = ["llm-replay", "--trace", str(trace), "--api-base", "http://127.0.0.1:8000/v1", "--model", "m"]
-    argv += ["--pacing", pacing, "--output", str(out), "--timeout-sec", "7", *extra]
-    return tr.build_parser().parse_args(argv)
-
-
-def test_llm_replay_recorded_pacing_shapes_and_report(tmp_path, capsys):
-    calls = [(100.0, 2.0, 3000, 0, 40), (110.0, 3.0, 3200, 3000, 60), (120.0, 1.0, 0, 0, 10)]
-    trace = _llm_trace(tmp_path, calls, actions=[102.5])
-    requests, slept, now = [], [], [0.0]
-
-    def clock():
-        return now[0]
-
-    def sleep(sec):
-        slept.append(round(sec, 3))
-        now[0] += sec
-
-    def tick():
-        now[0] += 0.25
-
-    def urlopen(req, timeout):
-        body = json.loads(req.data)
-        requests.append((req.full_url, body, timeout))
-        cached = 3000 if len(requests) == 2 else 0
-        return _Stream(_sse(len(body["prompt"]), body["max_tokens"], cached), tick)
-
-    out = tmp_path / "llm" / tr.LLM_REPLAY_REPORT
-    assert tr.cmd_llm_replay(_llm_args(trace, out), urlopen=urlopen, sleep=sleep, clock=clock) == 0
-    assert len(requests) == 2  # the third call has no token counts and is skipped
-    url, body, timeout = requests[0]
-    assert url == "http://127.0.0.1:8000/v1/completions" and timeout == 7
-    assert body["model"] == "m" and body["max_tokens"] == 40 and body["ignore_eos"] is True and body["stream"] is True
-    assert body["stream_options"] == {"include_usage": True} and len(body["prompt"]) == 3000
-    assert all(tr.LLM_TOKEN_ID_LOW <= t < tr.LLM_TOKEN_ID_HIGH for t in body["prompt"])
-    second = requests[1][1]["prompt"]
-    assert len(second) == 3200 and second[:3000] == body["prompt"]  # the recorded cache hits: a shared prefix
-    # recorded pacing: the second call is issued 10 s after the first, whatever the first took
-    assert slept and requests and slept[0] == pytest.approx(10.0 - 8 * 0.25, abs=1e-6)
-    report = json.loads(out.read_text())
-    rows = report["calls"]
-    assert [r["status"] for r in rows] == ["ok", "ok", "skipped"] and rows[2]["reason"] == "no recorded token counts"
-    assert rows[0]["offset_sec"] == 0.0 and rows[1]["offset_sec"] == 10.0 and rows[1]["schedule_lag_sec"] == 0.0
-    assert rows[0]["wall_time_sec"] == 2.0 and rows[0]["ttft_sec"] == 1.0  # 8 lines x 0.25 s; first token at line 4
-    assert rows[1]["cached_tokens"] == 3000 and rows[1]["prompt_tokens"] == 3200 and rows[1]["completion_tokens"] == 60
-    s = report["summary"]
-    assert s["calls_recorded"] == 3 and s["calls_replayed"] == 2 and s["calls_failed"] == 0 and s["calls_skipped"] == 1
-    assert s["llm_wait_live_sec"] == 5.0 and s["llm_wait_replay_sec"] == 4.0 and s["replay_to_live_llm_ratio"] == 0.8
-    assert s["prompt_tokens_recorded"] == 6200 and s["prompt_tokens_replayed"] == 6200
-    assert s["cached_tokens_recorded"] == 3000 and s["cached_tokens_replayed"] == 3000
-    assert s["completion_tokens_recorded"] == 100 and s["completion_tokens_replayed"] == 100
-    assert s["generation_tokens_per_sec"] == 25.0 and s["ttft_p50_sec"] == 1.0 and s["pacing"] == "recorded"
-    assert report["model"] == "m" and report["api_base"] == "http://127.0.0.1:8000/v1"
-    out_text = capsys.readouterr().out
-    assert "[llm-replay] call 1: ok  prompt 3000  completion 40  live 2.0s  replay 2.0s" in out_text
-    assert "2/3 calls replayed, 0 failed; llm wait replay 4.0s vs live 5.0s (ratio 0.800)" in out_text
-    # --lead-only: the first LLM call's offset from the first tool action, negative when it came first
-    assert tr.cmd_llm_replay(_llm_args(trace, out, extra=["--lead-only"])) == 0
-    assert capsys.readouterr().out.splitlines() == ["LLM_START_OFFSET=-2.500"]
-    early_tools = _llm_trace(tmp_path / "early", [(100.0, 2.0, 30, 0, 4)], actions=[99.25])
-    assert tr.cmd_llm_replay(_llm_args(early_tools, out, extra=["--lead-only"])) == 0
-    assert capsys.readouterr().out.splitlines() == ["LLM_START_OFFSET=0.750"]
-    # --start-delay holds the first call back under recorded pacing and is ignored when going flat out
-    slept.clear()
-    requests.clear()
-    args = _llm_args(trace, out, extra=["--start-delay", "0.75"])
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=sleep, clock=clock) == 0
-    assert slept[0] == 0.75 and len(requests) == 2
-    slept.clear()
-    args = _llm_args(trace, out, "unpaced", extra=["--start-delay", "0.75"])
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=sleep, clock=clock) == 0
-    assert slept == []
-    # unpaced never sleeps
-    slept.clear()
-    requests.clear()
-    assert tr.cmd_llm_replay(_llm_args(trace, out, "unpaced"), urlopen=urlopen, sleep=sleep, clock=clock) == 0
-    assert slept == [] and len(requests) == 2
-
-
-def test_llm_replay_failures_and_bad_inputs(tmp_path, capsys):
-    trace = _llm_trace(tmp_path, [(100.0, 2.0, 300, 0, 4), (101.0, 2.0, 400, 300, 6), (102.0, 2.0, 500, 400, 8)])
-    now = [0.0]
-
-    def clock():
-        return now[0]
-
-    def tick():
-        now[0] += 0.1
-
-    def urlopen(req, timeout):
-        if isinstance(req, str):  # the /health probe after a failure: the server itself is fine
-            assert req == "http://127.0.0.1:8000/health" and timeout == 20
-            return _Stream([], tick)
-        body = json.loads(req.data)
-        if len(body["prompt"]) == 400:
-            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error": "too long"}'))
-        if len(body["prompt"]) == 500:
-            raise urllib.error.URLError("connection refused")
-        return _Stream(_sse(len(body["prompt"]), body["max_tokens"]), tick)
-
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    assert tr.cmd_llm_replay(_llm_args(trace, out), urlopen=urlopen, sleep=lambda s: None, clock=clock) == 1
-    report = json.loads(out.read_text())
-    assert [r["status"] for r in report["calls"]] == ["ok", "failed", "failed"]
-    assert report["calls"][1]["error"] == 'HTTP 400: {"error": "too long"}'
-    assert "connection refused" in report["calls"][2]["error"]
-    assert report["summary"]["calls_failed"] == 2 and report["summary"]["replay_to_live_llm_ratio"] is not None
-    assert "1/3 calls replayed, 2 failed" in capsys.readouterr().out
-    # a malformed trajectory, and missing server arguments, are usage errors (exit 2)
-    trace.write_bytes(trace.read_bytes() + b"{not json\n")
-    assert tr.cmd_llm_replay(_llm_args(trace, out), urlopen=urlopen, sleep=lambda s: None, clock=clock) == 2
-    assert "is not valid JSON" in capsys.readouterr().err
-    good = _llm_trace(tmp_path / "g", [(1.0, 1.0, 10, 0, 1)]) if (tmp_path / "g").mkdir() is None else None
-    args = tr.build_parser().parse_args(["llm-replay", "--trace", str(good), "--output", str(out)])
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=lambda s: None, clock=clock) == 2
-    assert "--api-base, --model and --output are required" in capsys.readouterr().err
-
-
-def test_synthetic_prompt_extends_the_previous_prompt():
-    import random
-
-    rng = random.Random(1)
-    first = tr.synthetic_prompt([], 5, rng)  # nothing to reuse yet
-    assert len(first) == 5
-    second = tr.synthetic_prompt(first, 8, rng)  # the conversation grew: the whole previous prompt is the prefix
-    assert second[:5] == first and len(second) == 8
-    shrunk = tr.synthetic_prompt(second, 2, rng)  # the agent truncated: keep what still fits
-    assert shrunk == second[:2]
-
-
-def test_llm_replay_warmup_only(tmp_path, capsys):
-    trace = _llm_trace(tmp_path, [(100.0, 2.0, 3000, 0, 40), (110.0, 3.0, 50000, 0, 60)])
-    seen = []
-
-    def urlopen(req, timeout):
-        body = json.loads(req.data)
-        seen.append((len(body["prompt"]), body["max_tokens"]))
-        return _Stream(_sse(len(body["prompt"]), body["max_tokens"]), lambda: None)
-
-    args = tr.build_parser().parse_args(
-        ["llm-replay", "--trace", str(trace), "--api-base", "http://127.0.0.1:8000/v1", "--model", "m", "--warmup-only"]
-    )
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=lambda s: None, clock=lambda: 0.0) == 0
-    # the fixed shapes, then the trajectory's largest prompt because it exceeds them
-    assert seen == [(n, 16) for n in tr.WARMUP_PROMPT_TOKENS] + [(50000, 16)]
-    out = capsys.readouterr().out
-    assert out.count("[llm-replay] warm-up: prompt") == len(tr.WARMUP_PROMPT_TOKENS) + 1
-    assert "prompt 50000 completion 16" in out
-    # nothing is written: no report, and a server that refuses fails the warm-up
-    assert not list(tmp_path.glob("*.json"))
-
-    def refuse(req, timeout):
-        raise urllib.error.URLError("refused")
-
-    assert tr.cmd_llm_replay(args, urlopen=refuse, sleep=lambda s: None, clock=lambda: 0.0) == 1
-    assert f"warm-up request of {tr.WARMUP_PROMPT_TOKENS[0]} prompt tokens failed" in capsys.readouterr().err
-
-    # a stream that closes without its usage record (the engine died) fails the warm-up too
-    def truncated(req, timeout):
-        assert timeout == tr.WARMUP_TIMEOUT_SEC  # capped below the per-call replay timeout
-        return _Stream([b'data: {"choices": [{"text": "", "index": 0}]}\n'], lambda: None)
-
-    assert tr.cmd_llm_replay(args, urlopen=truncated, sleep=lambda s: None, clock=lambda: 0.0) == 1
-    assert "without a usage record" in capsys.readouterr().err
-
-
-def test_llm_replay_stream_without_usage_is_a_failed_call(tmp_path):
-    trace = _llm_trace(tmp_path, [(100.0, 2.0, 300, 0, 4), (101.0, 2.0, 400, 300, 6)])
-
-    def urlopen(req, timeout):
-        if isinstance(req, str):
-            return _Stream([], lambda: None)  # /health still answers
-        body = json.loads(req.data)
-        if len(body["prompt"]) == 400:
-            return _Stream([b'data: {"choices": [{"text": "x", "index": 0}]}\n'], lambda: None)  # no usage, no DONE
-        return _Stream(_sse(len(body["prompt"]), body["max_tokens"]), lambda: None)
-
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    args = _llm_args(trace, out, "unpaced")
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=lambda s: None, clock=lambda: 0.0) == 1
-    rows = json.loads(out.read_text())["calls"]
-    assert rows[0]["status"] == "ok" and rows[1]["status"] == "failed"
-    assert "without a usage record" in rows[1]["error"]
-
-
-# ---------------------------------------------------------------- gpu recipes: summaries, gate, verdict
-
-
 def _llm_report(tmp_path, replay=4.0, live=5.0, failed=0, calls=2, skipped=0):
     report = {
         "pacing": "recorded",
-        "api_base": "http://127.0.0.1:8000/v1",
         "model": "nemotron-3-ultra-nvfp4",
         "summary": {
             "calls_recorded": calls + failed + skipped,
@@ -2067,7 +1866,7 @@ def test_summarize_replay_gpu_llm_calls_and_verdict(tmp_path, capsys):
     assert run(argv(bad, llm_exit="1")) == 1
     s = json.loads((tmp_path / "s.json").read_text())
     assert s["diagnostics"] == [
-        f"llm calls: 1 of the replayed LLM calls failed (see llm-replay/{tr.LLM_REPLAY_REPORT} in the run directory)"
+        f"llm calls: 1 of the replayed LLM calls failed (see llm/{tr.LLM_REPLAY_REPORT} in the run directory)"
     ]
     # a recorded call without token counts cannot be replayed: the recording is incomplete, FAIL
     partial = _llm_report(tmp_path / "partial", skipped=1)
@@ -2183,6 +1982,21 @@ def test_verdict_table_gpu_row(tmp_path, capsys, monkeypatch):
     assert any(line.strip().startswith("llm calls: 2 of the replayed LLM calls failed") for line in lines[1:])
 
 
+def test_verdict_finds_the_srt_slurm_recipes_summary(tmp_path, capsys, monkeypatch):
+    # srt-slurm's output directory (the run directory llmb-run reports) holds the client's outputs under logs/
+    monkeypatch.setattr(tr, "slurm_states", lambda ids: {})
+    run_dir = tmp_path / "experiments" / "inference_tasktrace_replay_gpu_x_nvfp4_gpus4" / "301"
+    _write_summary(run_dir / "logs", workload="tasktrace_replay_gpu").rename(run_dir / "logs" / "tasktrace")
+    (run_dir / "llmb-config_301.yaml").write_text("model_info:\n  model_name: tasktrace_replay_gpu\n")
+    assert run(["verdict", "--oneline", str(run_dir)]) == 0
+    assert capsys.readouterr().out.startswith("Outcome: PASS  django__django-11490")
+    # the job is the run directory's, two levels above the summary
+    assert run(["verdict", "--no-color", str(run_dir)]) == 0
+    assert re.search(r"^Job\s+: 301$", capsys.readouterr().out, re.M)
+    assert run(["verdict", str(tmp_path / "experiments")]) == 0
+    assert re.search(r"^301\s+PASS\s+replay gpu\s", capsys.readouterr().out, re.M)
+
+
 def test_run_mode_detects_gpu_recipes(tmp_path):
     assert tr.run_mode(tmp_path, {"workload": "tasktrace_replay_gpu"}) == "replay gpu"
     assert tr.run_mode(tmp_path, {"workload": "tasktrace_capture_replay_gpu"}) == "capture+replay gpu"
@@ -2195,55 +2009,6 @@ def test_run_mode_detects_gpu_recipes(tmp_path):
     assert tr.run_mode(gpu) == "replay gpu"
     (cpu / "llmb-config_1.yaml").write_text("model_info:\n  model_name: tasktrace_capture_replay_gpu\n")
     assert tr.run_mode(cpu) == "capture+replay gpu"
-
-
-@pytest.mark.parametrize(
-    "line,needle",
-    [
-        ("[launch] ERROR: server allocation exposes 0 GPUs, need 4 for tensor parallelism 4.", "fewer GPUs"),
-        ("[launch] ERROR: server serving image missing at /x.sqsh.", "vLLM image is not installed"),
-        ("[launch] ERROR: server model snapshot missing at /d (no config.json).", "weights are not installed"),
-        ("[launch] ERROR: server did not become ready within 3600s; see /log.", "did not come up"),
-        ("[launch] ERROR: server exited before it became ready (pid 5); see /log.", "did not come up"),
-        ("[launch] ERROR: server port 8000 on 127.0.0.1 is already in use on n1.", "RUN_CONF_SERVER_PORT"),
-    ],
-)
-def test_launch_cause_names_server_failures(line, needle):
-    assert needle in tr.launch_cause([line])
-
-
-def test_llm_replay_aborts_when_the_server_stops_answering(tmp_path, capsys):
-    calls = [(100.0, 2.0, 300, 0, 4), (101.0, 2.0, 400, 300, 6), (102.0, 2.0, 500, 400, 8), (103.0, 2.0, 600, 500, 8)]
-    trace = _llm_trace(tmp_path, calls)
-    seen = []
-    alive = [True]
-
-    def urlopen(req, timeout):
-        url = req if isinstance(req, str) else req.full_url
-        seen.append(url)
-        if url.endswith("/health"):
-            if alive[0]:
-                return _Stream([], lambda: None)
-            raise urllib.error.URLError("refused")
-        body = json.loads(req.data)
-        if len(body["prompt"]) == 400:  # a plain request failure while the server is fine: carry on
-            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b"too long"))
-        if len(body["prompt"]) == 500:  # the server wedges here
-            alive[0] = False
-            raise TimeoutError("timed out")
-        return _Stream(_sse(len(body["prompt"]), body["max_tokens"]), lambda: None)
-
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    args = _llm_args(trace, out, "unpaced")
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=lambda s: None, clock=lambda: 0.0) == 1
-    report = json.loads(out.read_text())
-    assert [r["status"] for r in report["calls"]] == ["ok", "failed", "failed", "failed"]
-    assert report["calls"][3]["error"].startswith("not attempted: the server stopped answering /health after call 3")
-    assert report["calls"][3]["source_prompt_tokens"] == 600 and "wall_time_sec" not in report["calls"][3]
-    assert report["summary"]["calls_failed"] == 3 and report["summary"]["calls_replayed"] == 1
-    # the health probe ran after each failure (twice) and the fourth completion was never sent
-    assert seen.count("http://127.0.0.1:8000/health") == 2 and seen.count("http://127.0.0.1:8000/v1/completions") == 3
-    assert "aborting the remaining calls" in capsys.readouterr().err
 
 
 def test_shipped_gpu_manifest_resolves(capsys):
@@ -2265,100 +2030,6 @@ def test_shipped_gpu_manifest_resolves(capsys):
     assert tr.trajectory_timed(trace) is False
     # the serving config it names exists
     assert (pathlib.Path(__file__).resolve().parents[1] / "serving" / "nemotron-3-ultra-nvfp4.env").is_file()
-
-
-def _recording_server(requests, completion=None):
-    """A fake urlopen that records each request body and answers with `completion` tokens (default: as asked)."""
-
-    def urlopen(req, timeout):
-        body = json.loads(req.data)
-        requests.append(body)
-        return _Stream(_sse(len(body["prompt"]), completion or body["max_tokens"]), lambda: None)
-
-    return urlopen
-
-
-def test_llm_replay_warm_up_does_not_share_a_prefix_with_the_timed_calls(tmp_path):
-    trace = _llm_trace(tmp_path, [(100.0, 2.0, 3000, 0, 40)])
-    warm, timed = [], []
-    base = ["llm-replay", "--trace", str(trace), "--api-base", "http://127.0.0.1:8000/v1", "--model", "m"]
-    args = tr.build_parser().parse_args([*base, "--warmup-only"])
-    assert tr.cmd_llm_replay(args, urlopen=_recording_server(warm), sleep=lambda s: None, clock=lambda: 0.0) == 0
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    args = _llm_args(trace, out, "unpaced")
-    assert tr.cmd_llm_replay(args, urlopen=_recording_server(timed), sleep=lambda s: None, clock=lambda: 0.0) == 0
-    first = timed[0]["prompt"]
-    # no warm-up prompt begins like the first timed prompt, so the warm-up cannot prime its prefix cache
-    assert all(body["prompt"][:16] != first[:16] for body in warm)
-
-
-def test_llm_replay_short_completion_is_a_failed_call(tmp_path, capsys):
-    trace = _llm_trace(tmp_path, [(100.0, 2.0, 300, 0, 40)])
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    args = _llm_args(trace, out, "unpaced")
-    urlopen = _recording_server([], completion=25)
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=lambda s: None, clock=lambda: 0.0) == 1
-    row = json.loads(out.read_text())["calls"][0]
-    assert row["status"] == "failed" and row["error"] == "the server generated 25 of 40 completion tokens"
-    assert json.loads(out.read_text())["summary"]["calls_failed"] == 1
-
-
-def test_llm_replay_aligns_to_the_tool_side_start(tmp_path, capsys):
-    trace = _llm_trace(tmp_path, [(100.0, 2.0, 300, 0, 4), (104.0, 2.0, 400, 300, 6)], actions=[99.0])
-    marker = tmp_path / "container_profile" / "start_ns"
-    marker.parent.mkdir()
-    now, polls, requests = [0.0], [], []
-
-    def clock():
-        return now[0]
-
-    def sleep(sec):
-        polls.append(round(sec, 3))
-        now[0] += sec
-        if len(polls) == 3:  # the tool replay's container starts during the third poll
-            marker.write_text("123\n")
-
-    def urlopen(req, timeout):
-        requests.append(round(now[0], 3))
-        return _Stream(_sse(len(json.loads(req.data)["prompt"]), json.loads(req.data)["max_tokens"]), lambda: None)
-
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    extra = ["--align-file", str(marker), "--start-delay", "1.0"]
-    assert tr.cmd_llm_replay(_llm_args(trace, out, extra=extra), urlopen=urlopen, sleep=sleep, clock=clock) == 0
-    # the marker appeared at 0.03 s; the first call follows it by the recorded 1.0 s, the second 4 s later
-    assert polls[:3] == [tr.ALIGN_POLL_SEC] * 3 and requests == [1.03, 5.03]
-    report = json.loads(out.read_text())
-    assert report["aligned_to"] == str(marker) and report["timeline_start_monotonic_sec"] == 1.03
-    # a negative offset (the recording's LLM call came first) starts the timeline in the past: no wait,
-    # and the lag is reported
-    now[0], polls[:], requests[:] = 0.0, [], []
-    marker.write_text("123\n")
-    extra = ["--align-file", str(marker), "--start-delay", "-0.5"]
-    assert tr.cmd_llm_replay(_llm_args(trace, out, extra=extra), urlopen=urlopen, sleep=sleep, clock=clock) == 0
-    assert requests[0] == 0.0 and json.loads(out.read_text())["calls"][0]["schedule_lag_sec"] == 0.5
-
-
-def test_llm_replay_gives_up_when_the_tool_side_never_starts(tmp_path, capsys, monkeypatch):
-    trace = _llm_trace(tmp_path, [(100.0, 2.0, 300, 0, 4), (104.0, 2.0, 400, 300, 6)])
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    extra = ["--align-file", str(tmp_path / "never"), "--align-pid", "4242", "--start-delay", "3"]
-    args = _llm_args(trace, out, extra=extra)
-    now = [0.0]
-
-    def sleep(sec):
-        now[0] += sec
-
-    assert tr._process_alive(os.getpid()) and not tr._process_alive(2**22 + 1)  # the real check
-    monkeypatch.setattr(tr, "_process_alive", lambda pid: now[0] < 0.05)  # the tool replay exits after a few polls
-    rc = tr.cmd_llm_replay(args, urlopen=_recording_server([]), sleep=sleep, clock=lambda: now[0])
-    assert rc == 1 and now[0] < 1.0  # no start delay slept out once nothing will be replayed
-    report = json.loads(out.read_text())
-    assert [r["status"] for r in report["calls"]] == ["failed", "failed"]
-    assert report["calls"][0]["error"].startswith("not attempted: the tool replay ended or timed out")
-    assert "ERROR: not attempted" in capsys.readouterr().err
-
-
-# ---------------------------------------------------------------- runtime-aware provenance / summaries
 
 
 def test_stage_records_launcher_runtime_and_image_identity(tmp_path, monkeypatch):
@@ -2585,91 +2256,3 @@ def test_summarize_capture_of_an_untimed_recording_reports_without_comparing(tmp
     assert run(["verdict", "--no-color", str(exp)]) == 0
     out = capsys.readouterr().out
     assert "Tool time   : 3.4s replay" in out and "replay/live" not in out
-
-
-def _untimed_llm_trace(tmp_path, afters):
-    """A trajectory written without timings: two LLM calls, and actions that record the call they followed."""
-    rows = [{"record_type": "trace", "schema_version": "tasktrace-capture-cpu-trace.v1", "replay_supported": True}]
-    rows += [
-        {
-            "record_type": "llm",
-            "llm_index": k,
-            "prompt_tokens": 100 * k,
-            "cached_prompt_tokens": 0,
-            "completion_tokens": 4,
-        }
-        for k in (1, 2)
-    ]
-    rows += [
-        {"record_type": "action", "action_index": j, "command": "ls", "after_llm_index": after}
-        for j, after in enumerate(afters, 1)
-    ]
-    path = tmp_path / "trajectory.jsonl"
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    return path
-
-
-def test_llm_replay_loop_order_alternates_with_the_tool_side(tmp_path):
-    afters = [None, 1, 2]
-    trace = _untimed_llm_trace(tmp_path, afters)
-    sync = tmp_path / "sync"
-    sync.mkdir()  # the tool replay creates it when it starts
-    order, now, next_action = [], [0.0], [1]
-
-    def clock():
-        return now[0]
-
-    def sleep(sec):
-        # the fake tool side runs its next action once the LLM call that action followed is done
-        now[0] += sec
-        while next_action[0] <= len(afters):
-            after = afters[next_action[0] - 1]
-            done = int((sync / "llm_done").read_text()) if (sync / "llm_done").exists() else 0
-            if after is not None and done < after:
-                break
-            order.append(f"a{next_action[0]}")
-            (sync / "tool_done").write_text(f"{next_action[0]}\n")
-            next_action[0] += 1
-
-    def urlopen(req, timeout):
-        order.append(f"L{sum(o.startswith('L') for o in order) + 1}")
-        body = json.loads(req.data)
-        return _Stream(_sse(len(body["prompt"]), body["max_tokens"]), lambda: None)
-
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    args = _llm_args(trace, out, pacing="unpaced", extra=["--loop-sync-dir", str(sync)])
-    assert tr.cmd_llm_replay(args, urlopen=urlopen, sleep=sleep, clock=clock) == 0
-    assert order[:4] == ["a1", "L1", "a2", "L2"]  # the agent loop's order: no call before the actions it followed
-    report = json.loads(out.read_text())
-    assert report["loop_sync_dir"] == str(sync) and all("loop_wait_sec" in call for call in report["calls"])
-    # an untimed trajectory recorded no call times: the live wait is unknown, not zero
-    assert report["summary"]["llm_wait_live_sec"] is None and report["summary"]["replay_to_live_llm_ratio"] is None
-    assert (sync / "llm_end").exists() and (sync / "llm_done").read_text().strip() == "2"
-
-
-def test_llm_replay_loop_order_gives_up_when_the_tool_side_never_starts(tmp_path, capsys):
-    trace = _untimed_llm_trace(tmp_path, [None, 1])
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    extra = ["--loop-sync-dir", str(tmp_path / "never"), "--align-pid", str(2**22 + 1)]
-    args = _llm_args(trace, out, pacing="unpaced", extra=extra)
-    now = [0.0]
-
-    def sleep(sec):
-        now[0] += sec
-
-    assert tr.cmd_llm_replay(args, urlopen=None, sleep=sleep, clock=lambda: now[0]) == 1
-    calls = json.loads(out.read_text())["calls"]
-    assert [c["status"] for c in calls] == ["failed", "failed"]
-    assert "the tool replay ended or timed out before it started" in calls[0]["error"]
-
-
-def test_llm_replay_loop_order_needs_unpaced_pacing_and_the_loop_order(tmp_path, capsys):
-    out = tmp_path / tr.LLM_REPLAY_REPORT
-    trace = _untimed_llm_trace(tmp_path, [None])
-    args = _llm_args(trace, out, pacing="recorded", extra=["--loop-sync-dir", str(tmp_path / "s")])
-    assert tr.cmd_llm_replay(args) == 2
-    assert "use --pacing unpaced" in capsys.readouterr().err
-    timed = _llm_trace(tmp_path / "timed", [(100.0, 2.0, 300, 0, 4)], actions=[99.0])
-    args = _llm_args(timed, out, pacing="unpaced", extra=["--loop-sync-dir", str(tmp_path / "s")])
-    assert tr.cmd_llm_replay(args) == 2
-    assert "has no after_llm_index" in capsys.readouterr().err

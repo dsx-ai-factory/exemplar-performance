@@ -2,23 +2,46 @@
 
 This recipe contains information and scripts to produce performance results for Nemotron 3 pre-training workloads: **120b** Super and **550b** Ultra. The scripts help perform environment setup and launch benchmark jobs. Configurations use weak scaling methodology (global batch size scales proportionally with GPU count).
 
+## VR Nemotron 3 Super 120B
+
+"VR" in these docs refers to VR NVL72, the only VR system these recipes have been validated on.
+
+| Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
+| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
+| BF16      |  64  |  8192  |   88   |  1  |  1  |  1  | 64  | 64  |     |  1  | 512  |  8  |
+| BF16      | 128  |  8192  |   88   |  1  |  1  |  1  | 64  | 128 |     |  1  | 1024 |  8  |
+| BF16      | 256  |  8192  |   88   |  1  |  1  |  1  | 64  | 256 |     |  1  | 2048 |  8  |
+| BF16      | 512  |  8192  |   88   |  1  |  1  |  1  | 64  | 512 |     |  1  | 4096 |  8  |
+| FP8 MX    |  64  |  8192  |   88   |  1  |  1  |  1  |  8  | 64  |     |  1  | 512  |  8  |
+| FP8 MX    | 128  |  8192  |   88   |  1  |  1  |  1  |  8  | 128 |     |  1  | 1024 |  8  |
+| FP8 MX    | 256  |  8192  |   88   |  1  |  1  |  1  |  8  | 256 |     |  1  | 2048 |  8  |
+| FP8 MX    | 512  |  8192  |   88   |  1  |  1  |  1  |  8  | 512 |     |  1  | 4096 |  8  |
+
 ## GB300 Nemotron 3 120B
 
 | Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
 | --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
-| FP8/BF16  |  64  |  8192  |   88   |  1  |  1  |  1  | 64  | 64  | N/A |  1  | 512  |  8  |
-| FP8/BF16  | 128  |  8192  |   88   |  1  |  1  |  1  | 64  | 128 | N/A |  1  | 1024 |  8  |
-| FP8/BF16  | 256  |  8192  |   88   |  1  |  1  |  1  | 64  | 256 | N/A |  1  | 2048 |  8  |
-| FP8/BF16  | 512  |  8192  |   88   |  1  |  1  |  1  | 64  | 512 | N/A |  1  | 4096 |  8  |
+| BF16      |  64  |  8192  |   88   |  1  |  1  |  1  | 64  | 64  | N/A |  1  | 512  |  8  |
+| BF16      | 128  |  8192  |   88   |  1  |  1  |  1  | 64  | 128 | N/A |  1  | 1024 |  8  |
+| BF16      | 256  |  8192  |   88   |  1  |  1  |  1  | 64  | 256 | N/A |  1  | 2048 |  8  |
+| BF16      | 512  |  8192  |   88   |  1  |  1  |  1  | 64  | 512 | N/A |  1  | 4096 |  8  |
+| FP8       |  64  |  8192  |   88   |  1  |  1  |  1  |  8  | 64  | N/A |  1  | 512  |  8  |
+| FP8       | 128  |  8192  |   88   |  1  |  1  |  1  |  8  | 128 | N/A |  1  | 1024 |  8  |
+| FP8       | 256  |  8192  |   88   |  1  |  1  |  1  |  8  | 256 | N/A |  1  | 2048 |  8  |
+| FP8       | 512  |  8192  |   88   |  1  |  1  |  1  |  8  | 512 | N/A |  1  | 4096 |  8  |
 
 ## GB200 Nemotron 3 120B
 
 | Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
 | --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
-| FP8/BF16  |  64  |  8192  |   88   |  2  |  1  |  1  | 64  | 32  | N/A |  1  | 512  | 16  |
-| FP8/BF16  | 128  |  8192  |   88   |  2  |  1  |  1  | 64  | 64  | N/A |  1  | 1024 | 16  |
-| FP8/BF16  | 256  |  8192  |   88   |  2  |  1  |  1  | 64  | 128 | N/A |  1  | 2048 | 16  |
-| FP8/BF16  | 512  |  8192  |   88   |  2  |  1  |  1  | 64  | 256 | N/A |  1  | 4096 | 16  |
+| BF16      |  64  |  8192  |   88   |  2  |  1  |  1  | 64  | 32  | N/A |  1  | 512  | 16  |
+| BF16      | 128  |  8192  |   88   |  2  |  1  |  1  | 64  | 64  | N/A |  1  | 1024 | 16  |
+| BF16      | 256  |  8192  |   88   |  2  |  1  |  1  | 64  | 128 | N/A |  1  | 2048 | 16  |
+| BF16      | 512  |  8192  |   88   |  2  |  1  |  1  | 64  | 256 | N/A |  1  | 4096 | 16  |
+| FP8       |  64  |  8192  |   88   |  2  |  1  |  1  | 16  | 32  | N/A |  1  | 512  | 16  |
+| FP8       | 128  |  8192  |   88   |  2  |  1  |  1  | 16  | 64  | N/A |  1  | 1024 | 16  |
+| FP8       | 256  |  8192  |   88   |  2  |  1  |  1  | 16  | 128 | N/A |  1  | 2048 | 16  |
+| FP8       | 512  |  8192  |   88   |  2  |  1  |  1  | 16  | 256 | N/A |  1  | 4096 | 16  |
 
 ## B300 Nemotron 3 120B
 
@@ -28,27 +51,47 @@ This recipe contains information and scripts to produce performance results for 
 | BF16      | 128  |  8192  |   88   |  1  |  1  |  1  |  8  | 128 | N/A |  1  | 1024 |  8  |
 | BF16      | 256  |  8192  |   88   |  1  |  1  |  1  |  8  | 256 | N/A |  1  | 2048 |  8  |
 | BF16      | 512  |  8192  |   88   |  1  |  1  |  1  |  8  | 512 | N/A |  1  | 4096 |  8  |
+| FP8       |  64  |  8192  |   88   |  1  |  1  |  1  |  8  | 64  | N/A |  1  | 512  |  8  |
+| FP8       | 128  |  8192  |   88   |  1  |  1  |  1  |  8  | 128 | N/A |  1  | 1024 |  8  |
+| FP8       | 256  |  8192  |   88   |  1  |  1  |  1  |  8  | 256 | N/A |  1  | 2048 |  8  |
+| FP8       | 512  |  8192  |   88   |  1  |  1  |  1  |  8  | 512 | N/A |  1  | 4096 |  8  |
 
 ## B200 Nemotron 3 120B
 
 | Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
 | --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
-| BF16      |  64  |  8192  |   88   |  1  |  1  |  1  |  8  | 64  | N/A |  1  | 512  |  8  |
-| BF16      | 128  |  8192  |   88   |  1  |  1  |  1  |  8  | 128 | N/A |  1  | 1024 |  8  |
-| BF16      | 256  |  8192  |   88   |  1  |  1  |  1  |  8  | 256 | N/A |  1  | 2048 |  8  |
-| BF16      | 512  |  8192  |   88   |  1  |  1  |  1  |  8  | 512 | N/A |  1  | 4096 |  8  |
+| BF16      |  64  |  8192  |   88   |  2  |  1  |  1  |  8  | 32  | N/A |  1  | 512  | 16  |
+| BF16      | 128  |  8192  |   88   |  2  |  1  |  1  |  8  | 64  | N/A |  1  | 1024 | 16  |
+| BF16      | 256  |  8192  |   88   |  2  |  1  |  1  |  8  | 128 | N/A |  1  | 2048 | 16  |
+| BF16      | 512  |  8192  |   88   |  2  |  1  |  1  |  8  | 256 | N/A |  1  | 4096 | 16  |
+
+## VR Nemotron 3 Ultra 550B
+
+| Precision | GPUs | SeqLen | Layers | TP  | GTP | PP  | CP  | EP  | DP  | VP  | MBS | GBS | GA  |
+| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| FP8 MX    | 256  |  8192  |  108   |  1  | 64  |  1  |  1  | 64  | 256 |     |  1  | 256 |  1  |
+| FP8 MX    | 512  |  8192  |  108   |  1  | 64  |  1  |  1  | 64  | 512 |     |  1  | 512 |  1  |
 
 ## GB300 Nemotron 3 Ultra 550B
 
-| Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS | GA  |
-| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| FP8       | 256  |  8192  |  108   |  1  |  1  |  1  | 64  | 256 | N/A |  1  | 256 |  1  |
+| Precision | GPUs | SeqLen | Layers | TP  | GTP | PP  | CP  | EP  | DP  | VP  | MBS | GBS | GA  |
+| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| FP8       | 256  |  8192  |  108   |  1  | 64  |  1  |  1  | 64  | 256 | N/A |  1  | 256 |  1  |
+| FP8       | 512  |  8192  |  108   |  1  | 64  |  1  |  1  | 64  | 512 | N/A |  1  | 512 |  1  |
 
 ## GB200 Nemotron 3 Ultra 550B
 
-| Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS | GA  |
-| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| FP8       | 256  |  8192  |  108   |  2  |  1  |  1  | 64  | 128 | N/A |  1  | 256 |  2  |
+| Precision | GPUs | SeqLen | Layers | TP  | GTP | PP  | CP  | EP  | DP  | VP  | MBS | GBS | GA  |
+| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| FP8       | 256  |  8192  |  108   |  2  | 32  |  1  |  1  | 64  | 128 | N/A |  1  | 256 |  2  |
+| FP8       | 512  |  8192  |  108   |  2  | 32  |  1  |  1  | 64  | 256 | N/A |  1  | 512 |  2  |
+
+## B200 Nemotron 3 Ultra 550B
+
+| Precision | GPUs | SeqLen | Layers | TP  | GTP | PP  | CP  | EP  | DP  | VP  | MBS | GBS | GA  |
+| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| FP8       | 256  |  8192  |  108   |  4  | N/A |  4  |  1  | 32  | 16  |  2  |  1  | 256 | 16  |
+| FP8       | 512  |  8192  |  108   |  4  | N/A |  4  |  1  | 32  | 32  |  2  |  1  | 512 | 16  |
 
 # Performance Measurement and Analysis
 
@@ -156,8 +199,11 @@ cd $LLMB_INSTALL
 # Example: Nemotron 3 super, BF16, 64 GPUs
 llmb-run submit -w pretrain_nemotron_3 -s 120b --dtype bf16 --scale 64
 
-# Example: Nemotron 3 Ultra, FP8 MX, 256 GB300 or GB200 GPUs
+# Example: Nemotron 3 Ultra, FP8 MX, 256 GB300, GB200, B200, or VR GPUs
 llmb-run submit -w pretrain_nemotron_3 -s 550b --dtype fp8 --scale 256
+
+# Example: Nemotron 3 Ultra, FP8 MX, 512 GB300, GB200, B200, or VR GPUs
+llmb-run submit -w pretrain_nemotron_3 -s 550b --dtype fp8 --scale 512
 ```
 
 ### Additional SLURM Parameters
@@ -200,7 +246,7 @@ Alternatively, you can run training directly using the launch script. This metho
 ### Command Template
 
 ```shell
-JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>] [MODEL_SIZE=<size>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
+JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> MBRIDGE_GPU_TYPE=<mbridge_type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>] [MODEL_SIZE=<size>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
 ```
 
 ### Environment Variables
@@ -210,9 +256,12 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>
 - `JOB_TOTAL_GPUS`: Number of GPUs to use
 - `GPU_TYPE`: Type of GPU hardware
   - `gb300` - NVIDIA GB300 GPUs
+  - `vr` - NVIDIA VR (Vera Rubin) GPUs
   - `gb200` - NVIDIA GB200 GPUs
   - `b300` - NVIDIA B300 GPUs
   - `b200` - NVIDIA B200 GPUs
+- `MBRIDGE_GPU_TYPE`: GPU name passed to Megatron-Bridge `--gpu` (set automatically by llmb-run)
+  - Same as `GPU_TYPE`, except `vr` -> `vr200`
 
 **Optional:**
 
@@ -223,7 +272,7 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>
 - `MODEL_SIZE`: Model variant (default: `120b`)
 
   - `120b` - Nemotron 3 Super recipe
-  - `550b` - Nemotron 3 Ultra recipe (GB300 or GB200, FP8 MX; validated at 256 GPUs)
+  - `550b` - Nemotron 3 Ultra recipe (GB300, GB200, B200, or VR, FP8 MX; supported at 256 and 512 GPUs)
 
 - `ADDITIONAL_SLURM_PARAMS`: Extra `sbatch` flags (e.g. `--nodelist`, `--reservation`), semicolon-separated
 
@@ -234,7 +283,7 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>
 Train Nemotron 3 Super with BF16 precision on 64 GB300 GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=64 GPU_TYPE=GB300 DTYPE=bf16 MODEL_SIZE=120b ./launch.sh
+JOB_TOTAL_GPUS=64 GPU_TYPE=gb300 MBRIDGE_GPU_TYPE=gb300 DTYPE=bf16 MODEL_SIZE=120b ./launch.sh
 ```
 
 # Output Locations
@@ -270,6 +319,8 @@ To enable profiling with Nsight Systems, use the `-p` flag with `llmb-run` or se
 
 To view the resulting profiles, ensure you have the latest version of Nsight Systems installed. For more information, visit [Nsight Systems](https://docs.nvidia.com/nsight-systems/).
 
+> **Note (VR):** If a profiled run fails, retry it on a different set of nodes, or exclude the affected nodes with the `--exclude` flag, for example `llmb-run submit -w pretrain_nemotron_3 -s 120b --dtype bf16 --scale 64 -p --exclude <bad-nodes>`.
+
 ### Profiling job details:
 
 - **MPI Ranks:** all ranks
@@ -292,9 +343,9 @@ llmb-run submit -w pretrain_nemotron_3 -s 120b --dtype bf16 --scale 64 -p
     - Default: 50
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 
@@ -328,3 +379,9 @@ ENABLE_PYTORCH_PROFILE=true llmb-run submit -w pretrain_nemotron_3 -s 120b --dty
 ```
 
 Trace files are saved to `torch_profile/rank-N.json.gz` in the job output directory, where `N` is the rank number. For details on the PyTorch Profiler and how to view resulting traces, see the [PyTorch Profiler documentation](https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html).
+
+# Known Issues
+
+## Nemotron 3 Ultra FP8 MX on VR stalls during cleanup
+
+Nemotron 3 Ultra FP8 MX runs can complete all 50 training iterations but stall during cleanup until the job time limit. In `llmb-run jobs`, the Slurm Status shows `TIMEOUT` instead of `COMPLETED`, but `TFLOPS/GPU` and `s/iter` should still be displayed. This has been observed with profiling enabled and disabled. CUDA graph cleanup is suspected. See [Megatron-Bridge issue #6639](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/6639) for details and updates.

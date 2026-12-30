@@ -5,29 +5,25 @@
 
 import getpass
 import hashlib
-import importlib
+import importlib.util
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 import yaml
 
 from llmb_run.config_manager import ClusterConfig, ExecutionTarget
 from llmb_run.constants import USER_ENV_VARS
+from llmb_run.nvcre_registry import workloadrun_name_for
 from llmb_run.slurm_utils import get_cluster_name
 
 logger = logging.getLogger('llmb_run.run_config')
 
-# internal mode
-_internal_modules_available = False
-try:
-    internal_module = importlib.import_module("llmb_run.internal")
-    _internal_modules_available = True
-except ModuleNotFoundError:
-    # Internal extensions unavailable – safe to ignore.
-    pass
+
+def _internal_modules_available() -> bool:
+    return importlib.util.find_spec("llmb_run.internal") is not None
 
 
 def _get_current_user() -> str:
@@ -255,7 +251,9 @@ def resolve_container_images(images_field: Any, gpu_type: str) -> list:
     return []
 
 
-def create_llmb_config(task, job_id, workdir, config: ClusterConfig, workloads):
+def create_llmb_config(
+    task, job_id, workdir, config: ClusterConfig, workloads, *, submission_env=None, submitted_at=None
+):
     """Create llmb-config.yaml file in the experiment's folder.
 
     Args:
@@ -264,6 +262,8 @@ def create_llmb_config(task, job_id, workdir, config: ClusterConfig, workloads):
         workdir: Working directory path (may be None for some launchers)
         config: Cluster configuration
         workloads: Workloads dictionary
+        submission_env: Final launcher environment; only allowlisted metadata is recorded
+        submitted_at: Optional LLMB submission datetime, converted to UTC
 
     Returns:
         str: Path to the created config file, or None if creation failed
@@ -308,34 +308,22 @@ def create_llmb_config(task, job_id, workdir, config: ClusterConfig, workloads):
         logger.debug(f"No container images resolved for gpu_type '{gpu_type}', images_field={images_field}")
         fw_version = 'unknown'
 
-    # Validate cluster name
-    try:
-        cluster_name = config.cluster_name
-        if not cluster_name:
+    # Kubernetes installs must not query an unrelated local Slurm cluster.
+    cluster_name = config.cluster_name
+    if config.execution_target == ExecutionTarget.SLURM and not (cluster_name and cluster_name.strip()):
+        try:
             cluster_name = get_cluster_name()
-            if cluster_name:
-                logger.warning(
-                    f"\n{'='*80}\n"
-                    f"⚠️  WARNING: cluster_name not configured!\n"
-                    f"   Using '{cluster_name}' detected from SLURM configuration.\n"
-                    f"   To fix this, add the following to your cluster_config.yaml:\n"
-                    f"   \n"
-                    f"   cluster_name: {cluster_name}\n"
-                    f"{'='*80}"
-                )
-            if (
-                _internal_modules_available
-                and config.execution_target != ExecutionTarget.KUBERNETES
-                and not cluster_name
-            ):
-                # Kubernetes installs have no Slurm cluster name; everywhere
-                # else a missing name means results cannot be submitted, so
-                # refuse the run instead of silently skipping submission.
-                logger.error("Cluster name not configured and unable to auto-detect.")
-                return None
-    except Exception as e:
-        logger.error(f"Failed to determine cluster name: {type(e).__name__}: {e}")
-        return None
+        except Exception as e:
+            logger.error(f"Failed to determine cluster name: {type(e).__name__}: {e}")
+            return None
+        if cluster_name and cluster_name.strip():
+            logger.warning("cluster_name not configured; using '%s' detected from Slurm.", cluster_name)
+        elif _internal_modules_available():
+            # Results from this run could not be submitted without a cluster name.
+            logger.error("Cluster name not configured and unable to auto-detect.")
+            return None
+        else:
+            logger.warning("Cluster name not configured and unable to auto-detect.")
 
     # Generate experiment_id (only for nemo2 workloads)
     framework = metadata.get('general', {}).get('framework', 'unknown')
@@ -349,53 +337,62 @@ def create_llmb_config(task, job_id, workdir, config: ClusterConfig, workloads):
     repo_root = config.llmb_repo
     llmb_version = load_llmb_version(repo_root) or metadata.get('general', {}).get('gsw_version') or 'unknown'
 
-    # Build configuration dictionary
-    gpu_slurm_env = config.slurm.env(target='gpu')
+    gpus_per_node = _explicit_gpus_per_node(config, task, submission_env)
+    timestamp = submitted_at if submitted_at is not None else datetime.now(timezone.utc)
     llmb_config = {
-        'job_info': {
-            'job_id': job_id,
-            'user': _get_current_user(),
-            'launcher_type': metadata.get('run', {}).get('launcher_type', ''),
-            'launch_time': datetime.now().isoformat(),
+        'schema_version': 2,
+        'execution_target': config.execution_target.value,
+        'run': {
+            'id': str(job_id),
             'experiment_id': experiment_id,
-        },
-        'workload_info': {
-            'framework': framework,
-            'gsw_version': llmb_version,  # Keep field name for backward compatibility
-            'fw_version': fw_version,
-            'workload_type': workload_info.get('workload_type', ''),
-            'synthetic_dataset': workload_info.get('synthetic_dataset', True),
-        },
-        'model_info': {
-            'model_name': metadata.get('general', {}).get('model', workload_info.get('workload', '')),
-            'model_size': task.model_size,
-            'dtype': task.dtype,
-            'scale': task.scale,
+            'submitted_at': timestamp.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'user': os.environ.get('LLMB_SUBMITTER', '').strip() or _get_current_user(),
+            'launcher_type': metadata.get('run', {}).get('launcher_type', ''),
             'gpu_type': gpu_type,
-        },
-        'cluster_info': {
-            'cluster_name': cluster_name,
-            'gpus_per_node': config.slurm.gpus_per_node(target='gpu'),
-            'nvl_domain': config.nvl_domain,
-            'nvl_block_sizes': config.nvl_block_sizes,
+            'scale': task.scale,
+            **({'gpus_per_node': gpus_per_node} if gpus_per_node is not None else {}),
+            'profile_enabled': task.profile,
             'llmb_install': config.llmb_install,
             'llmb_repo': config.llmb_repo,
-            'slurm_account': gpu_slurm_env.get('SBATCH_ACCOUNT', ''),
-            'slurm_gpu_partition': config.slurm.partition(target='gpu'),
-            'slurm_cpu_partition': config.slurm.partition(target='cpu'),
-        },
-        'container_info': {
-            'images': resolved_images,
-        },
-        'job_config': {
-            'profile_enabled': task.profile,
-            'proxy': task.proxy,
-            'strong_scaling': os.getenv('STRONG_SCALING', 'false').lower() == 'true',
             'env_overrides': task.env_overrides,
-            'model_overrides': task.model_overrides,
             'mbridge_args': list(task.mbridge_args),
         },
+        'workload': {
+            'type': workload_info.get('workload_type', ''),
+            'framework': framework,
+            'fw_version': fw_version,
+            'llmb_version': llmb_version,
+            'model': {
+                'name': metadata.get('general', {}).get('model', workload_info.get('workload', '')),
+                'size': task.model_size,
+                'overrides': task.model_overrides,
+            },
+            'dtype': task.dtype,
+            'synthetic_dataset': workload_info.get('synthetic_dataset', True),
+            'proxy': task.proxy,
+            'strong_scaling': os.getenv('STRONG_SCALING', 'false').lower() == 'true',
+        },
+        'cluster': {},
     }
+    if cluster_name and cluster_name.strip():
+        llmb_config['cluster']['name'] = cluster_name
+    for key in ('nvl_domain', 'nvl_block_sizes'):
+        value = getattr(config, key)
+        if value is not None:
+            llmb_config['cluster'][key] = value
+
+    if config.execution_target == ExecutionTarget.SLURM:
+        slurm_env = submission_env if submission_env is not None else config.slurm.env(target='gpu')
+        llmb_config['slurm'] = {
+            'job_id': str(job_id),
+            'account': slurm_env.get('SBATCH_ACCOUNT', ''),
+            'gpu_partition': config.slurm.partition(target='gpu'),
+            'cpu_partition': config.slurm.partition(target='cpu'),
+        }
+    else:
+        llmb_config['kubernetes'] = _kubernetes_metadata(config, submission_env, workdir)
+
+    llmb_config['containers'] = {'images': resolved_images}
 
     # Write configuration to file
     try:
@@ -408,3 +405,99 @@ def create_llmb_config(task, job_id, workdir, config: ClusterConfig, workloads):
             f"Failed to write llmb-config.yaml: {type(e).__name__}: {e}. " f"config_file_path={config_file_path}"
         )
         return None
+
+
+def _explicit_gpus_per_node(config: ClusterConfig, task, submission_env) -> Optional[int]:
+    """Return GPUS_PER_NODE only when explicitly set; launchers may export a default."""
+    override = os.getenv('GPUS_PER_NODE')
+    workload_env = config.workload_config(task.workload_key).get('environment', {})
+    for environment in (config.environment, workload_env, task.env_overrides):
+        override = environment.get('GPUS_PER_NODE', override)
+    if override is None:
+        return None
+    value = (submission_env or {}).get('GPUS_PER_NODE', override)
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        count = 0
+    if count <= 0:
+        logger.warning("Not recording invalid GPUS_PER_NODE override: %r", value)
+        return None
+    return count
+
+
+def _kubernetes_metadata(config: ClusterConfig, submission_env, workdir) -> dict:
+    """Record locally known NVCre submission settings, never secret contents."""
+    settings = config.extras.get('kubernetes') or {}
+    env = submission_env if submission_env is not None else {}
+    pull_secrets = settings.get('image_pull_secrets') or []
+    pull_secret = env.get('NVCRE_IMAGE_PULL_SECRET', pull_secrets[0] if pull_secrets else '')
+    result = {
+        'namespace': str(env.get('NVCRE_NAMESPACE') or settings.get('namespace') or 'default'),
+        'image_pull_secrets': [str(pull_secret)] if pull_secret else [],
+    }
+    for key, variable, default in (
+        ('workdir_pvc', 'NVCRE_WORKDIR_PVC', None),
+        ('timeout_per_job', 'NVCRE_TIMEOUT_PER_JOB', '12h'),
+        ('gang_scheduler_name', 'NVCRE_GANG_SCHEDULER_NAME', None),
+        ('hf_token_secret_name', 'NVCRE_HF_TOKEN_SECRET_NAME', None),
+        ('hf_token_secret_key', 'NVCRE_HF_TOKEN_SECRET_KEY', None),
+    ):
+        value = env.get(variable, settings.get(key) or default)
+        if value:
+            result[key] = str(value)
+    if 'hf_token_secret_name' not in result:
+        result.pop('hf_token_secret_key', None)
+
+    selector = env.get('NVCRE_NODE_SELECTOR_JSON', settings.get('node_selector_json'))
+    try:
+        selector = json.loads(selector) if selector else {}
+        if not isinstance(selector, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in selector.items()
+        ):
+            raise ValueError("node selector must map strings to strings")
+        result['node_selector'] = selector
+    except (TypeError, ValueError):
+        logger.warning("Not recording malformed Kubernetes node selector")
+
+    try:
+        name = workloadrun_name_for(workdir)
+    except Exception as e:
+        logger.warning("Unable to resolve Kubernetes workload reference; omitting it: %s", e)
+    else:
+        if name:
+            result['workload_reference'] = {'kind': 'WorkloadRun', 'name': name}
+    return result
+
+
+def normalize_run_metadata(data: dict) -> dict:
+    """Return history fields in the v2 layout; unversioned configs are mapped read-only."""
+    if 'schema_version' in data:
+        version = data['schema_version']
+        if type(version) is not int or version != 2:
+            raise ValueError(f"Unsupported llmb-config schema version: {version!r}")
+        return data
+
+    job = data.get('job_info') or {}
+    model = data.get('model_info') or {}
+    options = data.get('job_config') or {}
+    return {
+        'run': {
+            'id': job.get('job_id'),
+            'launcher_type': job.get('launcher_type'),
+            'submitted_at': job.get('submit_time') or job.get('launch_time'),
+            'scale': model.get('scale'),
+            'profile_enabled': options.get('profile_enabled'),
+            'env_overrides': options.get('env_overrides'),
+        },
+        'workload': {
+            'framework': (data.get('workload_info') or {}).get('framework'),
+            'model': {
+                'name': model.get('model_name'),
+                'size': model.get('model_size'),
+                'overrides': options.get('model_overrides'),
+            },
+            'dtype': model.get('dtype'),
+            'proxy': options.get('proxy'),
+        },
+    }

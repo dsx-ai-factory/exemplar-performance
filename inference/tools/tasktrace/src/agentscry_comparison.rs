@@ -64,7 +64,7 @@ impl ProcessAggregation {
 /// Parse CSV records using the standard comma/quote rules used by
 /// `csv.DictReader`. Blank physical records are ignored, while newlines inside
 /// quoted fields remain part of the field.
-fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
+pub(crate) fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
     let mut records = Vec::new();
     let mut record = Vec::new();
     let mut field = String::new();

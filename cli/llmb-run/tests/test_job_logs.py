@@ -142,15 +142,15 @@ def test_job_log_uses_configured_sbatch_slurm_stdout_fallback(runner, tmp_path, 
 
     llmb_install = tmp_path / "llmb"
     cluster_config = cluster_config_factory({"launcher": {"llmb_install": str(llmb_install)}})
-    log_dir = llmb_install / "workloads" / "microbenchmark_system_info" / "experiments" / "run"
+    log_dir = llmb_install / "workloads" / "microbenchmark_preflight" / "experiments" / "run"
     log_dir.mkdir(parents=True)
-    (log_dir / "slurm-12345.out").write_text("system\ninfo\n")
+    (log_dir / "slurm-12345.out").write_text("preflight\ncheck\n")
 
-    task = WorkloadTask("microbenchmark_system_info", "1b", "bf16", 8)
+    task = WorkloadTask("microbenchmark_preflight", "1b", "bf16", 8)
     workloads = {
-        "microbenchmark_system_info": {
-            "metadata": {"general": {"model": "system_info"}, "run": {"launcher_type": "configured_sbatch"}},
-            "workload": "system_info",
+        "microbenchmark_preflight": {
+            "metadata": {"general": {"model": "preflight"}, "run": {"launcher_type": "configured_sbatch"}},
+            "workload": "preflight",
         }
     }
     record_job_submission(
@@ -164,7 +164,7 @@ def test_job_log_uses_configured_sbatch_slurm_stdout_fallback(runner, tmp_path, 
         result = runner.invoke(app, ["jobs", "log", "12345"])
 
     assert result.exit_code == 0, f"Exit code: {result.exit_code}, Output: {result.stdout}"
-    assert result.stdout == "system\ninfo\n"
+    assert result.stdout == "preflight\ncheck\n"
 
 
 def test_job_log_uses_srt_slurm_sweep_log(runner, tmp_path, cluster_config_factory):

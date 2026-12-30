@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+schema: 2
 name: "kimi_k26_nvfp4_trtllm_dynamo_isl32k_osl4k_high_pareto_1024_ctx4dep8_gen1dep16"
 
 identity:
@@ -21,40 +22,27 @@ resources:
   gpu_type: "gb200"
 
   # Prefill: 4 workers x TP8 = 32 GPUs = 8 nodes
-  prefill_nodes: 8
-  prefill_workers: 4
-  gpus_per_prefill: 8
-
-  # Decode: 1 worker x TP16 = 16 GPUs = 4 nodes
-  decode_workers: 1
-  decode_nodes: 4
-  gpus_per_decode: 16
-
   gpus_per_node: 4
 
-backend:
+engine:
   type: trtllm
+  publish_metrics: false
+roles:
+  prefill:
+    nodes: 8
+    workers: 4
+    gpus: 8
 
-  prefill_environment:
-    ENROOT_ALLOW_DEV: "yes"
-    NCCL_GRAPH_MIXING_SUPPORT: "0"
-    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
-    TLLM_LOG_LEVEL: "INFO"
-    TRTLLM_ENABLE_PDL: "1"
-    TRTLLM_SERVER_DISABLE_GC: "1"
-    TRTLLM_WORKER_DISABLE_GC: "1"
+    env:
+      ENROOT_ALLOW_DEV: "yes"
+      NCCL_GRAPH_MIXING_SUPPORT: "0"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      TLLM_LOG_LEVEL: "INFO"
+      TRTLLM_ENABLE_PDL: "1"
+      TRTLLM_SERVER_DISABLE_GC: "1"
+      TRTLLM_WORKER_DISABLE_GC: "1"
 
-  decode_environment:
-    ENROOT_ALLOW_DEV: "yes"
-    NCCL_GRAPH_MIXING_SUPPORT: "0"
-    TLLM_AUTOTUNER_LOG_LEVEL_DEBUG_TO_INFO: "1"
-    TLLM_LOG_LEVEL: "INFO"
-    TRTLLM_ENABLE_PDL: "1"
-    TRTLLM_SERVER_DISABLE_GC: "1"
-    TRTLLM_WORKER_DISABLE_GC: "1"
-
-  trtllm_config:
-    prefill:
+    args:
       tensor_parallel_size: 8
       moe_expert_parallel_size: 8
       pipeline_parallel_size: 1
@@ -65,7 +53,7 @@ backend:
       max_num_tokens: 32768
       max_seq_len: 32808
       print_iter_log: true
-      cuda_graph_config: null
+      cuda_graph_config:
       moe_config:
         backend: TRTLLM
       kv_cache_config:
@@ -76,7 +64,22 @@ backend:
         backend: UCX
         max_tokens_in_buffer: 32768
 
-    decode:
+  # Decode: 1 worker x TP16 = 16 GPUs = 4 nodes
+  decode:
+    nodes: 4
+    workers: 1
+    gpus: 16
+
+    env:
+      ENROOT_ALLOW_DEV: "yes"
+      NCCL_GRAPH_MIXING_SUPPORT: "0"
+      TLLM_AUTOTUNER_LOG_LEVEL_DEBUG_TO_INFO: "1"
+      TLLM_LOG_LEVEL: "INFO"
+      TRTLLM_ENABLE_PDL: "1"
+      TRTLLM_SERVER_DISABLE_GC: "1"
+      TRTLLM_WORKER_DISABLE_GC: "1"
+
+    args:
       tensor_parallel_size: 16
       moe_expert_parallel_size: 16
       pipeline_parallel_size: 1
@@ -92,17 +95,17 @@ backend:
       cuda_graph_config:
         enable_padding: true
         batch_sizes:
-          - 1
-          - 2
-          - 4
-          - 8
-          - 16
-          - 24
-          - 32
-          - 40
-          - 48
-          - 56
-          - 64
+        - 1
+        - 2
+        - 4
+        - 8
+        - 16
+        - 24
+        - 32
+        - 40
+        - 48
+        - 56
+        - 64
       moe_config:
         backend: TRTLLM
         use_low_precision_moe_combine: true
@@ -115,17 +118,29 @@ backend:
         max_tokens_in_buffer: 65536
       nvfp4_gemm_config:
         allowed_backends:
-          - cutlass
-          - cublaslt
-          - cutedsl
-          - cuda_core
+        - cutlass
+        - cublaslt
+        - cutedsl
+        - cuda_core
+
+container_mounts:
+  "$LLMB_REPO/inference/slurm_recipes/llm-serving/common": "/llmb-common"
 
 benchmark:
-  type: "sa-bench"
-  isl: 32768
-  osl: 4096
-  concurrencies: "1024"
-  req_rate: "inf"
+  type: custom
+  container_image: aiperf-0.12.0
+  command: bash /llmb-common/aiperf.sh
+  env:
+    AIPERF_MODEL_ID: "kimi26-nvfp4"
+    CONCURRENCIES: "1024"
+    SYN_LENGTH_DISTRIBUTION: "bounded_uniform"
+    SYN_NOMINAL_ISL: "32768"
+    SYN_NOMINAL_OSL: "4096"
+    SYN_RANGE_RATIO: "0.8"
+    SYN_SEED: "0"
+    REQUEST_COUNT_MULTIPLIER: "10"
+    WARMUP_REQUEST_MULTIPLIER: "2"
+    AIPERF_CHAT_TEMPLATE_KWARGS: '{"thinking":true}'
 
 frontend:
   type: "dynamo"
@@ -137,3 +152,10 @@ health_check:
 
 dynamo:
   install: false
+observability:
+  tachometer:
+    enabled: false
+services:
+- name: otel-collector
+  type: otel-collector
+  enabled: false

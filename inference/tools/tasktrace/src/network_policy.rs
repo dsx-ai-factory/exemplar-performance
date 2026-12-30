@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(first.comparability_digest(), second.comparability_digest());
         assert_eq!(
             first.comparability_digest(),
-            "fcd89295a0e9d96184765d1ee0f0600157e5afc7374c5f1c8183ba8549163ba9"
+            "014a9bef2a06ac31bacf8171678fa05a23c5bde431d6ea49859abbc6e59bc143"
         );
 
         let empty = NetworkPolicy::parse("allowlist", Vec::<String>::new()).unwrap();
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(empty.comparability_digest(), none.comparability_digest());
         assert_eq!(
             none.comparability_digest(),
-            "7871707a495b1e6ebe18e414c11fe495cb2fce19cf9b9422ee0f29a9d03c2809"
+            "afb4b34ade947bcb51c7bfdb4755378fc8eb6b76948a8cdbb665c54fe078e857"
         );
     }
 

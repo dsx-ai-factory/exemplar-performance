@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+schema: 2
 base:
   name: "dsv4f-sgl-disagg-gb300-1p1d-dep4-tp4-mtp-hicache"
 
@@ -10,7 +11,7 @@ base:
       repo: deepseek-ai/DeepSeek-V4-Flash-0731
       revision: 7872f01b1d1fe23eabc4c98b48bffcef5a386062
     container:
-      image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.1
+      image: nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:c1dd067bb5c37916d52cbcf42135e4380ff6dcc14c8c4321bb55c44fbb9d42b4
 
   model:
     path: "deepseek-v4-flash-0731"
@@ -30,19 +31,23 @@ base:
   resources:
     gpu_type: gb300
     gpus_per_node: 4
-    prefill_nodes: 1
-    decode_nodes: 1
-    prefill_workers: 1
-    decode_workers: 1
-    gpus_per_prefill: 4
-    gpus_per_decode: 4
-
-  infra:
-    etcd_nats_dedicated_node: false
-    nats_max_payload_mb: 32
-
+  services:
+  - name: etcd
+    type: etcd
+    placement:
+      node: infra
+  - name: nats
+    type: nats
+    placement:
+      node: infra
+    options:
+      max_payload_mb: 32
+  - name: otel-collector
+    type: otel-collector
+    enabled: false
   container_mounts:
     "$LLMB_WORKLOAD/dataset": "/datasets"
+    "$LLMB_REPO/inference/slurm_recipes/llm-serving/common": "/llmb-common"
 
   frontend:
     type: dynamo
@@ -59,77 +64,46 @@ base:
       active-prefill-tokens-threshold: "None"
       active-prefill-tokens-threshold-frac: "None"
 
-  backend:
-    type: sglang
+  engine: sglang
+  roles:
+    prefill:
+      nodes: 1
+      workers: 1
+      gpus: 4
+      env:
+        SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "900"
+        SGLANG_DSV4_MHC_PREWARM: '1'
+        PIP_BREAK_SYSTEM_PACKAGES: '1'
+        PYTHONUNBUFFERED: '1'
+        SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK: '1'
+        SGLANG_DG_CACHE_DIR: /configs/deepgemm_cache
+        SGLANG_JIT_DEEPGEMM_PRECOMPILE: '1'
+        SGLANG_JIT_DEEPGEMM_FAST_WARMUP: '1'
+        SGLANG_DEFAULT_THINKING: '1'
+        SGLANG_DSV4_REASONING_EFFORT: high
+        SGLANG_OPT_SWA_SPLIT_LEAF_ON_INSERT: '1'
+        SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS: "1"
+        SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2: '1'
+        SGLANG_OPT_USE_DEEPGEMM_MEGA_MOE: '1'
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS: '1'
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_MXF4_KIND: '1'
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: '9216'
+        SGLANG_OPT_USE_ONLINE_COMPRESS: '0'
+        NCCL_MNNVL_ENABLE: '1'
+        NCCL_CUMEM_ENABLE: '1'
+        SGLANG_MOONCAKE_CUSTOM_MEM_POOL: 'True'
+        MC_FORCE_MNNVL: '1'
+        NCCL_TIMEOUT: '100000'
+        NCCL_MNNVL_UUID_QUERY_TIMEOUT: '100000'
+        SGLANG_OPT_SWA_RELEASE_LEAF_LOCK_AFTER_WINDOW: '1'
+        DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+        DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+        SGLANG_LOG_FORWARD_ITERS: '1'
+        SGLANG_LOG_MS: '1'
+        SGLANG_REQUEST_STATE_WAIT_TIMEOUT: '60'
+        SGLANG_ENABLE_UNIFIED_RADIX_TREE: '1'
 
-    prefill_environment:
-      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "900"
-      SGLANG_DSV4_MHC_PREWARM: '1'
-      PIP_BREAK_SYSTEM_PACKAGES: '1'
-      PYTHONUNBUFFERED: '1'
-      SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK: '1'
-      SGLANG_DG_CACHE_DIR: /configs/deepgemm_cache
-      SGLANG_JIT_DEEPGEMM_PRECOMPILE: '1'
-      SGLANG_JIT_DEEPGEMM_FAST_WARMUP: '1'
-      SGLANG_DEFAULT_THINKING: '1'
-      SGLANG_DSV4_REASONING_EFFORT: high
-      SGLANG_OPT_SWA_SPLIT_LEAF_ON_INSERT: '1'
-      SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS: "1"
-      SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2: '1'
-      SGLANG_OPT_USE_DEEPGEMM_MEGA_MOE: '1'
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS: '1'
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_MXF4_KIND: '1'
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: '9216'
-      SGLANG_OPT_USE_ONLINE_COMPRESS: '0'
-      NCCL_MNNVL_ENABLE: '1'
-      NCCL_CUMEM_ENABLE: '1'
-      SGLANG_MOONCAKE_CUSTOM_MEM_POOL: 'True'
-      MC_FORCE_MNNVL: '1'
-      NCCL_TIMEOUT: '100000'
-      NCCL_MNNVL_UUID_QUERY_TIMEOUT: '100000'
-      SGLANG_OPT_SWA_RELEASE_LEAF_LOCK_AFTER_WINDOW: '1'
-      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
-      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
-      SGLANG_LOG_FORWARD_ITERS: '1'
-      SGLANG_LOG_MS: '1'
-      SGLANG_REQUEST_STATE_WAIT_TIMEOUT: '60'
-      SGLANG_ENABLE_UNIFIED_RADIX_TREE: '1'
-
-    decode_environment:
-      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "900"
-      SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH: "1"
-      PIP_BREAK_SYSTEM_PACKAGES: '1'
-      PYTHONUNBUFFERED: '1'
-      SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK: '1'
-      SGLANG_DG_CACHE_DIR: /configs/deepgemm_cache
-      SGLANG_JIT_DEEPGEMM_PRECOMPILE: '1'
-      SGLANG_JIT_DEEPGEMM_FAST_WARMUP: '1'
-      SGLANG_DEFAULT_THINKING: '1'
-      SGLANG_DSV4_REASONING_EFFORT: high
-      SGLANG_OPT_SWA_SPLIT_LEAF_ON_INSERT: '1'
-      SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS: "1"
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE: '1'
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS: '1'
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_MXF4_KIND: '1'
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: '2048'
-      SGLANG_OPT_USE_ONLINE_COMPRESS: '0'
-      NCCL_MNNVL_ENABLE: '1'
-      NCCL_CUMEM_ENABLE: '1'
-      SGLANG_MOONCAKE_CUSTOM_MEM_POOL: 'True'
-      MC_FORCE_MNNVL: '1'
-      NCCL_TIMEOUT: '100000'
-      NCCL_MNNVL_UUID_QUERY_TIMEOUT: '100000'
-      SGLANG_OPT_SWA_RELEASE_LEAF_LOCK_AFTER_WINDOW: '1'
-      SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION: '8'
-      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
-      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
-      SGLANG_LOG_FORWARD_ITERS: '1'
-      SGLANG_LOG_MS: '1'
-      SGLANG_REQUEST_STATE_WAIT_TIMEOUT: '60'
-      SGLANG_ENABLE_UNIFIED_RADIX_TREE: '1'
-
-    sglang_config:
-      prefill:
+      args:
         host: 0.0.0.0
         served-model-name: deepseek-ai/DeepSeek-V4-Flash-0731
         enable-metrics: true
@@ -164,7 +138,45 @@ base:
         hicache-ratio: 1
         hicache-io-backend: direct
 
-      decode:
+    decode:
+      nodes: 1
+      workers: 1
+      gpus: 4
+
+      env:
+        SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "900"
+        SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH: "1"
+        PIP_BREAK_SYSTEM_PACKAGES: '1'
+        PYTHONUNBUFFERED: '1'
+        SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK: '1'
+        SGLANG_DG_CACHE_DIR: /configs/deepgemm_cache
+        SGLANG_JIT_DEEPGEMM_PRECOMPILE: '1'
+        SGLANG_JIT_DEEPGEMM_FAST_WARMUP: '1'
+        SGLANG_DEFAULT_THINKING: '1'
+        SGLANG_DSV4_REASONING_EFFORT: high
+        SGLANG_OPT_SWA_SPLIT_LEAF_ON_INSERT: '1'
+        SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS: "1"
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE: '1'
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS: '1'
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_MXF4_KIND: '1'
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: '2048'
+        SGLANG_OPT_USE_ONLINE_COMPRESS: '0'
+        NCCL_MNNVL_ENABLE: '1'
+        NCCL_CUMEM_ENABLE: '1'
+        SGLANG_MOONCAKE_CUSTOM_MEM_POOL: 'True'
+        MC_FORCE_MNNVL: '1'
+        NCCL_TIMEOUT: '100000'
+        NCCL_MNNVL_UUID_QUERY_TIMEOUT: '100000'
+        SGLANG_OPT_SWA_RELEASE_LEAF_LOCK_AFTER_WINDOW: '1'
+        SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION: '8'
+        DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+        DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+        SGLANG_LOG_FORWARD_ITERS: '1'
+        SGLANG_LOG_MS: '1'
+        SGLANG_REQUEST_STATE_WAIT_TIMEOUT: '60'
+        SGLANG_ENABLE_UNIFIED_RADIX_TREE: '1'
+
+      args:
         host: 0.0.0.0
         served-model-name: deepseek-ai/DeepSeek-V4-Flash-0731
         enable-metrics: true
@@ -203,87 +215,56 @@ base:
     container-remap-root: ""
 
   benchmark:
-    type: "custom"
-    container_image: "aiperf-0.12.0"
+    type: custom
+    container_image: aiperf-0.12.0
     command: |
       set -euo pipefail
-
-      for concurrency in 128 256 512; do
-        aiperf profile \
-        --url "http://localhost:8000" \
-        --model "deepseek-ai/DeepSeek-V4-Flash-0731" \
-        --endpoint-type 'chat' \
-        --streaming \
-        --custom-dataset-type 'weka_trace' \
-        --input-file '/datasets/agentic_coding' \
-        --num-dataset-entries 267 \
-        --max-context-length 1048572 \
-        --concurrency "$concurrency" \
-        --num-profile-runs 1 \
-        --benchmark-duration 1800 \
-        --unsafe-override \
-        --cache-bust first_turn_prefix \
-        --ui 'simple' \
-        --random-seed 42 \
-        --extra-inputs ignore_eos:true \
-        --artifact-dir "/logs/aiperf_${concurrency}"
-      done
-
-      config_name="${SLURM_JOB_NAME:?SLURM_JOB_NAME is required}"
-      rollup_tmp="$(mktemp /logs/benchmark-rollup.XXXXXX)"
-      trap 'rm -f "$rollup_tmp"' EXIT
-      printf '%s\n' 'Config,Total GPU Count,Decode GPU Count,Total Working GPU Count,Decode Working GPU Count,Prefill Working GPU Count,Concurrency,Total Token Throughput,Output Token Throughput,Median TTFT,Median TPOT,Median ITL,P90 Decode Running Requests,Output Token Throughput per User,Total Token Throughput per GPU' > "$rollup_tmp"
-
-      for concurrency in 128 256 512; do
-        csv="/logs/aiperf_${concurrency}/profile_export_aiperf.csv"
-        awk -F, -v config="$config_name" -v concurrency="$concurrency" '
+      bash /llmb-common/aiperf.sh
+      # A concurrency fails the job when its results lack a required metric or over 3% of its requests failed.
+      # aiperf writes Request Error Rate (%) only when a request failed; otherwise the rate comes from the counts.
+      status=0
+      for N in $CONCURRENCIES; do
+        awk -F, '
+          function fail(message) { print message ": " FILENAME > "/dev/stderr"; exit 1 }
           { sub(/\r$/, "") }
-          FNR == 1 && ($1 != "Metric" || $2 != "avg" || $10 != "p50") {
-            print "Invalid AIPerf CSV header: " FILENAME > "/dev/stderr"
-            exit 1
-          }
+          FNR == 1 { header = ($1 == "Metric" && $2 == "avg" && $10 == "p50") }
           $1 == "Total Token Throughput (tokens/sec)" { total = $2 }
           $1 == "Output Token Throughput (tokens/sec)" { output = $2 }
           $1 == "Output Token Throughput Per User (tokens/sec/user)" { per_user = $10 }
           $1 == "Time to First Token (ms)" { ttft = $10 }
           $1 == "Inter Token Latency (ms)" { itl = $10 }
+          $1 == "Request Error Rate (%)" { rate = $2 }
+          $1 == "Request Count" { requests = $2 }
+          $1 == "Error Request Count" { errors = $2 }
           END {
-            if (total == "" || output == "" || per_user == "" || ttft == "" || itl == "" || itl <= 0) {
-              print "Missing required AIPerf metric: " FILENAME > "/dev/stderr"
-              exit 1
-            }
-            printf "%s,8,4,8,4,4,%s,%.3f,%.3f,%.3f,%.3f,%.3f,,%.3f,%.3f\n", config, concurrency, total, output, ttft, itl, itl, per_user, total / 8
-          }
-        ' "$csv" >> "$rollup_tmp"
-      done
-
-      mv "$rollup_tmp" /logs/benchmark-rollup.csv
-      trap - EXIT
-
-      for concurrency in 128 256 512; do
-        csv="/logs/aiperf_${concurrency}/profile_export_aiperf.csv"
-        if ! awk -F, '
-          { sub(/\r$/, "") }
-          $1 == "Request Error Rate" || $1 == "Request Error Rate (%)" { rate = $2; has_rate = 1 }
-          $1 == "Request Count" { requests = $2; has_requests = 1 }
-          $1 == "Error Request Count" { errors = $2; has_errors = 1 }
-          END {
+            if (!header) fail("Invalid AIPerf CSV header")
             number = "^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$"
-            if (has_rate) {
-              if (rate !~ number) exit 1
-              error_rate = rate + 0
-            } else {
-              if (!has_requests || requests !~ number || (has_errors && errors !~ number)) exit 1
-              if (requests <= 0) exit 1
-              error_rate = 100 * errors / requests
-            }
-            if (error_rate > 3) exit 1
+            if (rate == "" && requests ~ number && requests > 0 && (errors == "" || errors ~ number))
+              rate = 100 * errors / requests
+            if (total == "" || output == "" || per_user == "" || ttft == "" || itl == "" || itl <= 0 || rate !~ number)
+              fail("Missing required AIPerf metric")
+            if (rate > 3) fail("Request error rate above 3%")
           }
-        ' "$csv"; then
-          echo "Benchmark Failed"
-          exit 1
-        fi
+        ' "/logs/aiperf/concurrency_$N/profile_export_aiperf.csv" || status=1
       done
-      echo "Benchmark Succeeded"
+      exit "$status"
+    env:
+      AIPERF_MODEL_ID: "deepseek-ai/DeepSeek-V4-Flash-0731"
+      CONCURRENCIES: "128 256 512"
+      DATASET_REVISION: "d01c4538f8b74f6e45635da1c06cb013902f3a6d"
+      DATASET_SHA256: "abf01d6e198ac258044a47f49bb2d3e82f5ce5bc7e9f2020888d150a3e194a30"
+      DATASET_TYPE: "weka_trace"
+      DATASET_PATH: "/datasets/agentic_coding"
+      NUM_DATASET_ENTRIES: "267"
+      BENCH_DURATION: "1800"
+      DATASET_MAX_CONTEXT_LENGTH: "1048572"
+      CACHE_BUST: "first_turn_prefix"
+      SYN_SEED: "42"
+      CONNECTION_REUSE_STRATEGY: "pooled"
+      AIPERF_CHAT_TEMPLATE_KWARGS: '{"thinking":true}'
+      AIPERF_REASONING_EFFORT: "high"
 
+  observability:
+    tachometer:
+      enabled: false
 override_validated: {}

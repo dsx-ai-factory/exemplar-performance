@@ -21,11 +21,11 @@ from tasktrace_capture.apptainer.installation import (
     inspect_apptainer_installation,
     managed_compatibility_environment,
 )
+from tasktrace_capture.runtimes._shared import ENV_KEY_RE
 
 APPTAINER_INSTANCE_PREFIX = "tasktrace-capture-hb-"
 CONTEXT_TARGET = "/run/tasktrace-capture-context"
 TRANSFER_TARGET = "/run/tasktrace-capture-transfer"
-ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def apptainer_binary() -> str | None:

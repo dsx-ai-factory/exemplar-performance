@@ -26,7 +26,11 @@ by tasktrace_capture.runtimes.runtime_import_path("docker").
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
+import tempfile
+from pathlib import Path
 
 from harbor.environments.base import ExecResult
 from harbor.environments.docker.docker import DockerEnvironment
@@ -37,16 +41,18 @@ from tasktrace_capture.live_cpu_profile import (
     DockerLiveCpuProfiler,
     live_cpu_enabled,
 )
+from tasktrace_capture.runtimes import OWNER_ENV
 from tasktrace_capture.runtimes._shared import (
-    DEFAULT_CLAUDE_CODE_VERSION,
     apply_api_key_rotation,
     ensure_claude_code_cached_on_host,
     forward_env_vars,
     is_agent_command,
     is_claude_code_install_command,
+    requested_claude_code_version,
     wait_at_barrier,
 )
 from tasktrace_capture.shell_capture import (
+    TASK_IMAGE_NAME,
     command_starts_login_shell,
     install_login_shell_capture_command,
     instrument_agent_launch,
@@ -55,10 +61,68 @@ from tasktrace_capture.shell_capture import (
     with_image_bash_env,
 )
 
+_CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+# Each Docker query behind the trace's task image gets this long, so a stalled daemon cannot hold up the trial.
+_DOCKER_QUERY_TIMEOUT_SEC = 30
+
+
+async def _docker_inspect(kind: str, name: str) -> dict[str, object]:
+    """``docker <kind> inspect <name>`` as one JSON object."""
+    process = await asyncio.create_subprocess_exec(
+        "docker",
+        kind,
+        "inspect",
+        name,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=_DOCKER_QUERY_TIMEOUT_SEC)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        raise RuntimeError(f"docker {kind} inspect did not finish within {_DOCKER_QUERY_TIMEOUT_SEC} seconds") from None
+    if process.returncode != 0:
+        raise RuntimeError(stderr.decode(errors="replace").strip())
+    inspected = json.loads(stdout)
+    if not (isinstance(inspected, list) and len(inspected) == 1 and isinstance(inspected[0], dict)):
+        raise RuntimeError(f"unexpected docker {kind} inspect output")
+    return inspected[0]
+
+
+def _repository(reference: str) -> str:
+    """The repository part of an image reference, without tag, digest, or Docker Hub prefixes."""
+    name = reference.split("@", 1)[0]
+    if name.rfind(":") > name.rfind("/"):
+        name = name[: name.rfind(":")]
+    for prefix in ("docker.io/", "index.docker.io/", "library/"):
+        name = name.removeprefix(prefix)
+    return name
+
+
+def task_image_record(reference: str, inspect: dict[str, object]) -> dict[str, str]:
+    """The repository-digest-pinned image and the platform, from ``docker image inspect`` output.
+
+    An image without a repository digest records only its platform. On Docker's containerd image
+    store a locally built image has one too, so the caller decides whether the image came from a registry.
+    """
+    record: dict[str, str] = {}
+    os_name, architecture = inspect.get("Os"), inspect.get("Architecture")
+    if isinstance(os_name, str) and os_name and isinstance(architecture, str) and architecture:
+        record["platform"] = f"{os_name}/{architecture}"
+    repo_digests = inspect.get("RepoDigests")
+    for repo_digest in repo_digests if isinstance(repo_digests, list) else []:
+        if isinstance(repo_digest, str) and "@sha256:" in repo_digest:
+            repository, _, digest = repo_digest.partition("@")
+            if _repository(repository) == _repository(reference):
+                record["image"] = f"{repository}@{digest}"
+                break
+    return record
+
 
 class TasktraceCaptureDockerEnv(DockerEnvironment):
     def __init__(self, *args, **kwargs):
-        if owner := os.environ.get("_TASKTRACE_CAPTURE_DOCKER_OWNER"):
+        if owner := os.environ.get(OWNER_ENV):
             kwargs["session_id"] = f"{owner}--{kwargs['session_id']}"
         super().__init__(*args, **kwargs)
 
@@ -69,7 +133,9 @@ class TasktraceCaptureDockerEnv(DockerEnvironment):
         profile can begin after image preparation but before ``compose up``.
         """
         if not live_cpu_enabled() or "__verifier__" in self.session_id:
-            return await super().start(force_build)
+            await super().start(force_build)
+            await self._record_task_image()
+            return
         if self._is_windows_container:
             raise RuntimeError("live CPU profiling supports Linux Docker trials only")
 
@@ -104,6 +170,57 @@ class TasktraceCaptureDockerEnv(DockerEnvironment):
         except Exception:
             await profiler.cleanup()
             raise
+        await self._record_task_image()
+
+    async def _record_task_image(self) -> None:
+        """Record the image the main container is running for the shell-command trace header.
+
+        The image comes from the running container rather than the task's configured image,
+        because a task's own docker-compose.yaml can run the main service from another image.
+        """
+        if not shell_capture_enabled() or "__verifier__" in self.session_id:
+            return
+        try:
+            listed = await self._run_docker_compose_command(
+                ["ps", "--quiet", "main"], timeout_sec=_DOCKER_QUERY_TIMEOUT_SEC
+            )
+            container_ids = [
+                line.strip() for line in (listed.stdout or "").splitlines() if _CONTAINER_ID.fullmatch(line.strip())
+            ]
+            if len(container_ids) != 1:
+                raise RuntimeError(f"expected one running main container, found {len(container_ids)}")
+            container = await _docker_inspect("container", container_ids[0])
+            image_id = container.get("Image")
+            config = container.get("Config")
+            reference = config.get("Image") if isinstance(config, dict) else None
+            if not isinstance(image_id, str) or not isinstance(reference, str):
+                raise RuntimeError("the main container does not name its image")
+            record = task_image_record(reference, await _docker_inspect("image", image_id))
+            if "image" in record and await self._main_service_is_built():
+                del record["image"]
+            if record:
+                (self.trial_paths.trial_dir / TASK_IMAGE_NAME).write_text(json.dumps(record))
+        except Exception as exc:
+            if self.logger:
+                self.logger.warning("Unable to record the task image for the trace: %s", exc)
+
+    async def _main_service_is_built(self) -> bool:
+        """Whether the resolved compose config builds the main service's image on this host.
+
+        Such an image is in no registry, even when Docker lists a repository digest for it.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "compose.json"
+            # --output keeps Compose warnings, which Harbor merges into stdout, out of the JSON.
+            await self._run_docker_compose_command(
+                ["config", "--format", "json", "--output", str(path)], timeout_sec=_DOCKER_QUERY_TIMEOUT_SEC
+            )
+            config = json.loads(path.read_text())
+        services = config.get("services") if isinstance(config, dict) else None
+        main = services.get("main") if isinstance(services, dict) else None
+        if not isinstance(main, dict):
+            raise RuntimeError("the resolved compose config has no main service")
+        return "build" in main
 
     async def stop(self, delete: bool):
         """Finalize any live profile before Harbor tears down the measured main container."""
@@ -196,11 +313,7 @@ class TasktraceCaptureDockerEnv(DockerEnvironment):
         Returns ExecResult on success (signaling "skip Harbor's install"),
         or None on failure (caller falls through to Harbor's install).
         """
-        version = os.environ.get(
-            "_TASKTRACE_CAPTURE_CLAUDE_CODE_VERSION",
-            DEFAULT_CLAUDE_CODE_VERSION,
-        )
-        cached = ensure_claude_code_cached_on_host(version=version, logger=self.logger)
+        cached = ensure_claude_code_cached_on_host(version=requested_claude_code_version(), logger=self.logger)
         if not cached or not cached.exists():
             return None
         try:

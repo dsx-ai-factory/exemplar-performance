@@ -1,7 +1,6 @@
 # LLMB Slurm inference recipes
 
-These workloads keep the reproducibility contract in LLMB and use a pinned
-SRT-Slurm release only for single- or multi-node orchestration.
+These workloads keep the reproducibility contract in LLMB and use a pinned SRT-Slurm release only for single- or multi-node orchestration.
 
 | Workload                                  | GPU   | Serving engine      | LLMB scales       |
 | ----------------------------------------- | ----- | ------------------- | ----------------- |
@@ -21,17 +20,13 @@ LLMB owns and installs:
 - validated recipe YAMLs in LLMB's installed repository copy;
 - workload metadata and native SRT-Slurm benchmark artifacts.
 
-Each workload pins SRT-Slurm commit `c180328b98c3793ca84a1e24a030f90545eb7d5d`
-(the commit released as `v1.0.38`). The checkout is installed at
-`$LLMB_INSTALL/workloads/<workload>/srt-slurm`, and `llmb-run` calls
-`srtctl apply -f <LLMB-owned-recipe>` directly. There is no intermediate
-one-GPU dispatcher job.
+Each workload pins its SRT-Slurm revision in its metadata. The checkout is installed at `$LLMB_INSTALL/workloads/<workload>/srt-slurm`, and `llmb-run` calls `srtctl apply -f <LLMB-owned-recipe>` directly. There is no intermediate one-GPU dispatcher job.
 
-Use the standard LLMB installer and select the workload matching the cluster
-GPU type. The installation method may use a Slurm CPU/data-mover partition for
-model and image provisioning when that partition has network access and
-Enroot. The benchmark itself always requests the physical GPU count encoded in
-the selected recipe.
+Use the standard LLMB installer and select the workload matching the cluster GPU type. Container-image operations can run locally or through Slurm; Hugging Face downloads run in the local installer process. The benchmark itself always requests the physical GPU count encoded in the selected recipe.
+
+## Network configuration
+
+Network devices differ between clusters. Ask the cluster administrator to configure the appropriate `UCX_NET_DEVICES` and `NVSHMEM_HCA_LIST` values for container jobs when needed. UCX, NVSHMEM and NCCL device selectors are independent; use the values appropriate to each library and verify them on the compute nodes. The [preflight checks](../../../microbenchmarks/preflight/README.md) can help inspect the configuration. These recipes do not select cluster-specific network devices.
 
 ## Submit
 
@@ -57,8 +52,7 @@ cd "$LLMB_INSTALL"
   -w inference_nemotron3_ultra_sglang_dynamo -s 550b --dtype nvfp4 --scale 8
 ```
 
-To select another recipe, export the workload's recipe variable before
-submitting and use the matching physical GPU scale:
+To select another recipe, export the workload's recipe variable before submitting and use the matching physical GPU scale:
 
 | Workload                 | Recipe variable                          |
 | ------------------------ | ---------------------------------------- |
@@ -68,8 +62,7 @@ submitting and use the matching physical GPU scale:
 | DeepSeek-V4-Flash SGLang | `RUN_CONF_DSV4F_RECIPE`                  |
 | Nemotron 3 Ultra SGLang  | `RUN_CONF_NEMOTRON3_ULTRA_SGLANG_RECIPE` |
 
-The launcher verifies that `--scale` equals the GPU count in the selected
-recipe and rejects mismatches before submission.
+The launcher verifies that `--scale` equals the GPU count in the selected recipe and rejects mismatches before submission.
 
 ## Results
 
@@ -83,20 +76,12 @@ $LLMB_INSTALL/workloads/<workload>/experiments/
     ├── <jobid>.json
     ├── logs/
     │   ├── benchmark.out
-    │   ├── benchmark-rollup.csv
+    │   ├── aiperf/concurrency_<N>/
     │   └── ... serving and orchestration logs
 ```
 
-Use `./llmb-run jobs` to refresh job state and `./llmb-run jobs log <job-id>`
-to read the orchestration log. Native benchmark results remain under
-`<experiment>/<jobid>/logs/`, including `benchmark.out` and
-`benchmark-rollup.csv`. Exporting results to a shared inference database is
-outside this launcher's scope.
+Use `./llmb-run jobs` to refresh job state and `./llmb-run jobs log <job-id>` to read the orchestration log. aiperf writes each concurrency's results to `logs/aiperf/concurrency_<N>/`, with the summary in `profile_export_aiperf.csv`; `logs/benchmark.out` is its console output. Exporting results to a shared inference database is outside this launcher's scope.
 
 ## Scope and validation
 
-GLM-5 SGLang, GLM-5 TRT-LLM, and Nemotron 3 Ultra SGLang recipes target GB300.
-Kimi-K2.6 targets GB200; its schema, pins, and launcher integration can be tested
-on another cluster, but an end-to-end performance run must use GB200 hardware.
-The DSV4 tests target GB200 and GB300. See each workload README for its recipe
-matrix and topology details.
+GLM-5 SGLang, GLM-5 TRT-LLM, and Nemotron 3 Ultra SGLang recipes target GB300. Kimi-K2.6 targets GB200; its schema, pins, and launcher integration can be tested on another cluster, but an end-to-end performance run must use GB200 hardware. The DSV4 tests target GB200 and GB300. See each workload README for its recipe matrix and topology details.

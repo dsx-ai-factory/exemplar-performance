@@ -535,3 +535,18 @@ class TestPlotsWithRealData:
         result = generate_timing_charts(str(REAL_SWEEP_DIR))
         # May or may not have symlinks that resolve; just verify no crash
         assert result in (True, False)
+
+
+def test_scaling_plots_handle_unknown_container_count(tmp_path):
+    """OpenShell reports n_containers=None when the sandbox count is unknown; plots must not crash."""
+    from tasktrace_capture import plot_scaling
+
+    samples = [
+        {"t": 0.0, "cpu_total": 40.0, "cores_active": 2, "n_containers": None},
+        {"t": 0.5, "cpu_total": 60.0, "cores_active": 3, "n_containers": 2},
+        {"t": 1.0, "cpu_total": 5.0, "cores_active": 0, "n_containers": 0},
+    ]
+    results = [{"n_concurrent": 2, "n_cores": 8, "samples": samples}]
+    plot_scaling._plot_cpu_bursts(results, "demo", tmp_path)
+    plot_scaling._plot_cores_timeline(results, "demo", tmp_path)
+    assert list(tmp_path.iterdir())

@@ -75,6 +75,16 @@ def test_node_selector_is_not_prompted_for():
     assert "node_selector_json" not in kubernetes
 
 
+def test_recording_preserves_configured_chart_version_without_prompting():
+    ui = ScriptedUI({"during playback": True})
+
+    kubernetes = prompt_kubernetes_info(ui, {"nvcrectl_chart_version": "v0.16.0"}, record_mode=True)["kubernetes"]
+
+    assert kubernetes["run_nvcrectl_init"] is True
+    assert kubernetes["nvcrectl_chart_version"] == "v0.16.0"
+    assert not any("chart version" in p["message"].lower() for p in ui.prompts)
+
+
 @pytest.mark.parametrize("name", ["", "   ", "my-pvc", "a", "team.shared-pvc", "pvc-0"])
 def test_valid_pvc_names_pass_validation(name):
     assert _validate_optional_pvc_name(name) is True

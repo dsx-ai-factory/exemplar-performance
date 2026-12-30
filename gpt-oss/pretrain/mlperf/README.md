@@ -12,9 +12,7 @@ Configurations use weak scaling methodology (global batch size scales proportion
 
 | Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS | GBS |  GA |
 | :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| NVFP4     |  8   |  8192  |   24   |   1 |   1 |   1 |   2 |   8 | N/A |   3 |  24 |   1 |
 | FP8       |  8   |  8192  |   24   |   1 |   1 |   1 |   1 |   8 | N/A |   3 |  24 |   1 |
-| NVFP4     |  72  |  8192  |   24   |   1 |   1 |   2 |   4 |  36 | N/A |   1 |  36 |   1 |
 | FP8       |  72  |  8192  |   24   |   1 |   1 |   2 |   4 |  36 | N/A |   1 |  36 |   1 |
 | FP8       | 512  |  8192  |   24   |   2 |   1 |   4 |   8 |  64 | N/A |   1 |  64 |   1 |
 
@@ -22,9 +20,7 @@ Configurations use weak scaling methodology (global batch size scales proportion
 
 | Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS | GBS |  GA |
 | :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| NVFP4     |  8   |  8192  |   24   |   1 |   1 |   1 |   2 |   8 | N/A |   2 |  16 |   1 |
 | FP8       |  8   |  8192  |   24   |   1 |   1 |   1 |   1 |   8 | N/A |   2 |  16 |   1 |
-| NVFP4     |  72  |  8192  |   24   |   1 |   1 |   2 |   4 |  36 | N/A |   1 |  36 |   1 |
 | FP8       |  72  |  8192  |   24   |   1 |   1 |   2 |   4 |  36 | N/A |   1 |  36 |   1 |
 | FP8       | 512  |  8192  |   24   |   2 |   1 |   4 |   8 |  64 | N/A |   1 |  64 |   1 |
 
@@ -117,6 +113,36 @@ The following directory layout and key variables are used in the recipe:
 - `LLMB_WORKLOAD`: Workload-specific directory, e.g. `${LLMB_INSTALL}/workloads/pretrain_gpt_oss_mlperf`.
 - Results, logs, and checkpoints are stored under subfolders of `LLMB_WORKLOAD` (see below).
 
+# Prepare Dataset
+
+This workload uses mock training data by default (`MLPERF_DATA=mock`). No dataset files are required for those runs.
+
+To train on the same C4 mmap blend as the MLPerf optimized GPT-OSS 20B recipe, download the public MLCommons files with the helper script (shared with the Llama 3.1 8B MLPerf recipe). This needs about 100GB of disk and does not require GPUs.
+
+```bash
+cd $LLMB_INSTALL/llmb_repo/gpt-oss/pretrain/mlperf
+./download_dataset.sh
+```
+
+Outside an existing Slurm job, `./download_dataset.sh` only submits the download as a Slurm batch job and returns immediately; it does not wait for the download. Wait for that job to finish successfully (for example with `squeue -j <job_id>` and `sacct -j <job_id>`) before submitting or launching training with `MLPERF_DATA=c4`. Check the log at `c4-download-<job_id>.out` (printed on submission; by default in `$LLMB_INSTALL/datasets/`, otherwise next to `C4_ROOT`) for the final `C4 dataset is ready` message. If the job fails, fix the cause and re-run the helper.
+
+The helper uses the MLCommons r2-downloader (same URIs as optimized `gpt_oss_20b`) and writes:
+
+```text
+$LLMB_INSTALL/datasets/c4/
+  c4-train.en_6_text_document.bin
+  c4-train.en_6_text_document.idx
+  c4-validation-91205-samples.en_text_document.bin
+  c4-validation-91205-samples.en_text_document.idx
+  tokenizer/    # llama-3.1-8b tokenizer used to preprocess C4
+```
+
+Override the destination with `C4_ROOT=/path/to/preproc_data`. Re-run with `FORCE_DATASET_DOWNLOAD=true` to replace existing files.
+
+> **Warning:** `FORCE_DATASET_DOWNLOAD=true` replaces the entire `C4_ROOT` directory, including any unrelated files in it. The new dataset is downloaded and validated in a staging directory first, and the existing `C4_ROOT` is only moved aside (to `C4_ROOT.previous`) at the final publish step, then deleted once the new one is in place. If the download fails, the existing `C4_ROOT` is left unchanged. Do not point `C4_ROOT` at a shared directory, and do not force a download while another run is reading that directory.
+
+If you already have the optimized `DATADIR/8b` layout, skip the helper and set `C4_ROOT` to that directory. Then submit with `MLPERF_DATA=c4`. C4 mode is supported on Slurm only; Kubernetes runs support only mock data (`MLPERF_DATA=mock`), and `launch.sh` exits with an error if `MLPERF_DATA=c4` is set for Kubernetes. Override the tokenizer with `C4_TOKENIZER` if it is not at `$C4_ROOT/tokenizer`.
+
 # Run Training
 
 Once the environment has been prepared, it is time to train a model. The training runs for the first 500 steps and then stops. Log files and results are stored under the `${LLMB_WORKLOAD}/experiments/` folder (see Output Locations for details).
@@ -131,14 +157,15 @@ The easiest way to run benchmarks is using the llmb-run launcher tool. This meth
 # Navigate to your installation directory
 cd $LLMB_INSTALL
 
-# Run a benchmark with llmb-run (NVFP4, 8 GPUs)
-llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype nvfp4 --scale 8
-
-# Run a benchmark with llmb-run (FP8, 72 GPUs)
-llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype fp8 --scale 72
+# Run a benchmark with llmb-run (FP8, 8 GPUs)
+llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype fp8 --scale 8
 
 # Run a benchmark with llmb-run (FP8, 512 GPUs)
 llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype fp8 --scale 512
+
+# Run on MLPerf C4 after ./download_dataset.sh
+llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype fp8 --scale 72 \
+  --env MLPERF_DATA=c4
 ```
 
 ### Additional SLURM Parameters
@@ -148,7 +175,7 @@ For `llmb-run submit`, use the built-in Slurm flags instead of `ADDITIONAL_SLURM
 Use a Slurm reservation:
 
 ```bash
-llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype nvfp4 --scale 8 --reservation my_reservation
+llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype fp8 --scale 8 --reservation my_reservation
 ```
 
 Run on specific nodes:
@@ -176,6 +203,12 @@ For more details on `llmb-run` usage, see the [llmb-run documentation](../../../
 - Ensure your virtual environment is activated before running the training commands below. If you used the installer with conda, run `conda activate $LLMB_INSTALL/venvs/<env_name>`. If you used the installer with python venv, run `source $LLMB_INSTALL/venvs/<env_name>/bin/activate`.
 - Run the launch script from the installed recipe directory: `cd $LLMB_INSTALL/llmb_repo/gpt-oss/pretrain/mlperf/`
 
+After `./download_dataset.sh`:
+
+```shell
+MLPERF_DATA=c4 JOB_TOTAL_GPUS=8 GPU_TYPE=gb200 DTYPE=fp8 ./launch.sh
+```
+
 ### Environment Variables
 
 **Required:**
@@ -184,6 +217,14 @@ For more details on `llmb-run` usage, see the [llmb-run documentation](../../../
 - `GPU_TYPE`: Type of GPU hardware
   - `gb300` - NVIDIA GB300 GPUs
   - `gb200` - NVIDIA GB200 GPUs
+
+**Optional:**
+
+- `MLPERF_DATA`: Dataset mode (default: `mock`). Supported: `mock`, `c4`.
+  - `c4` uses the same mmap blend as optimized GPT-OSS 20B (`c4-train.en_6_text_document` plus `c4-validation-91205-samples.en_text_document`). Requires files from `./download_dataset.sh` or an existing `C4_ROOT`.
+- `C4_ROOT`: Directory with C4 mmap files and `tokenizer/`. Defaults to `$LLMB_INSTALL/datasets/c4` when `MLPERF_DATA=c4`.
+- `C4_TOKENIZER`: HuggingFace tokenizer directory (default: `$C4_ROOT/tokenizer`).
+- `C4_INDEX_MAPPING_DIR`: Dataset index cache (default: `$LLMB_INSTALL/.cache/c4_index_mapping`).
 
 # Output Locations
 
@@ -235,14 +276,14 @@ llmb-run submit -w pretrain_gpt_oss_mlperf_20b --dtype fp8 --scale 72 -p
 
 - Specify job steps to profile:
   - `PROFILE_START_STEP`: start profiling on this job step.
-  * Default: 495
+    - Default: 495
   - `PROFILE_STOP_STEP`: stop profiling on this job step.
-  * Default: 500
+    - Default: 500
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 

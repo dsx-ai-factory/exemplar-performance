@@ -22,8 +22,8 @@ For a substantial feature or a change to benchmark methodology, open an issue to
 From the repository root, use `uv` to run both CLI test suites with Python 3.12 and the committed lockfiles:
 
 ```bash
-(cd cli/llmb-install && uv run --locked --python 3.12 --extra dev pytest tests/ ) &&
-  (cd cli/llmb-run && uv run --locked --python 3.12 --extra dev pytest tests/ )
+(cd cli/llmb-install && uv run --locked --python 3.12 pytest tests/ ) &&
+  (cd cli/llmb-run && uv run --locked --python 3.12 pytest tests/ )
 ```
 
 This runs both public CLI test suites. Workload validation requires the hardware and scheduler described in the recipe README.
@@ -48,14 +48,11 @@ Maintainers review changes for correctness, reproducibility, security, and consi
 
 ## Signing Off Your Work
 
-- We require that all contributors "sign-off" on their commits. This certifies that the contribution
-  is your original work, or you have rights to submit it under the same license, or a compatible
-  license.
+- We require that all contributors "sign-off" on their commits. This certifies that the contribution is your original work, or you have rights to submit it under the same license, or a compatible license.
 
   - Any contribution which contains commits that are not Signed-Off will not be accepted.
 
-- To sign off on a commit you simply use the `--signoff` (or `-s`) option when committing your
-  changes:
+- To sign off on a commit you simply use the `--signoff` (or `-s`) option when committing your changes:
 
   ```bash
   git commit -s -m "Add cool feature."

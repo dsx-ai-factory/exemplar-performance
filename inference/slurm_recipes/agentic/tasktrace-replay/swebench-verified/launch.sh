@@ -99,6 +99,9 @@ esac
 
 CPUSET=$(taskset -cp $$ | awk -F': ' '{print $2}' | "$PYTHON" "$RECIPE_PY" cpuset --count "$CPUS")
 
+"$PYTHON" "${LLMB_REPO:-}/inference/common/launch_stamp.py" "$LLMB_EXPERIMENT_DIR" --recipe "$RECIPE_DIR" \
+    || echo "[launch] WARNING: continuing without llmb_launch.json." >&2
+
 OUT_DIR="$LLMB_EXPERIMENT_DIR/profile"
 mkdir -p "$OUT_DIR"
 export TMPDIR="${TMPDIR:-/tmp}/tasktrace-${SLURM_JOB_ID:-$$}"

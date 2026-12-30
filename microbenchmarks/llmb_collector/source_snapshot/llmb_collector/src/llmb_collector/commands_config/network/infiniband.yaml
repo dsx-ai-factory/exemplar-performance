@@ -16,38 +16,46 @@
 commands:
   ibstat:
     description: InfiniBand device and port state.
+    parser: ibstat
     argv:
       - ibstat
   ibstat_list:
     description: List InfiniBand CAs.
+    parser: ibstat_list
     argv:
       - ibstat
       - -l
   ibv_devices:
     description: List RDMA devices.
+    parser: ibv_devices
     argv:
       - ibv_devices
   ibv_devinfo:
     description: RDMA device capabilities and port info.
+    parser: ibv_devinfo
     argv:
       - ibv_devinfo
   ibv_devinfo_verbose:
     description: Verbose RDMA device information.
+    parser: ibv_devinfo
     argv:
       - ibv_devinfo
       - -v
   rdma_link:
     description: RDMA link state.
+    parser: rdma_link
     argv:
       - rdma
       - link
   rdma_dev:
     description: RDMA device list.
+    parser: rdma_dev
     argv:
       - rdma
       - dev
   rdma_statistic:
     description: RDMA statistics.
+    parser: rdma_statistic
     argv:
       - rdma
       - statistic

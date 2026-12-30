@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# srt-slurm recipe (schema 2) of tasktrace-replay-gpu, on one node of 4 GPUs: srt-slurm serves the model
+# with vLLM as common/serving/nemotron-3-ultra-nvfp4.env describes it
+# (common/tests/test_tasktrace_gpu_recipes.py checks that the two agree), and the `custom` benchmark replays the
+# trajectory in the task image with common/tasktrace_steps.sh, the steps the Kubernetes cells run in pods. The
+# model and container names are the workload's downloads and images; llmb-run maps them to the installed files
+# in the srtslurm.yaml it writes at submission.
+schema: 2
+name: "tasktrace-replay-gpu-swebench-verified"
+
+model:
+  path: "NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
+  container: "ai-dynamo+vllm-runtime+sha256-9fefbd10b63c"
+  precision: "fp4"
+
+resources:
+  gpus_per_node: 4
+
+slurm:
+  time_limit: "01:00:00"
+
+dynamo:
+  install: false
+
+# The cold load of the 550B weights from the shared filesystem (the serving config's 1800 s).
+health_check:
+  max_attempts: 180
+  interval_seconds: 10
+
+frontend:
+  type: vllm
+  enable_multiple_frontends: false
+
+engine:
+  type: vllm
+  set_visible_devices: true # the image's vLLM has no --device-ids
+  # Keeps the server off the CPUs the replay pins.
+  vllm_serve_binary: "/tasktrace/common/tasktrace_vllm_serve.sh"
+
+roles:
+  agg:
+    nodes: 1
+    workers: 1
+    gpus: 4
+    env:
+      TT_CPUS: "4"
+      TT_SERVER_RECORD: "/logs/tasktrace/server/server.env"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      VLLM_ATTENTION_BACKEND: "FLASHINFER"
+      VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      PYTHONUNBUFFERED: "1"
+    args:
+      served-model-name: "nemotron-3-ultra-nvfp4"
+      tensor-parallel-size: 4
+      max-model-len: 262144
+      gpu-memory-utilization: 0.90
+      disable-custom-all-reduce: true
+      enable-expert-parallel: true
+      kv-cache-dtype: "fp8"
+      mamba-ssm-cache-dtype: "float16"
+      enable-chunked-prefill: true
+      enable-prefix-caching: true
+      enable-prompt-tokens-details: true
+      tool-call-parser: "qwen3_coder"
+      reasoning-parser: "nemotron_v3"
+      enable-auto-tool-choice: true
+      override-generation-config: '{"temperature": 1.0, "top_p": 0.95}'
+      trust-remote-code: true
+
+# The TaskTrace tools, in every step: the replay binary, the agentic common/ directory, the trajectories, and
+# AIPerf's venv (the LLM side) with its interpreter, at the paths they were built at.
+container_mounts:
+  "$LLMB_WORKLOAD/bin": "/tasktrace/bin"
+  "$LLMB_REPO/inference/slurm_recipes/agentic/common": "/tasktrace/common"
+  "$LLMB_REPO/inference/trajectories": "/tasktrace/trajectories"
+  "$LLMB_WORKLOAD/aiperf-venv": "$LLMB_WORKLOAD/aiperf-venv"
+  "$LLMB_WORKLOAD/uv": "$LLMB_WORKLOAD/uv"
+
+# The replay edits the task's files and runs as root, as the task image expects.
+srun_options:
+  container-writable: ""
+  container-remap-root: ""
+
+# Some clusters propagate the login node's limits (processes, virtual memory) into jobs.
+sbatch_directives:
+  propagate: "NONE"
+
+benchmark:
+  type: custom
+  container_image: "epoch-research+swe-bench.eval.arm64.django__django-11490+sha256-58f9edb89a62"
+  command: "bash /tasktrace/common/tasktrace_steps.sh replay"
+  env:
+    TT_MODE: "tasktrace-replay"
+    # One container: the replay warms the server up, then sends the model calls beside the tool side.
+    TT_SERVER_URL: "http://localhost:8000"
+    TT_SELECTOR: "nemotron-3-ultra-vllm_miniswe_django-11490"
+    TT_CPUS: "4"
+    # srt-slurm's own mounts, which the task image never had.
+    TT_HIDE_PATHS: "/model:/configs:/benchmarks:/srtctl-runtime:/srtctl-benchmarks"
+    TT_SERVER_RECORD: "/logs/tasktrace/server/server.env"
+
+# No exporters or metrics scraper on the node while it replays.
+observability:
+  tachometer:
+    enabled: false

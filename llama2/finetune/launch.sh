@@ -13,7 +13,7 @@ export WORKLOAD_TYPE=finetune
 export WORKLOAD=llama2_mlperf
 export MODEL_FAMILY=llama
 export MODEL_RECIPE=llama2_70b
-export FW_VERSION=26.08.01
+export FW_VERSION=26.10.01
 export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
 
 export OPENBLAS_NUM_THREADS=1 # Required for login nodes with tight memory restrictions. Do not remove.
@@ -39,6 +39,7 @@ PROFILE_START_STEP=${PROFILE_START_STEP:-495}
 PROFILE_STOP_STEP=${PROFILE_STOP_STEP:-500}
 MLPERF_DATA=${MLPERF_DATA:-mock}
 MLPERF_DATA=${MLPERF_DATA,,}
+GOV_REPORT_DIR=${GOV_REPORT_DIR:-$LLMB_WORKLOAD/datasets/gov_report}
 CONFIG_OVERRIDES=""
 
 JOB_TOTAL_GPUS=${JOB_TOTAL_GPUS:?JOB_TOTAL_GPUS is a required variable.}
@@ -68,6 +69,24 @@ if [[ -n ${RUN_CONF_MOUNTS:-""} ]]; then
         CONTAINER_MOUNTS+=","
     fi
     CONTAINER_MOUNTS+="${RUN_CONF_MOUNTS}"
+fi
+
+if [[ $CLUSTER_TYPE == "kubernetes" ]] && [[ $MLPERF_DATA == "gov_report" ]]; then
+    echo "MLPERF_DATA=gov_report is only supported on Slurm; Kubernetes runs use mock data." >&2
+    exit 1
+fi
+
+if [[ $MLPERF_DATA == "gov_report" ]]; then
+    if [[ ! -f $GOV_REPORT_DIR/train.npy || ! -f $GOV_REPORT_DIR/validation.npy ]]; then
+        echo "GovReport packed files not found in $GOV_REPORT_DIR." >&2
+        echo "Run ./download_dataset.sh first (see README.md 'Prepare Dataset')." >&2
+        exit 1
+    fi
+    CONTAINER_MOUNTS+=",$GOV_REPORT_DIR"
+    CONFIG_OVERRIDES+=" --data gov_report --dataset_root $GOV_REPORT_DIR "
+elif [[ $MLPERF_DATA != "mock" ]]; then
+    echo "MLPERF_DATA must be mock or gov_report (got: $MLPERF_DATA)" >&2
+    exit 1
 fi
 
 if [[ -n ${CONTAINER_MOUNTS} ]]; then
@@ -111,11 +130,6 @@ if [[ -n ${MBS-} ]]; then
 fi
 if [[ -n ${GBS-} ]]; then
     CONFIG_OVERRIDES+="-gb $GBS "
-fi
-
-if [[ $CLUSTER_TYPE != "slurm" ]]; then
-    echo "Only SLURM is supported for this workload"
-    exit 1
 fi
 
 # Checkpoint configuration
@@ -218,6 +232,30 @@ else
     GPUS_PER_NODE=8
 fi
 
+# Build executor-specific arguments: nvcre flags for kubernetes, slurm flags otherwise.
+EXECUTOR_ARGS=()
+if [[ $CLUSTER_TYPE == "kubernetes" ]]; then
+    # The converted checkpoint lives on the workdir PVC (mounted at /nemo_run in the pods); see README.md.
+    : "${NVCRE_WORKDIR_PVC:?NVCRE_WORKDIR_PVC is required for Llama 2 LoRA on kubernetes (it holds the converted checkpoint)}"
+    PRETRAINED_CHECKPOINT=${LLAMA2_CHECKPOINT_PATH:-/nemo_run/checkpoints/llama2_70b}
+    EXECUTOR_ARGS=(--nvcre_namespace "${NVCRE_NAMESPACE:?NVCRE_NAMESPACE required for kubernetes}")
+    [[ -n ${NVCRE_IMAGE_PULL_SECRET:-} ]] && EXECUTOR_ARGS+=(--nvcre_image_pull_secret "$NVCRE_IMAGE_PULL_SECRET")
+    EXECUTOR_ARGS+=(--nvcre_workdir_pvc "$NVCRE_WORKDIR_PVC")
+    [[ -n ${NVCRE_NODE_SELECTOR_JSON:-} ]] && EXECUTOR_ARGS+=(--nvcre_node_selector_json "$NVCRE_NODE_SELECTOR_JSON")
+    EXECUTOR_ARGS+=(--nvcre_timeout_per_job "${NVCRE_TIMEOUT_PER_JOB:-12h}")
+    [[ -n ${NVCRE_GANG_SCHEDULER_NAME:-} ]] && EXECUTOR_ARGS+=(--nvcre_gang_scheduler_name "$NVCRE_GANG_SCHEDULER_NAME")
+    # Run this checkout's Megatron-Bridge commit in the pods instead of the image's copy.
+    EXECUTOR_ARGS+=(--nvcre_use_mbridge_commit --packager none)
+    [[ -n ${NVCRE_HF_TOKEN_SECRET_NAME:-} ]] && EXECUTOR_ARGS+=(--nvcre_hf_token_secret_name "$NVCRE_HF_TOKEN_SECRET_NAME" --nvcre_hf_token_secret_key "${NVCRE_HF_TOKEN_SECRET_KEY:-token}")
+elif [[ $CLUSTER_TYPE == "slurm" ]]; then
+    PRETRAINED_CHECKPOINT=$LLMB_WORKLOAD/checkpoint/llama2_70b
+    read -r -a SLURM_ARG_WORDS <<< "$SLURM_ARGS"
+    EXECUTOR_ARGS=(--account "$SBATCH_ACCOUNT" --partition "$SBATCH_PARTITION" --time_limit "$TIME_LIMIT" ${SLURM_ARG_WORDS[@]+"${SLURM_ARG_WORDS[@]}"})
+else
+    echo "Unsupported CLUSTER_TYPE=${CLUSTER_TYPE}. Aborting"
+    exit 1
+fi
+
 # run command
 pushd $LLMB_WORKLOAD/Megatron-Bridge
 
@@ -225,7 +263,7 @@ python scripts/performance/setup_experiment.py \
     --model_family_name $MODEL_FAMILY \
     --model_recipe_name $MODEL_RECIPE \
     --task "peft" \
-    --pretrained_checkpoint $LLMB_WORKLOAD/checkpoint/llama2_70b \
+    --pretrained_checkpoint $PRETRAINED_CHECKPOINT \
     --gpu $GPU_TYPE \
     --container_image $IMAGE \
     --num_gpus $JOB_TOTAL_GPUS \
@@ -233,10 +271,7 @@ python scripts/performance/setup_experiment.py \
     --enable_vboost $ENABLE_VBOOST \
     --offline \
     $CONFIG_OVERRIDES \
-    --account $SBATCH_ACCOUNT \
-    --partition $SBATCH_PARTITION \
     --log_dir $NEMORUN_HOME \
-    --time_limit $TIME_LIMIT \
-    $SLURM_ARGS \
+    "${EXECUTOR_ARGS[@]}" \
     ${LLMB_MBRIDGE_EXTRA_ARGS:-}
 popd

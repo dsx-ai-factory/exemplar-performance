@@ -16,11 +16,24 @@
 commands:
   enroot_version:
     description: Enroot runtime version.
+    parser: version
     argv:
       - enroot
       - version
   sinfo_version:
     description: Slurm sinfo client version.
+    parser: version
     argv:
       - sinfo
       - --version
+  slurm_topology_config:
+    description: Slurm TopologyPlugin and TopologyParam settings.
+    parser: null
+    argv:
+      - bash
+      - -c
+      - >-
+        set -o pipefail;
+        scontrol show config |
+        { grep -Ei '^[[:space:]]*(TopologyPlugin|TopologyParam)[[:space:]]*='
+        || test "$?" -eq 1; }

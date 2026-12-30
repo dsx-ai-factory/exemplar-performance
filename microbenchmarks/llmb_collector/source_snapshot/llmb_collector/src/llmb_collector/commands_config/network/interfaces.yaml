@@ -16,11 +16,13 @@
 commands:
   ip:
     description: Network interface link state.
+    parser: ip_link
     argv:
       - ip
       - link
   ethtool:
     description: Ethernet device details for all interfaces.
+    parser: ethtool
     argv:
       - bash
       - -c

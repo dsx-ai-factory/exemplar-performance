@@ -1,0 +1,452 @@
+{#- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    SPDX-License-Identifier: Apache-2.0
+
+    TaskTrace lane — the Kubernetes twin of the Slurm TaskTrace recipes (inference/slurm_recipes/agentic/): the
+    -cpu cells of tasktrace-replay and tasktrace-capture-replay, the -gpu cells of their *-gpu variants.
+
+    The capture and the replay each start in a FRESH container of the task image, so the replay starts from the
+    same pristine image the capture started from. Kubernetes creates the containers here, through a coordinator
+    and with nothing the Slurm recipes do not have: ONE coordinator Job per concurrency rung spawns fresh task pods
+    from the digest-pinned task image —
+        capture cells: one capture pod  (tasktrace-capture --runtime current, then stage the trajectory), then
+        every cell:    K replay pods    (taskset-pinned `tasktrace profile trace --runtime current`, then summarize).
+    Every task pod is owned by the coordinator pod (Kubernetes GC deletes it with the coordinator; the run-owner owns
+    the coordinator Job), is pinned to the coordinator's node (the same hardware for capture and replay; the RWO
+    artifacts PVC is attached there), keeps home/caches/installs in its own filesystem, and writes only curated
+    outputs to the artifacts PVC. A task pod's main process IS its step, so the replay profiler's cgroup validity
+    checks hold. Each container runs one step of inference/slurm_recipes/agentic/common/tasktrace_steps.sh, which the
+    Slurm *-gpu recipes run too; it and the pod templates ship in a per-cell ConfigMap, and the coordinator's
+    kubectl comes from the cache PVC (scripts/stage-tasktrace.sh). The coordinator's exit status is the verdict:
+    every replay pod must pass.
+
+    ${UPPER} tokens are cluster/profile values resolved by envsubst in scripts/tasktrace.sh (strict whitelist);
+    @@UPPER@@ tokens are filled per pod by the coordinator; in-pod shell variables use the $lower / ${lower:-} forms
+    so they survive envsubst untouched. -#}
+{% set capture = envelope.mode == 'tasktrace-capture-replay' %}
+{% set node_arch = 'arm64' if tasktrace.image.arch == 'aarch64' else 'amd64' %}
+{% set wall = tasktrace.resources.get('wall_limit_sec') or (5400 if capture else 1800) %}
+{% set sa = envelope.name ~ '-tt' %}
+{% set steps_cm = envelope.name ~ '-tt-steps' %}
+{% set tols = (envelope.get('requires') or {}).get('tolerations') %}
+{#- The coordinator only runs POSIX sh + the staged kubectl: a small multi-arch image, pinned by digest. -#}
+{% set coordinator_image = 'docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc' %}
+{#- A -gpu cell (a `serving` block): run.sh deploys its vLLM server first. A warm-up pod readies it, the capture talks to
+    it, and a second container in each replay pod replays the recorded model calls against it (the Slurm *-gpu
+    recipes). -#}
+{% set server = serving is defined %}
+{% set server_url = 'http://' ~ envelope.name ~ '-server:8000' %}
+{% if server %}
+{% set server_env %}{% for e in serving.get('env') or [] %}{{ e.name }}={{ e.value }}
+{% endfor %}{% endset %}
+{% endif %}
+{#- One step's container. A -gpu cell's replay pod runs two: the tool-side replay (`task`) and, beside it, the model
+    calls (`llm`), handing off in the recorded loop order through a memory-backed volume both mount. -#}
+{% macro step_container(role, sidecar) %}
+{#- The model-call side (warmup, llm) only sends HTTP requests: a small allocation, not a task pod's. -#}
+{% set cpu, memory = ('2', '4Gi') if role in ('warmup', 'llm') else (tasktrace.resources.cpu, tasktrace.resources.memory) %}
+    - name: {{ 'llm' if role == 'llm' else 'task' }}
+      image: {{ tasktrace.image.ref }}
+      imagePullPolicy: IfNotPresent
+      workingDir: {{ tasktrace.image.workdir }}
+      # requests == limits (Guaranteed): cpu.max is a real allocation for tasktrace to read, and integer CPUs are
+      # eligible for exclusive cores under the kubelet's static CPU-manager policy. Exclusivity is recorded
+      # (cpu_regime.json), never required: external clusters may run shared cores.
+      resources:
+        requests: { cpu: "{{ cpu }}", memory: {{ memory }} }
+        limits:   { cpu: "{{ cpu }}", memory: {{ memory }} }
+      volumeMounts:
+        # The task's filesystem holds as little of ours as each step needs, since an agent's `find /` walks it (on
+        # Slurm the steps hide the tools instead; a pod cannot). A replay of a shipped trace needs only the static
+        # binary, the recipe module and the trace; the capture also needs tasktrace-capture's venv and its Python
+        # (not uv's cache or AIPerf's venv), and the replays of a capture mount what the capture pod did, so they
+        # see the filesystem the live agent saw.
+{% if role in ('capture', 'replay') %}
+        - { name: model-cache, mountPath: /model-cache/tasktrace/bin, subPath: tasktrace/bin, readOnly: true }
+        - { name: model-cache, mountPath: /model-cache/tasktrace/common, subPath: tasktrace/common, readOnly: true }
+        - { name: model-cache, mountPath: /model-cache/tasktrace/trajectories, subPath: tasktrace/trajectories, readOnly: true }
+{% if capture %}
+        - { name: model-cache, mountPath: /model-cache/tasktrace/venv, subPath: tasktrace/venv, readOnly: true }
+        - { name: model-cache, mountPath: "/model-cache/tasktrace/uv/{{ tasktrace.image.arch }}/python", subPath: "tasktrace/uv/{{ tasktrace.image.arch }}/python", readOnly: true }
+{% endif %}
+{% else %}
+        - { name: model-cache, mountPath: /model-cache/tasktrace, subPath: tasktrace, readOnly: true }
+{% endif %}
+        # Only this run's folder: earlier runs (earlier captures of the same task, with their patches and verifier
+        # results) stay out of the task's filesystem.
+        - { name: artifacts, mountPath: /artifacts/@@RUN_ID@@, subPath: "@@RUN_ID@@" }
+        - { name: steps, mountPath: /tt-steps, readOnly: true }
+{% if sidecar %}
+        - { name: handoff, mountPath: /tt-handoff }
+{% endif %}
+      env:
+        # tasktrace_steps.sh's settings: the steps in pods (a replay's model calls in a second container of its pod),
+        # the tools staged on the cache PVC, this rung's outputs on the artifacts PVC (each replay's under its index).
+        - { name: TT_LAYOUT, value: pods }
+        - { name: TT_HOME, value: /model-cache/tasktrace }
+        - { name: TT_OUT, value: "/artifacts/@@RUN_ID@@/c@@RUNG@@" }
+        - { name: TT_JOB_ID, value: "@@RUN_ID@@" }
+        - { name: TT_MODE, value: "{{ envelope.mode }}" }
+        - { name: TT_REPLAYS, value: "@@RUNG@@" }
+        - { name: TT_INDEX, value: "@@INDEX@@" }
+        - { name: TT_SELECTOR, value: "{{ tasktrace.trace.selector }}" }
+        - { name: TT_IMAGE_REF, value: "{{ tasktrace.image.ref }}" }
+        - { name: TT_IMAGE_DIGEST, value: "{{ tasktrace.image.digest }}" }
+        - { name: TT_WORKDIR, value: "{{ tasktrace.image.workdir }}" }
+        - { name: TT_PACING, value: "{{ tasktrace.replay.pacing }}" }
+        - { name: TT_CPUS, value: "{{ tasktrace.replay.cpus }}" }
+        - { name: TT_CPUSET, value: "{{ tasktrace.replay.get('cpuset', '') }}" }
+        - { name: TT_CONTAINER_CPU, value: "{{ cpu }}" }
+        - { name: TT_TIMEOUT_SEC, value: "{{ tasktrace.replay.get('timeout_sec', '') }}" }
+        - { name: TT_TRAJECTORY_TIMINGS, value: "{{ (tasktrace.get('capture') or {}).get('trajectory_timings', 'keep') }}" }
+        - { name: TT_GPU_TYPE, value: "{{ envelope.gpu_type }}" }
+        - { name: TT_NODE, value: "@@NODE@@" }
+{% if sidecar %}
+        - { name: TT_LOOP_DIR, value: /tt-handoff }
+{% endif %}
+{% if server %}
+        - { name: TT_SERVER_URL, value: "{{ server_url }}" }
+        - { name: TT_SERVED_MODEL, value: "{{ serving.served_model }}" }
+{% endif %}
+{% if role in ('warmup', 'llm') %}
+        # The model-call side: AIPerf from the venv stage-tasktrace.sh builds, on this container's CPUs, not the tool
+        # side's.
+        - { name: TT_AIPERF_VENV, value: "/model-cache/tasktrace/aiperf-venv/{{ tasktrace.image.arch }}" }
+{% endif %}
+{% if role == 'warmup' %}
+        # server.json (tasktrace_recipe.py server-info): the server this run used.
+        - { name: TT_SERVER_CPUSET, value: "{{ serving.get('cpuset', '') }}" }
+        - { name: TT_SERVER_CONFIG, value: "{{ serving.served_model }}" }
+        - { name: TT_SERVER_ENGINE, value: vllm }
+        - { name: TT_SERVER_IMAGE_REF, value: "{{ envelope.provenance.image_ref }}" }
+        - { name: TT_SERVER_MODEL_REPO, value: "{{ serving.model_repo }}" }
+        - { name: TT_SERVER_MODEL_REVISION, value: "{{ serving.model_revision }}" }
+        - { name: TT_SERVER_TP, value: "{{ serving.tp }}" }
+        - { name: TT_SERVER_GPU_COUNT, value: "{{ serving.tp }}" }
+        - { name: TT_SERVER_GPU_NAME, value: "{{ envelope.gpu_type }}" }
+        - { name: TT_SERVER_MAX_MODEL_LEN, value: "{{ serving.max_model_len }}" }
+        - { name: TT_SERVER_GPU_MEM_UTIL, value: "{{ serving.gpu_mem_util }}" }
+        - { name: TT_SERVER_EXTRA_ARGS, value: {{ (serving.get('extra_args') or []) | join('\n') | tojson }} }
+        - { name: TT_SERVER_ENV, value: {{ server_env | tojson }} }
+{% endif %}
+{% if role == 'capture' %}
+        - { name: TT_CAPTURE_VENV, value: "/model-cache/tasktrace/venv/{{ tasktrace.image.arch }}" }
+        - { name: TT_LIVE_MODEL, value: "{{ tasktrace.capture.model }}" }
+        - { name: TT_API_BASE, value: "{{ server_url ~ '/v1' if server else tasktrace.capture.api_base }}" }
+        - { name: TT_AGENT_TIMEOUT, value: "{{ tasktrace.capture.agent_timeout_sec }}" }
+        - { name: TT_SKIP_ENDPOINT_CHECK, value: "{{ '1' if tasktrace.capture.get('skip_endpoint_check') else '0' }}" }
+        - { name: TT_SOURCE_IMAGE_BASHRC, value: "{{ '1' if tasktrace.capture.get('source_image_bashrc', true) else '0' }}" }
+        - { name: TT_CAPTURE_ARGS, value: {{ tasktrace.capture.get('extra_args', '') | tojson }} }
+{% if not server %}
+        # Only the capture pod gets the endpoint key; replay pods never see it.
+        - name: TT_API_KEY
+          valueFrom:
+            secretKeyRef: { name: ${{ '{' }}{{ tasktrace.capture.api_key_secret }}{{ '}' }}, key: api_key }
+{% endif %}
+{% endif %}
+      command: ["/bin/bash", "/tt-steps/tasktrace_steps.sh", "{{ role }}"]
+{% endmacro %}
+{% macro task_pod(role) %}
+{% set sidecar = role == 'replay' and server %}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "@@POD_NAME@@"
+  labels:
+    app.kubernetes.io/managed-by: llmb-recipe
+    llmb.nvidia.com/cell: {{ envelope.name }}
+    llmb.nvidia.com/run-id: "@@RUN_ID@@"
+    llmb.nvidia.com/rung: "@@RUNG@@"
+    llmb.nvidia.com/role: {{ role }}
+  annotations:
+    llmb.nvidia.com/task-image: "{{ tasktrace.image.ref }}"
+  # Owned by the coordinator pod: Kubernetes GC deletes this pod with it.
+  ownerReferences:
+    - { apiVersion: v1, kind: Pod, name: "@@OWNER_NAME@@", uid: "@@OWNER_UID@@", controller: false, blockOwnerDeletion: false }
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: {{ wall }}
+  automountServiceAccountToken: false
+  imagePullSecrets: [{ name: ${IMAGE_PULL_SECRET} }]
+  # The coordinator's node: the same hardware for capture and every replay, and the RWO artifacts PVC is attached there.
+  nodeSelector: { kubernetes.io/hostname: "@@NODE@@" }
+{% if tols %}
+  tolerations:
+{% for t in tols %}
+    - { key: {{ t }}, operator: Exists }
+{% endfor %}
+{% endif %}
+  volumes:
+    - name: model-cache
+      persistentVolumeClaim: { claimName: ${MODEL_CACHE_PVC}, readOnly: true }
+    - name: artifacts
+      persistentVolumeClaim: { claimName: {{ envelope.name }}-artifacts }
+    - name: steps
+      configMap: { name: {{ steps_cm }} }
+{% if sidecar %}
+    # The loop-order hand-off between the two containers: in memory, not on the artifacts PVC.
+    - name: handoff
+      emptyDir: { medium: Memory, sizeLimit: 16Mi }
+{% endif %}
+  containers:
+{{ step_container(role, sidecar) -}}
+{% if sidecar %}
+{{ step_container('llm', sidecar) -}}
+{% endif %}
+{% endmacro %}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ sa }}
+  namespace: ${NAMESPACE}
+  labels: { app.kubernetes.io/managed-by: llmb-recipe, llmb.nvidia.com/cell: {{ envelope.name }} }
+---
+# The coordinator creates, follows and (when one cannot start) deletes its own task pods; nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ sa }}
+  namespace: ${NAMESPACE}
+  labels: { app.kubernetes.io/managed-by: llmb-recipe, llmb.nvidia.com/cell: {{ envelope.name }} }
+rules:
+  - { apiGroups: [""], resources: [pods], verbs: [create, get, list, watch, delete] }
+  - { apiGroups: [""], resources: [pods/log], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ sa }}
+  namespace: ${NAMESPACE}
+  labels: { app.kubernetes.io/managed-by: llmb-recipe, llmb.nvidia.com/cell: {{ envelope.name }} }
+subjects: [{ kind: ServiceAccount, name: {{ sa }}, namespace: ${NAMESPACE} }]
+roleRef: { kind: Role, name: {{ sa }}, apiGroup: rbac.authorization.k8s.io }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ steps_cm }}
+  namespace: ${NAMESPACE}
+  labels: { app.kubernetes.io/managed-by: llmb-recipe, llmb.nvidia.com/cell: {{ envelope.name }} }
+data:
+  coordinator.sh: |
+{% raw %}
+    # TaskTrace coordinator: spawns this rung's fresh task pods, follows them, exits with the verdict.
+    set -eu
+    TT=/model-cache/tasktrace
+    KUBECTL="$TT/bin/$(uname -m)/kubectl"
+    [ -x "$KUBECTL" ] || { echo "[coord] ERROR: kubectl missing at $KUBECTL; run llmb-k8s install for this cell" >&2; exit 1; }
+    kc() { "$KUBECTL" -n "$NAMESPACE" "$@"; }
+    START_TIMEOUT="${TT_POD_START_TIMEOUT:-1800}"
+    PREFIX="$TT_CELL-$RUN_ID-c$TT_RUNG"
+    CAPTURE_ENV="/artifacts/$RUN_ID/c$TT_RUNG/capture/capture.env"
+    mkdir -p "/artifacts/$RUN_ID" # the task pods mount only this folder
+    # The run's lifecycle bookends, as the llm-perf bench Job writes them; the fetch stamps the cluster into it.
+    META="/artifacts/$RUN_ID/run_meta.json"
+    [ -s "$META" ] || printf '{"run_id": "%s", "started_at_utc": "%s"}\n' "$RUN_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$META"
+
+    spawn() { # template role index pod-name
+        sed -e "s|@@POD_NAME@@|$4|g" -e "s|@@INDEX@@|$3|g" -e "s|@@RUN_ID@@|$RUN_ID|g" -e "s|@@RUNG@@|$TT_RUNG|g" \
+            -e "s|@@NODE@@|$NODE_NAME|g" -e "s|@@OWNER_NAME@@|$POD_NAME|g" -e "s|@@OWNER_UID@@|$POD_UID|g" \
+            "/tt-steps/$1" | kc create -f - > /dev/null
+        echo "[coord] $2 pod $4 created on $NODE_NAME"
+    }
+
+    follow() { # pod-name: stream its containers' logs, prefixed, in the background until they end
+        (
+            until kc logs -f --all-containers --prefix "pod/$1" 2> /dev/null; do
+                case "$(kc get pod "$1" -o jsonpath='{.status.phase}' 2> /dev/null || true)" in
+                    Succeeded | Failed | "") kc logs --all-containers --prefix "pod/$1" 2> /dev/null || true; break ;;
+                esac
+                sleep 3
+            done
+        ) | sed "s|^|[$1] |" &
+    }
+
+    outcome() { # pod-name: wait for its step (the `task` container) to end; print its exit code (1 if it never ran)
+        waited=0
+        seen=""
+        while :; do
+            out="$(kc get pod "$1" -o jsonpath='{.status.phase}|{.status.containerStatuses[?(@.name=="task")].state.waiting.reason}|{.status.containerStatuses[?(@.name=="task")].state.terminated.exitCode}' 2> /dev/null)" || out="Gone||"
+            phase="${out%%|*}"
+            rest="${out#*|}"
+            reason="${rest%%|*}"
+            code="${rest#*|}"
+            # the step ended; a replay pod's llm container may still be writing its last files
+            if [ -n "$code" ]; then echo "$code"; return 0; fi
+            case "$phase" in
+                Succeeded | Failed) echo "${code:-1}"; return 0 ;;
+                Gone) echo "[coord] pod $1 disappeared" >&2; echo 1; return 0 ;;
+                Running) waited=0 ;;
+                *)
+                    waited=$((waited + 5))
+                    if [ -n "$reason" ] && [ "$reason" != "$seen" ]; then
+                        echo "[coord] pod $1 waiting: $reason" >&2
+                        seen="$reason"
+                    fi
+                    if [ "$waited" -ge "$START_TIMEOUT" ]; then
+                        echo "[coord] pod $1 did not start within $START_TIMEOUT seconds (${reason:-pending}); deleting it" >&2
+                        kc delete pod "$1" --wait=false > /dev/null 2>&1 || true
+                        echo 1
+                        return 0
+                    fi
+                    ;;
+            esac
+            sleep 5
+        done
+    }
+
+    echo "[coord] cell=$TT_CELL run=$RUN_ID rung=$TT_RUNG mode=$TT_MODE node=$NODE_NAME"
+    if [ -n "${TT_SERVER_URL:-}" ]; then
+        # run.sh waits for the server before applying this Job, except with --detach.
+        waited=0
+        until wget -q -T 10 -O /dev/null "$TT_SERVER_URL/health" 2> /dev/null; do
+            if [ "$waited" -ge "$TT_SERVER_STARTUP_TIMEOUT" ]; then
+                echo "[coord] ERROR: the server at $TT_SERVER_URL is not healthy after $waited seconds" >&2
+                exit 1
+            fi
+            sleep 10
+            waited=$((waited + 10))
+        done
+        echo "[coord] server $TT_SERVER_URL is healthy"
+        spawn warmup-pod.yaml warmup 0 "$PREFIX-warmup"
+        follow "$PREFIX-warmup"
+        rc="$(outcome "$PREFIX-warmup")"
+        wait
+        echo "[coord] warm-up pod exit status: $rc"
+        [ "$rc" = 0 ] || { echo "[coord] ERROR: the server warm-up failed; no capture or replay" >&2; exit 1; }
+    fi
+    if [ "$TT_MODE" = tasktrace-capture-replay ]; then
+        spawn capture-pod.yaml capture 0 "$PREFIX-capture"
+        follow "$PREFIX-capture"
+        rc="$(outcome "$PREFIX-capture")"
+        wait
+        echo "[coord] capture pod exit status: $rc"
+        [ -s "$CAPTURE_ENV" ] || { echo "[coord] ERROR: the capture step did not finish (no $CAPTURE_ENV); no replay" >&2; exit 1; }
+    fi
+    i=0
+    while [ "$i" -lt "$TT_RUNG" ]; do
+        spawn replay-pod.yaml replay "$i" "$PREFIX-r$i"
+        follow "$PREFIX-r$i"
+        i=$((i + 1))
+    done
+    verdict=0
+    i=0
+    while [ "$i" -lt "$TT_RUNG" ]; do
+        # The replay's verdict covers its LLM replay too: it waits for its llm container's result.
+        rc="$(outcome "$PREFIX-r$i")"
+        echo "[coord] replay pod $PREFIX-r$i exit status: $rc"
+        [ "$rc" = 0 ] || verdict=1
+        i=$((i + 1))
+    done
+    wait
+    started="$(sed -n 's/.*"started_at_utc": "\([^"]*\)".*/\1/p' "$META")"
+    wall=$(($(date -u +%s) - $(date -u -D '%Y-%m-%dT%H:%M:%SZ' -d "$started" +%s)))
+    printf '{"run_id": "%s", "started_at_utc": "%s", "completed_at_utc": "%s", "wall_seconds_total": %s}\n' \
+        "$RUN_ID" "$started" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$wall" > "$META"
+    exit "$verdict"
+{% endraw %}
+  # The steps each task pod runs (TT_LAYOUT=pods): inference/slurm_recipes/agentic/common/tasktrace_steps.sh,
+  # which the Slurm gpu recipes run in their containers too, embedded when the cell is rendered.
+  tasktrace_steps.sh: |
+{{ include_raw('tasktrace_steps.sh') | indent(4, true) }}
+{% if capture %}
+  capture-pod.yaml: |
+{{ task_pod('capture') | indent(4, true) }}
+{% endif %}
+  replay-pod.yaml: |
+{{ task_pod('replay') | indent(4, true) }}
+{% if server %}
+  warmup-pod.yaml: |
+{{ task_pod('warmup') | indent(4, true) }}
+{% endif %}
+{% for rung in tasktrace.sweep.rungs %}
+{% set kind = 'tt' if rung == 1 else 'tt' ~ rung %}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ envelope.name }}-{{ kind }}-${RUN_ID}
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/managed-by: llmb-recipe
+    llmb.nvidia.com/cell: {{ envelope.name }}
+    llmb.nvidia.com/run-id: "${RUN_ID}"
+    llmb.nvidia.com/scenario: agentic
+    llmb.nvidia.com/rung: "{{ rung }}"
+  annotations:
+    llmb.nvidia.com/owner: "${OWNER}"
+    llmb.nvidia.com/trace-selector: "{{ tasktrace.trace.selector }}"
+    llmb.nvidia.com/task-image: "{{ tasktrace.image.ref }}"
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ wall }}
+  ttlSecondsAfterFinished: 604800
+  template:
+    metadata:
+      labels:
+        llmb.nvidia.com/cell: {{ envelope.name }}
+        llmb.nvidia.com/run-id: "${RUN_ID}"
+        llmb.nvidia.com/rung: "{{ rung }}"
+        llmb.nvidia.com/role: coordinator
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ sa }}
+      imagePullSecrets: [{ name: ${IMAGE_PULL_SECRET} }]
+      # The task image is {{ tasktrace.image.arch }}, and every task pod lands on THIS pod's node: the coordinator MUST
+      # land on a matching node (hard affinity). Beyond that the cluster decides: TASKTRACE_NODE_SELECTOR from the
+      # profile (empty = anywhere of that arch), the same way BENCH_NODE_SELECTOR places the llm-perf bench pod.
+      nodeSelector: { ${TASKTRACE_NODE_SELECTOR} }
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - { key: kubernetes.io/arch, operator: In, values: [{{ node_arch }}] }
+{% if server %}
+        # On the server's node, as the Slurm *-gpu recipes run everything on one node; the task pods follow it.
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: { matchLabels: { app: {{ envelope.name }}-server } }
+              topologyKey: kubernetes.io/hostname
+{% endif %}
+{% if tols %}
+      tolerations:
+{% for t in tols %}
+        - { key: {{ t }}, operator: Exists }
+{% endfor %}
+{% endif %}
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: { claimName: ${MODEL_CACHE_PVC}, readOnly: true }
+        # Mounted so the scheduler places the coordinator where the RWO artifacts PVC can attach; its task pods then
+        # share that attachment on the same node.
+        - name: artifacts
+          persistentVolumeClaim: { claimName: {{ envelope.name }}-artifacts }
+        - name: steps
+          configMap: { name: {{ steps_cm }} }
+      containers:
+        - name: coordinator
+          image: {{ coordinator_image }}
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          volumeMounts:
+            - { name: model-cache, mountPath: /model-cache, readOnly: true }
+            - { name: artifacts, mountPath: /artifacts }
+            - { name: steps, mountPath: /tt-steps, readOnly: true }
+          env:
+            - { name: NAMESPACE, value: "${NAMESPACE}" }
+            - { name: RUN_ID, value: "${RUN_ID}" }
+            - { name: TT_CELL, value: "{{ envelope.name }}" }
+            - { name: TT_MODE, value: "{{ envelope.mode }}" }
+            - { name: TT_RUNG, value: "{{ rung }}" }
+            - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: POD_UID, valueFrom: { fieldRef: { fieldPath: metadata.uid } } }
+            - { name: NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+{% if server %}
+            - { name: TT_SERVER_URL, value: "{{ server_url }}" }
+            - { name: TT_SERVER_STARTUP_TIMEOUT, value: "{{ serving.get('startup_timeout_s', 2400) }}" }
+{% endif %}
+          command: ["/bin/sh", "/tt-steps/coordinator.sh"]
+{% endfor %}

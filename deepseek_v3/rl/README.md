@@ -90,7 +90,7 @@ Prepared assets are stored under the workload directory:
 
 # Run RL Training
 
-Once the environment has been prepared, run the benchmark using the launch script. The training runs for `MAX_STEPS` steps (default: 10) and then stops. Three Slurm jobs are submitted in a dependency chain. Log files and results are stored under `${LLMB_WORKLOAD}/experiments/` (see [Output Locations](#output-locations)).
+Once the environment has been prepared, run the benchmark using the launch script. The training runs for `MAX_STEPS` steps (default: 10) and then stops. See [Output Locations](#output-locations) for logs and results.
 
 ## Using llmb-run (Recommended)
 
@@ -106,50 +106,36 @@ llmb-run submit -w rl_deepseek-v3 -s 671b --dtype bf16 --scale 256
 
 ## Direct Method
 
-Alternatively, you can run training directly using the launch script. This method provides more control over individual parameters and environment variables.
-
-**Important:**
-
-- Ensure your virtual environment is activated before running the commands below. If you used the installer with conda, run `conda activate $LLMB_INSTALL/venvs/<env_name>`. If you used the installer with python venv, run `source $LLMB_INSTALL/venvs/<env_name>/bin/activate`.
-- Run the launch script from the installed recipe directory: `cd $LLMB_INSTALL/llmb_repo/deepseek_v3/rl/`
-
-### Command Template
-
-```shell
-JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> ./launch.sh
-```
-
-### Environment Variables
+Submit from the installed recipe directory with `sbatch` (see [Slurm](#slurm) for account and partition settings).
 
 **Required:**
 
-- `JOB_TOTAL_GPUS`: Number of GPUs to use
-- `GPU_TYPE`: Type of GPU hardware
-  - `gb200` - NVIDIA GB200 GPUs
+- `LLMB_INSTALL`: Absolute path to the shared installation directory.
+- `LLMB_EXPERIMENT_DIR`: Absolute path to the experiment directory on shared storage.
+- `JOB_TOTAL_GPUS`: Total GPU count for the allocation.
+- `GPU_TYPE`: `gb200`.
 
 **Optional:**
 
-- `MAX_STEPS`: Number of GRPO training steps (default: `10`)
-- `ASYNC_MODE`: Enable async RL training mode (default: `true`)
-- `WANDB_API_KEY`: If set, enables Weights & Biases logging
+- `MAX_STEPS`: Number of GRPO training steps (default: `10`).
+- `ASYNC_MODE`: Enable async RL training (default: `true`).
+- `WANDB_API_KEY`: Enables Weights & Biases logging.
 
-### Example Commands
-
-Train DeepSeek-V3 on 256 GB200 GPUs:
+**Example:**
 
 ```shell
-JOB_TOTAL_GPUS=256 GPU_TYPE=gb200 ./launch.sh
+LLMB_EXPERIMENT_DIR=/path/to/experiment JOB_TOTAL_GPUS=256 GPU_TYPE=gb200 sbatch --nodes=64 --ntasks-per-node=4 ./launch.sh
 ```
 
 # Output Locations
 
-All benchmark results are saved under `$LLMB_WORKLOAD/experiments/` with the following structure:
+Direct submissions write run artifacts under the supplied `LLMB_EXPERIMENT_DIR`. Runs submitted with `llmb-run` use the managed directory structure below.
 
 ```text
 experiments/
 └── <job_name>/
     └── <timestamp>/
-        |── ${SLURM_PROCESS_ID}-logs # Ray driver logs
+        ├── <job_id>-logs/          # Ray driver logs
         ├── logs/                    # TensorBoard event files
         ├── run.log                  # Full training stdout/stderr
         ├── metrics.json             # Extracted training metrics

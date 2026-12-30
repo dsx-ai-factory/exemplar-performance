@@ -285,6 +285,20 @@ pub fn collect_host_cpu_identity(cpu_ids: &[i64]) -> Result<Value, HostIdentityE
     collect_host_cpu_identity_from(cpu_ids, Path::new(SYS_CPU_ROOT), Path::new(CPUINFO_PATH))
 }
 
+/// Number of logical CPUs a `libc::cpu_set_t` holds. Not `libc::CPU_SETSIZE`,
+/// which the libc crate sets to 128 for musl.
+#[cfg(target_os = "linux")]
+pub(crate) const CPU_SET_CAPACITY: usize = 8 * std::mem::size_of::<libc::cpu_set_t>();
+
+/// Logical CPU IDs present in an affinity mask.
+#[cfg(target_os = "linux")]
+pub(crate) fn cpu_set_ids(set: &libc::cpu_set_t) -> Vec<u32> {
+    (0..CPU_SET_CAPACITY)
+        .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, set) })
+        .map(|cpu| cpu as u32)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +493,20 @@ mod tests {
         assert_eq!(result["cpu_model"], "First Hardware");
         assert_eq!(result["cpu_vendor"], "0x41");
         assert_eq!(result["microcode"], Value::Null);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_set_ids_reads_cpus_beyond_128() {
+        let cpus = [0, 127, 128, 351, 511, 1023];
+        let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        for cpu in cpus {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+        assert_eq!(CPU_SET_CAPACITY, 1024);
+        assert_eq!(
+            cpu_set_ids(&set),
+            cpus.iter().map(|cpu| *cpu as u32).collect::<Vec<_>>()
+        );
     }
 }

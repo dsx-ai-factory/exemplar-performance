@@ -1,0 +1,204 @@
+CA 'mlx5_0'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000002
+	System image GUID: 0x0000000000000002
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 2437
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000002
+		Link layer: InfiniBand
+CA 'mlx5_1'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000009
+	System image GUID: 0x0000000000000009
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 165
+		LMC: 0
+		SM lid: 1395
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000009
+		Link layer: InfiniBand
+CA 'mlx5_10'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000007
+	System image GUID: 0x0000000000000007
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 1818
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000007
+		Link layer: InfiniBand
+CA 'mlx5_11'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000005
+	System image GUID: 0x0000000000000005
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 1786
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000005
+		Link layer: InfiniBand
+CA 'mlx5_2'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x000000000000000a
+	System image GUID: 0x0000000000000009
+	Port 1:
+		State: Down
+		Physical state: Disabled
+		Rate: 40
+		Base lid: 0
+		LMC: 0
+		SM lid: 0
+		Capability mask: 0x00010000
+		Port GUID: 0x000000000000000d
+		Link layer: Ethernet
+CA 'mlx5_3'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000004
+	System image GUID: 0x0000000000000004
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 2464
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000004
+		Link layer: InfiniBand
+CA 'mlx5_4'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000003
+	System image GUID: 0x0000000000000003
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 1794
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000003
+		Link layer: InfiniBand
+CA 'mlx5_5'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000001
+	System image GUID: 0x0000000000000001
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 2424
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000001
+		Link layer: InfiniBand
+CA 'mlx5_6'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000006
+	System image GUID: 0x0000000000000006
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 1802
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000006
+		Link layer: InfiniBand
+CA 'mlx5_7'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x000000000000000b
+	System image GUID: 0x000000000000000b
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 432
+		LMC: 0
+		SM lid: 1395
+		Capability mask: 0xa651e848
+		Port GUID: 0x000000000000000b
+		Link layer: InfiniBand
+CA 'mlx5_8'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x000000000000000c
+	System image GUID: 0x000000000000000b
+	Port 1:
+		State: Down
+		Physical state: Disabled
+		Rate: 40
+		Base lid: 0
+		LMC: 0
+		SM lid: 0
+		Capability mask: 0x00010000
+		Port GUID: 0x000000000000000e
+		Link layer: Ethernet
+CA 'mlx5_9'
+	CA type: MT4129
+	Number of ports: 1
+	Firmware version: 28.36.2050
+	Hardware version: 0
+	Node GUID: 0x0000000000000008
+	System image GUID: 0x0000000000000008
+	Port 1:
+		State: Active
+		Physical state: LinkUp
+		Rate: 400
+		Base lid: 1831
+		LMC: 0
+		SM lid: 24
+		Capability mask: 0xa651e848
+		Port GUID: 0x0000000000000008
+		Link layer: InfiniBand

@@ -53,6 +53,9 @@ from .runner import (
     parse_agent_time_split,
     run_experiment,
 )
+from .runtimes import SUPPORTED_RUNTIMES, new_invocation_owner, runtime_import_path
+
+OPENSHELL_GATEWAY_MODES = ("managed", "existing")
 
 
 def _materialize_adhoc_task(prompt_body: str, dest_dir: Path, image: str, agent_timeout_sec: int) -> Path:
@@ -275,7 +278,7 @@ def _resolve_api_base(args, parser):
     return url
 
 
-def _run_shutdown(runtime: str, signum: int, docker_owner: str | None = None) -> None:
+def _run_shutdown(runtime: str, signum: int, owner: str | None = None) -> None:
     """Kill harbor's process group and clean up containers for the runtime.
 
     Called from the SIGINT/SIGTERM handler installed in main().
@@ -289,25 +292,58 @@ def _run_shutdown(runtime: str, signum: int, docker_owner: str | None = None) ->
     try:
         from tasktrace_capture.runtimes import runtime_cleanup
 
-        runtime_cleanup(runtime, docker_owner)
+        runtime_cleanup(runtime, owner=owner)
     except Exception:
         pass
     sys.exit(128 + signum)
 
 
+def _start_managed_openshell_gateway(owner: str, quiet: bool = False) -> None:
+    """Start this invocation's private OpenShell gateway, or exit with the reason it cannot run."""
+    from tasktrace_capture.openshell import managed
+    from tasktrace_capture.openshell.client import OPENSHELL_BIN_ENV
+
+    if not quiet:
+        if os.environ.get(OPENSHELL_BIN_ENV, "").strip():
+            print(f"  Note: {OPENSHELL_BIN_ENV} applies only with --openshell-gateway existing; ignoring it.")
+        print(
+            f"  Starting a private OpenShell {managed.MANAGED_OPENSHELL_VERSION} gateway "
+            "(the first run downloads it)...",
+            flush=True,
+        )
+    try:
+        gateway = managed.start(owner)
+    except managed.ManagedGatewayError as exc:
+        print(f"\n  ✗ Managed OpenShell gateway: {exc}", file=sys.stderr)
+        print("    To use a gateway you run yourself, pass --openshell-gateway existing.\n", file=sys.stderr)
+        sys.exit(1)
+    if not quiet:
+        print(f"  ✓ OpenShell gateway at {gateway.endpoint}\n", flush=True)
+
+
 def _environment_label_for_runtime(runtime: str) -> str:
-    """Return the 'Environment' row string for the report config panel."""
-    if runtime == "enroot":
-        return "EnrootEnvironment (enroot_env.py)"
-    if runtime == "docker":
-        return "TasktraceCaptureDockerEnv (docker_env.py)"
-    if runtime == "apptainer":
-        return "ApptainerEnvironment (apptainer_env.py)"
-    if runtime == "opensandbox":
-        return "OpenSandboxEnvironment (opensandbox_env.py)"
-    if runtime == "current":
-        return "CurrentEnvironment (current_env.py)"
-    return runtime  # future-proof fallback
+    """The report config panel's 'Environment' row, e.g. ``EnrootEnvironment (enroot_env.py)``."""
+    module, _, class_name = runtime_import_path(runtime).partition(":")
+    return f"{class_name} ({module.rpartition('.')[2]}.py)"
+
+
+def openshell_inference_url_error(api_base: str | None, agent_env, environ=None) -> str | None:
+    """The refusal for an inference URL the OpenShell sandbox policy cannot allow, else None."""
+    from tasktrace_capture.openshell.policy import inference_endpoints_from_env
+
+    environ = os.environ if environ is None else environ
+    harbor_env = dict(environ)
+    if api_base:
+        harbor_env["AGENT_API_BASE"] = api_base
+    for entry in agent_env or []:
+        key, sep, value = entry.partition("=")
+        if key:
+            harbor_env[key] = value if sep else environ.get(key, "")
+    try:
+        inference_endpoints_from_env(harbor_env)
+    except ValueError as exc:
+        return f"--runtime openshell: {exc}"
+    return None
 
 
 def current_runtime_concurrency_error(runtime: str, concurrency_levels) -> str | None:
@@ -337,6 +373,7 @@ def _validate_output_dir_whitespace(output_dir: str, runtime: str) -> bool:
 # Runtimes with no local host for the node guards (Slurm allocation, one coordinator per node, foreign
 # container processes) to protect.
 _REMOTE_OR_IN_PLACE_RUNTIMES = frozenset({"opensandbox", "current"})
+_NO_HOST_CONTAINER_SCAN_RUNTIMES = _REMOTE_OR_IN_PLACE_RUNTIMES | {"openshell"}
 
 
 def _preflight(
@@ -346,6 +383,7 @@ def _preflight(
     allow_private_api: bool = False,
     runtime: str = "enroot",
     allow_parallel_docker: bool = False,
+    openshell_managed: bool = False,
 ) -> None:
     """Run preflight checks: runtime-specific, harbor CLI, API endpoint reachable."""
     import shutil as _shutil
@@ -412,7 +450,7 @@ def _preflight(
     # (vLLM server, other enroot containers). We can't tell — just list them.
     from .monitor import _iter_container_pids
 
-    container_procs = [] if runtime in _REMOTE_OR_IN_PLACE_RUNTIMES else list(_iter_container_pids(skip_idle=False))
+    container_procs = [] if runtime in _NO_HOST_CONTAINER_SCAN_RUNTIMES else list(_iter_container_pids(skip_idle=False))
     if container_procs and not quiet:
         pids = " ".join(str(p) for p, _ in container_procs)
         console.print(f"  [yellow]![/] [yellow]{len(container_procs)} process(es) in " f"non-host mount namespace[/]")
@@ -425,7 +463,12 @@ def _preflight(
 
     from tasktrace_capture.runtimes import runtime_preflight_checks
 
-    for label, ok, fix in runtime_preflight_checks(runtime):
+    checks = (
+        runtime_preflight_checks(runtime, openshell_managed=True)
+        if openshell_managed
+        else runtime_preflight_checks(runtime)
+    )
+    for label, ok, fix in checks:
         _check(label, ok, fix)
     _check("harbor CLI on PATH", _shutil.which("harbor") is not None, "Run `uv sync` first")
     # Warn if /home is nearly full — enroot/harbor default to ~/.cache which
@@ -1152,7 +1195,10 @@ Examples:
         "--agent-kwarg", action="append", default=[], help="Extra agent kwargs passed to harbor (repeatable)"
     )
     parser.add_argument(
-        "--agent-env", action="append", default=[], help="Environment variables for the agent (KEY=VALUE, repeatable)"
+        "--agent-env",
+        action="append",
+        default=[],
+        help="Environment variables for the agent: KEY=VALUE, or KEY to pass this process's value (repeatable)",
     )
     parser.add_argument(
         "--api-key",
@@ -1202,15 +1248,24 @@ Examples:
     )
     parser.add_argument(
         "--runtime",
-        choices=["enroot", "docker", "apptainer", "opensandbox", "current"],
+        choices=SUPPORTED_RUNTIMES,
         default="enroot",
         help="Container runtime (default: enroot). "
         "Use 'docker' for Harbor Docker or 'apptainer' for "
         "rootless named Apptainer instances. Use "
         "'opensandbox' for remote OpenSandbox sandboxes. Use "
+        "'openshell' for NVIDIA OpenShell sandboxes on a local gateway "
+        "(Docker compute driver). Use "
         "'current' when tasktrace-capture already runs INSIDE the task container "
         "(e.g. a Kubernetes Job whose container is the task image): no nested "
         "container is created; requires --n-concurrent 1.",
+    )
+    parser.add_argument(
+        "--openshell-gateway",
+        choices=OPENSHELL_GATEWAY_MODES,
+        default="managed",
+        help="With --runtime openshell: 'managed' (default) downloads and runs OpenShell for this "
+        "invocation; 'existing' uses the gateway selected in your openshell CLI.",
     )
     parser.add_argument(
         "--enroot-network-policy",
@@ -1389,6 +1444,10 @@ Examples:
         parser.error("--swebench-sif-template requires --runtime apptainer")
     if args.enroot_network_policy != "strict" and args.runtime != "enroot":
         parser.error("--enroot-network-policy best-effort requires --runtime enroot")
+    if args.openshell_gateway not in OPENSHELL_GATEWAY_MODES:
+        parser.error(f"--openshell-gateway must be one of: {', '.join(OPENSHELL_GATEWAY_MODES)}")
+    if args.openshell_gateway != "managed" and args.runtime != "openshell":
+        parser.error(f"--openshell-gateway {args.openshell_gateway} requires --runtime openshell")
 
     # --claude-code-version: forward to harbor as --agent-kwarg version=<X.Y.Z>
     # for the claude-code agent. Pins the install version and flips the install
@@ -1458,13 +1517,16 @@ Examples:
     except LiveCpuProfileError as exc:
         parser.error(str(exc))
 
+    if args.runtime == "openshell" and (error := openshell_inference_url_error(args.api_base, args.agent_env)):
+        parser.error(error)
+
     # Claude Code agent validation (Issue #28)
     if args.agent == "claude-code":
         env_dict = {}
         for e in args.agent_env:
-            if "=" in e:
-                k, v = e.split("=", 1)
-                env_dict[k] = v
+            k, sep, v = e.partition("=")
+            if sep or k in os.environ:
+                env_dict[k] = v if sep else os.environ[k]
         if "ANTHROPIC_BASE_URL" not in env_dict:
             parser.error(
                 '--agent claude-code requires ANTHROPIC_BASE_URL via --agent-env\n'
@@ -1558,6 +1620,10 @@ Examples:
         "output_cost_per_token": 0.0,
     }
 
+    owner = new_invocation_owner()
+    if args.runtime == "openshell" and args.openshell_gateway == "managed" and not args.dry_run:
+        _start_managed_openshell_gateway(owner, quiet=args.quiet)
+
     # Handle --check early, before api_base resolution which may error for terminus agents
     if args.check:
         api_base = args.api_base or os.environ.get("AGENT_API_BASE") or ""
@@ -1568,6 +1634,7 @@ Examples:
             allow_private_api=args.allow_private_api,
             runtime=args.runtime,
             allow_parallel_docker=args.allow_parallel_docker,
+            openshell_managed=args.runtime == "openshell" and args.openshell_gateway == "managed",
         )
         sys.exit(0)
 
@@ -1625,6 +1692,7 @@ Examples:
             allow_private_api=args.allow_private_api,
             runtime=args.runtime,
             allow_parallel_docker=args.allow_parallel_docker,
+            openshell_managed=args.runtime == "openshell" and args.openshell_gateway == "managed",
         )
 
     # ── Rich pre-launch display ──────────────────────────────────
@@ -1777,6 +1845,11 @@ Examples:
     runs_dir.mkdir(exist_ok=True)
     print(f"Output: {out_dir}/\n")
 
+    from tasktrace_capture.openshell import managed as managed_openshell
+
+    if (managed_gateway := managed_openshell.active()) is not None:
+        managed_gateway.keep_log(out_dir / "openshell-gateway.log")
+
     node_telemetry = None
     if not args.no_node_telemetry:
         from .node_telemetry import DEFAULT_INTERVAL_SEC, NodeTelemetryRecorder
@@ -1830,12 +1903,9 @@ Examples:
     # Install signal handler to kill harbor's process group on SIGTERM/SIGINT.
     # Without this, killing tasktrace-capture orphans enroot containers and agent processes
     # that burn 100% CPU indefinitely (see issue #39).
-    docker_owner = f"rt{os.urandom(6).hex()}" if args.runtime == "docker" else None
-    if docker_owner:
-        os.environ["_TASKTRACE_CAPTURE_DOCKER_OWNER"] = docker_owner
 
     def _shutdown_handler(signum, frame):
-        _run_shutdown(args.runtime, signum=signum, docker_owner=docker_owner)
+        _run_shutdown(args.runtime, signum=signum, owner=owner)
 
     signal.signal(signal.SIGTERM, _shutdown_handler)
     signal.signal(signal.SIGINT, _shutdown_handler)
@@ -1848,7 +1918,7 @@ Examples:
 
     for n in concurrency_levels:
         # Clean up leftover containers from previous concurrency levels.
-        runtime_cleanup(args.runtime, docker_owner)
+        runtime_cleanup(args.runtime, owner=owner)
 
         repeat_results = []
         repeat_splits = []
@@ -1905,6 +1975,7 @@ Examples:
                     profile_cpuset_cpus=args.profile_cpuset_cpus,
                     override_cpus=args.override_cpus,
                     sync_start=not args.no_start_barrier,
+                    owner=owner,
                 )
                 # Store the multiplier as n_concurrent so report lookups
                 # (results_by_n[int(n_key)]) match the time_splits key.
@@ -1941,6 +2012,7 @@ Examples:
                     profile_cpuset_cpus=args.profile_cpuset_cpus,
                     override_cpus=args.override_cpus,
                     sync_start=not args.no_start_barrier,
+                    owner=owner,
                 )
             repeat_results.append(r)
 
@@ -2056,6 +2128,9 @@ Examples:
 
         atexit.unregister(node_telemetry.stop)
 
+    if (managed_gateway := managed_openshell.active()) is not None:
+        managed_gateway.stop()
+
     # Check if ALL concurrency levels failed (every result has an error key)
     flat_results = []
     for r in results:
@@ -2082,6 +2157,8 @@ Examples:
     print("    runs/                 (harbor trial data)")
     if node_telemetry is not None:
         print("    telemetry.raw         (raw node telemetry: CPU/PSI/disk/occupancy)")
+    if managed_gateway is not None:
+        print("    openshell-gateway.log (managed OpenShell gateway log)")
     if args.instrument_shell_commands:
         print("      */agent/tasktrace_capture_raw_trajectory.tsv      (raw Bash event log)")
         print("      */agent/tasktrace_capture_replay_trajectory.jsonl (finalized replay trajectory + command timings)")

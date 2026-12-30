@@ -1,0 +1,9 @@
+/sys/class/dmi/id/sys_vendor:NVIDIA
+/sys/class/dmi/id/product_name:DGXH100
+/sys/class/dmi/id/product_version:To Be Filled By O.E.M.
+/sys/class/dmi/id/bios_vendor:American Megatrends International, LLC.
+/sys/class/dmi/id/bios_version:1.06.03
+/sys/class/dmi/id/bios_date:03/21/2024
+/sys/class/dmi/id/chassis_type:23
+/sys/class/dmi/id/board_vendor:NVIDIA
+/sys/class/dmi/id/board_name:DGXH100

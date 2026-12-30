@@ -72,21 +72,19 @@ This recipe contains information and scripts to produce performance results for 
 
 ## H100
 
-**Note:** For H100, only FP8 CS (current scaling) is supported; FP8 MX is not allowed for this GPU type.
+**Note:** For H100, only the 70B model is supported, at up to 256 GPUs. Only FP8 CS is supported; FP8 MX is not allowed for this GPU type.
 
 ### BF16
 
-| Model Size |  GPUs  | Datatype | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |    DP    | VP  | MBS |   GBS   | GA  |  CG   |
-| ---------- | :----: | :------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :------: | :-: | :-: | :-----: | :-: | :---: |
-| 405b       |  1024  |   BF16   |  8192  |  126   | False |  8  |  8  |  2  |  1  |  1  | GPUs/128 |  8  |  1  |  1536   | 192 | False |
-| 70b        | 64-512 |   BF16   |  8192  |   80   | False |  4  |  4  |  2  |  1  |  1  | GPUs/32  |  5  |  1  | GPUs\*4 | 128 | False |
+| Model Size |  GPUs  | Datatype | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |   DP    | VP  | MBS |   GBS   | GA  |  CG   |
+| ---------- | :----: | :------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :-----: | :-: | :-: | :-----: | :-: | :---: |
+| 70b        | 64-256 |   BF16   |  8192  |   80   | False |  4  |  4  |  2  |  1  |  1  | GPUs/32 |  5  |  1  | GPUs\*4 | 128 | False |
 
 ### FP8
 
-| Model Size |  GPUs  | Datatype | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |    DP    | VP  | MBS |   GBS   | GA  |  CG   |
-| ---------- | :----: | :------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :------: | :-: | :-: | :-----: | :-: | :---: |
-| 405b       |  1024  |   FP8    |  8192  |  126   | False |  8  |  8  |  2  |  1  |  1  | GPUs/128 |  8  |  1  |  1536   | 192 | False |
-| 70b        | 64-512 |   FP8    |  8192  |   80   | False |  4  |  8  |  1  |  1  |  1  | GPUs/32  |  5  |  1  | GPUs\*4 | 128 | False |
+| Model Size |  GPUs  | Datatype | SeqLen | Layers | FSDP  | TP  | PP  | CP  | EP  | ETP |   DP    | VP  | MBS |   GBS   | GA  |  CG   |
+| ---------- | :----: | :------: | :----: | :----: | :---: | :-: | :-: | :-: | :-: | :-: | :-----: | :-: | :-: | :-----: | :-: | :---: |
+| 70b        | 64-256 |   FP8    |  8192  |   80   | False |  4  |  8  |  1  |  1  |  1  | GPUs/32 |  5  |  1  | GPUs\*4 | 128 | False |
 
 # Performance Measurement and Analysis
 
@@ -196,7 +194,7 @@ The easiest way to run benchmarks is using the llmb-run launcher tool. This meth
 cd $LLMB_INSTALL
 
 # Run a benchmark with llmb-run
-llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128
+llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256
 
 #Example with Llama3.1 70B
 llmb-run submit -w pretrain_llama3.1 -s 70b --dtype fp8 --scale 64
@@ -209,25 +207,25 @@ For `llmb-run submit`, use the built-in Slurm flags instead of `ADDITIONAL_SLURM
 Use a Slurm reservation:
 
 ```bash
-llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128 --reservation my_reservation
+llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256 --reservation my_reservation
 ```
 
 Run on specific nodes:
 
 ```bash
-llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128 --nodelist node001,node002
+llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256 --nodelist node001,node002
 ```
 
 Exclude specific nodes:
 
 ```bash
-llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128 --exclude node003,node004
+llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256 --exclude node003,node004
 ```
 
 Combine multiple parameters:
 
 ```bash
-llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128 --nodelist node001,node002 --reservation my_reservation --slurm-arg exclusive
+llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256 --nodelist node001,node002 --reservation my_reservation --slurm-arg exclusive
 ```
 
 For more details on `llmb-run` usage, see the [llmb-run documentation](../../../cli/llmb-run/README.md).
@@ -257,7 +255,7 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [ADDITIONAL_SLURM_PA
   - `gb200` - NVIDIA GB200 GPUs
   - `b300` - NVIDIA B300 GPUs
   - `b200` - NVIDIA B200 GPUs
-  - `h100` - NVIDIA H100 GPUs
+  - `h100` - NVIDIA H100 GPUs (70B only, up to 256 GPUs)
 
 **Optional:**
 
@@ -272,22 +270,10 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [ADDITIONAL_SLURM_PA
 
 ### Example Commands
 
-Train Llama3.1 405B with FP8 precision on 128 GB200 GPUs:
+Train Llama3.1 405B with FP8 precision on 256 GB200 GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=128 GPU_TYPE=gb200 ./launch.sh
-```
-
-Train with FP8 precision on 256 GB200 GPUs:
-
-```shell
-JOB_TOTAL_GPUS=256 GPU_TYPE=gb200 ./launch.sh
-```
-
-Train with FP8 precision on 1024 H100 GPUs:
-
-```shell
-JOB_TOTAL_GPUS=1024 GPU_TYPE=h100 ./launch.sh
+MODEL_SIZE=405b JOB_TOTAL_GPUS=256 GPU_TYPE=gb200 ./launch.sh
 ```
 
 Train Llama3.1 70B with FP8 precision on 64 H100 GPUs:
@@ -344,26 +330,26 @@ To view the resulting profiles, ensure you have the latest version of Nsight Sys
 **Example command:**
 
 ```shell
-llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128 -p
+llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256 -p
 ```
 
 ### Customizing profiling behavior:
 
 - Specify job steps to profile:
-  - `RUN_CONF_PROFILE_START_STEP`: start profiling on this job step.
-    Default: 45
-  - `RUN_CONF_PROFILE_STOP_STEP`: stop profiling on this job step.
-    Default: 50
+  - `PROFILE_START_STEP`: start profiling on this job step.
+    - Default: 45
+  - `PROFILE_STOP_STEP`: stop profiling on this job step.
+    - Default: 50
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 
 ```shell
-ENABLE_GPU_METRICS=true llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128 -p
+ENABLE_GPU_METRICS=true llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256 -p
 ```
 
 ### Viewing results
@@ -388,7 +374,7 @@ PyTorch Profiling is intended for rare, advanced debugging scenarios such as NCC
 **Example command:**
 
 ```shell
-ENABLE_PYTORCH_PROFILE=true llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 128
+ENABLE_PYTORCH_PROFILE=true llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256
 ```
 
 Trace files are saved to `torch_profile/rank-N.json.gz` in the job output directory, where `N` is the rank number. For details on the PyTorch Profiler and how to view resulting traces, see the [PyTorch Profiler documentation](https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html).

@@ -14,6 +14,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 
@@ -235,15 +236,30 @@ def _collect_versions(runtime=None):
             info["opensandbox"] = importlib.metadata.version("opensandbox")
         except importlib.metadata.PackageNotFoundError:
             pass
+    elif runtime == "openshell":
+        from tasktrace_capture.openshell import client
+
+        binary = client.openshell_binary()
+        if binary is not None:
+            commands.append(("openshell", [binary, "--version"]))
+            status = client.run(binary, "status", timeout=10)
+            if status is not None and status.returncode == 0 and (gateway := client.parse_status(status.stdout)[1]):
+                info["openshell_gateway"] = gateway
+        commands.append(("docker", ["docker", "--version"]))
     elif runtime == "current":
         # No runtime binary: record the container's own image identity.
         import platform
 
-        from tasktrace_capture.current_env import IMAGE_REF_ENV, current_workdir
+        from tasktrace_capture.current_env import (
+            IMAGE_REF_ENV,
+            current_workdir,
+            process_isolation_summary,
+        )
 
         info["current_image_ref"] = os.environ.get(IMAGE_REF_ENV) or "unknown"
         info["current_container_arch"] = platform.machine()
         info["current_workdir"] = current_workdir()
+        info["current_process_isolation"] = process_isolation_summary()
     elif runtime in runtime_commands:
         command = runtime_commands[runtime]
         if command is not None:
@@ -389,13 +405,57 @@ def read_diskstats():
 # ─── Container detection ─────────────────────────────────────────────────────
 
 
-def get_n_containers(runtime="enroot"):
+class _BackgroundValue:
+    """A value refreshed on a daemon thread at most every ``max_age_sec`` seconds."""
+
+    def __init__(self, fetch, max_age_sec):
+        self._fetch = fetch
+        self._max_age_sec = max_age_sec
+        self._lock = threading.Lock()
+        self._value = None
+        self._due = float("-inf")
+        self._refreshing = False
+
+    def get(self):
+        with self._lock:
+            if not self._refreshing and time.monotonic() >= self._due:
+                self._refreshing = True
+                threading.Thread(target=self._refresh, daemon=True).start()
+            return self._value
+
+    def _refresh(self):
+        try:
+            value = self._fetch()
+        except Exception:
+            value = None
+        with self._lock:
+            self._value = value
+            self._due = time.monotonic() + self._max_age_sec
+            self._refreshing = False
+
+
+_OPENSHELL_COUNT_MAX_AGE_SEC = 5.0
+_openshell_counts: dict[str, _BackgroundValue] = {}
+
+
+def _openshell_sandbox_count(owner):
+    """This owner's Ready sandboxes as of the last background listing, or None when unknown."""
+    if owner not in _openshell_counts:
+        from tasktrace_capture.openshell.client import count_ready_sandboxes
+
+        _openshell_counts[owner] = _BackgroundValue(lambda: count_ready_sandboxes(owner), _OPENSHELL_COUNT_MAX_AGE_SEC)
+    return _openshell_counts[owner].get()
+
+
+def get_n_containers(runtime="enroot", owner=None):
     """Count TaskTrace Capture/Harbor containers for the selected runtime."""
     try:
         # OpenSandbox workloads execute remotely. Querying the controller on
         # every 500 ms monitoring sample would be both expensive and misleading.
         if runtime == "opensandbox":
             return 0
+        if runtime == "openshell":
+            return _openshell_sandbox_count(owner) if owner else None
         if runtime == "current":
             # Count this container only while the trial's processes run, as enroot counts its containers.
             return 1 if any(True for _ in _iter_descendant_pids(skip_idle=True)) else 0
@@ -769,8 +829,6 @@ def sample_baseline(duration_sec=5):
     Call this before starting any harbor runs to establish a baseline.
     Runs silently (no stderr output).
     """
-    import threading
-
     stop = threading.Event()
     result = []
 
@@ -794,7 +852,7 @@ def sample_baseline(duration_sec=5):
     }
 
 
-def sample_cpu(stop_event, interval=0.5, quiet=False, runtime="enroot"):
+def sample_cpu(stop_event, interval=0.5, quiet=False, runtime="enroot", owner=None):
     """Sample CPU/disk/process metrics until stop_event is set.
 
     Returns a list of sample dicts with timestamps, CPU %, core counts,
@@ -824,7 +882,7 @@ def sample_cpu(stop_event, interval=0.5, quiet=False, runtime="enroot"):
         n_cores_active = sum(1 for k, v in pcts.items() if k != "cpu" and v > 3)
         n_cores = sum(1 for k in pcts if k != "cpu")
         total_cpu = pcts.get("cpu", 0)
-        n_containers = get_n_containers(runtime)
+        n_containers = get_n_containers(runtime, owner=owner)
         n_procs, proc_cats = count_enroot_procs(runtime)
 
         samples.append(
@@ -846,7 +904,7 @@ def sample_cpu(stop_event, interval=0.5, quiet=False, runtime="enroot"):
                 f"\r  [{samples[-1]['t']:5.1f}s] "
                 f"CPU:{total_cpu:5.1f}% "
                 f"cores:{n_cores_active}/{n_cores} "
-                f"{runtime}:{n_containers} "
+                f"{runtime}:{'?' if n_containers is None else n_containers} "
                 f"procs:{n_procs} "
                 f"disk:R{read_mb_s:.0f}/W{write_mb_s:.0f}MB/s  "
             )

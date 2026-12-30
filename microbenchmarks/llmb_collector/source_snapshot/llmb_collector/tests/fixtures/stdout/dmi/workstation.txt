@@ -1,0 +1,9 @@
+/sys/class/dmi/id/sys_vendor:Dell Inc.
+/sys/class/dmi/id/product_name:Dell Pro Max 14 Premium MA14250
+/sys/class/dmi/id/product_family:Dell Pro Max Laptops
+/sys/class/dmi/id/bios_vendor:Dell Inc.
+/sys/class/dmi/id/bios_version:1.13.1
+/sys/class/dmi/id/bios_date:08/03/2026
+/sys/class/dmi/id/chassis_type:10
+/sys/class/dmi/id/board_vendor:Dell Inc.
+/sys/class/dmi/id/board_name:06XRHN

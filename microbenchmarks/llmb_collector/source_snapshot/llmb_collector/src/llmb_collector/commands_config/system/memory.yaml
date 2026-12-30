@@ -16,7 +16,27 @@
 commands:
   free:
     description: System memory usage.
+    parser: free
     argv:
       - free
       - -h
       - --si
+  numa_topology:
+    description: NUMA nodes, CPU and memory assignments, and node distances.
+    parser: null
+    argv:
+      - numactl
+      - -H
+  page_size:
+    description: Operating system memory page size in bytes.
+    parser: null
+    argv:
+      - getconf
+      - PAGE_SIZE
+  numa_balancing:
+    description: Linux automatic NUMA balancing setting.
+    parser: null
+    argv:
+      - sysctl
+      - -n
+      - kernel.numa_balancing

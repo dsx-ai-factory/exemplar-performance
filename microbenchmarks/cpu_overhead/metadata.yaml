@@ -42,6 +42,7 @@ setup:
 run:
   launcher_type: 'configured_sbatch'
   launch_script: 'launch.sh'
+  execution_targets: [slurm, kubernetes]  # launch.sh submits itself as a WorkloadRun on kubernetes (nvcre)
 
   gpu_configs:
     gb300:

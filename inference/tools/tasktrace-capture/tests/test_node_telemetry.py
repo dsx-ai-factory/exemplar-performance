@@ -100,6 +100,14 @@ class TestNodeTelemetryRecorder:
         labels = dict(_occ_candidates(tmp_path))
         assert labels["enroot_data"] == str(tmp_path / "xdg" / "enroot")
 
+    def test_docker_root_tracked_for_docker_backed_runtimes(self, tmp_path, monkeypatch):
+        import tasktrace_capture.node_telemetry as nt
+
+        monkeypatch.setattr(nt, "_docker_data_root", lambda: "/srv/docker")
+        for runtime in ("docker", "openshell"):
+            assert dict(_occ_candidates(tmp_path, runtime=runtime))["docker_root"] == "/srv/docker"
+        assert "docker_root" not in dict(_occ_candidates(tmp_path, runtime="enroot"))
+
     def test_device_label_pinned_for_run(self, tmp_path, monkeypatch):
         # once a device is being reported under one label, a higher-priority
         # candidate appearing later on the same device must NOT steal it —

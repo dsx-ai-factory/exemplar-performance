@@ -497,8 +497,8 @@ class TestOrchestrationAgentEnv:
         # Manifest var tells enroot_env.py exactly which vars to forward
         assert env["_TASKTRACE_CAPTURE_FORWARD_ENVS"] == "ANTHROPIC_API_KEY,ANTHROPIC_BASE_URL"
 
-    def test_agent_env_inherits_existing_env(self, tmp_path):
-        """Agent env vars are merged with existing environment, not replacing it."""
+    def test_agent_env_inherits_existing_env(self, tmp_path, monkeypatch):
+        """Agent env vars are merged with existing environment, not replacing it; a bare KEY keeps its value."""
         import subprocess as real_subprocess
         from unittest.mock import patch
 
@@ -516,6 +516,7 @@ class TestOrchestrationAgentEnv:
             def communicate(self, timeout=None):
                 return "", ""
 
+        monkeypatch.setenv("MY_SECRET", "from-env")
         with patch.object(real_subprocess, "Popen", MockPopen):
             run_experiment(
                 dataset="hello-world",
@@ -523,7 +524,7 @@ class TestOrchestrationAgentEnv:
                 api_base="http://fake:8000/v1",
                 model_info={},
                 n_concurrent=1,
-                extra_agent_env=["MY_VAR=hello"],
+                extra_agent_env=["MY_VAR=hello", "MY_SECRET"],
                 jobs_dir=tmp_path,
                 agent="claude-code",
             )
@@ -531,9 +532,10 @@ class TestOrchestrationAgentEnv:
         env = harbor_envs[0]
         # Should have both the new var AND existing PATH
         assert env["MY_VAR"] == "hello"
+        assert env["MY_SECRET"] == "from-env"
         assert "PATH" in env
         # Manifest lists exactly the user-specified vars
-        assert env["_TASKTRACE_CAPTURE_FORWARD_ENVS"] == "MY_VAR"
+        assert env["_TASKTRACE_CAPTURE_FORWARD_ENVS"] == "MY_VAR,MY_SECRET"
 
 
 class TestOrchestrationSuiteMode:

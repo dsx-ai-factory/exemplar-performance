@@ -15,8 +15,6 @@ from types import SimpleNamespace
 import pytest
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 from tasktrace_capture.enroot_env import (
-    _CLAUDE_CODE_CACHE_DIR,
-    _CLAUDE_CODE_CACHE_LOCK,
     _ENROOT_MAX_RETRIES,
     _ENROOT_RETRY_BASE_SEC,
     _EPOCH_SWEBENCH_REGISTRY,
@@ -30,11 +28,15 @@ from tasktrace_capture.enroot_env import (
     _ensure_ghcr_credentials,
     _escape_mount_path,
     _format_mount,
-    _is_sensitive_key,
     _mask_cmd_for_logging,
     _remap_swebench_image,
     _retry_cmd,
     _swebench_instance_from_envdir,
+)
+from tasktrace_capture.runtimes._shared import (
+    CLAUDE_CODE_CACHE_DIR,
+    CLAUDE_CODE_CACHE_LOCK,
+    is_sensitive_key,
 )
 
 
@@ -104,32 +106,32 @@ def test_enroot_rejects_unknown_network_compatibility_mode(monkeypatch, tmp_path
 
 
 class TestIsSensitiveKey:
-    """Verify _is_sensitive_key detects common secret-bearing env var names."""
+    """Verify is_sensitive_key detects common secret-bearing env var names."""
 
     def test_api_key(self):
-        assert _is_sensitive_key("ANTHROPIC_API_KEY") is True
+        assert is_sensitive_key("ANTHROPIC_API_KEY") is True
 
     def test_token(self):
-        assert _is_sensitive_key("GITHUB_TOKEN") is True
+        assert is_sensitive_key("GITHUB_TOKEN") is True
 
     def test_secret(self):
-        assert _is_sensitive_key("MY_SECRET") is True
+        assert is_sensitive_key("MY_SECRET") is True
 
     def test_password(self):
-        assert _is_sensitive_key("DB_PASSWORD") is True
+        assert is_sensitive_key("DB_PASSWORD") is True
 
     def test_credential(self):
-        assert _is_sensitive_key("AWS_CREDENTIAL") is True
+        assert is_sensitive_key("AWS_CREDENTIAL") is True
 
     def test_non_sensitive(self):
-        assert _is_sensitive_key("ANTHROPIC_BASE_URL") is False
+        assert is_sensitive_key("ANTHROPIC_BASE_URL") is False
 
     def test_model_name(self):
-        assert _is_sensitive_key("MODEL_NAME") is False
+        assert is_sensitive_key("MODEL_NAME") is False
 
     def test_case_insensitive(self):
-        assert _is_sensitive_key("api_key") is True
-        assert _is_sensitive_key("Api_Token") is True
+        assert is_sensitive_key("api_key") is True
+        assert is_sensitive_key("Api_Token") is True
 
 
 class TestMaskCmdForLogging:
@@ -1326,17 +1328,17 @@ class TestClaudeCodeCacheConstants:
         """Cache directory should live under the system temp directory."""
         import tempfile
 
-        assert str(_CLAUDE_CODE_CACHE_DIR).startswith(tempfile.gettempdir())
+        assert str(CLAUDE_CODE_CACHE_DIR).startswith(tempfile.gettempdir())
 
     def test_cache_dir_has_descriptive_name(self):
-        assert "tasktrace_capture" in _CLAUDE_CODE_CACHE_DIR.name
-        assert "claude" in _CLAUDE_CODE_CACHE_DIR.name
+        assert "tasktrace_capture" in CLAUDE_CODE_CACHE_DIR.name
+        assert "claude" in CLAUDE_CODE_CACHE_DIR.name
 
     def test_lock_path_matches_cache_dir(self):
         """Lock file should be adjacent to the cache dir (same parent, .lock suffix)."""
-        assert _CLAUDE_CODE_CACHE_LOCK.parent == _CLAUDE_CODE_CACHE_DIR.parent
-        assert _CLAUDE_CODE_CACHE_LOCK.suffix == ".lock"
-        assert _CLAUDE_CODE_CACHE_LOCK.stem == _CLAUDE_CODE_CACHE_DIR.name
+        assert CLAUDE_CODE_CACHE_LOCK.parent == CLAUDE_CODE_CACHE_DIR.parent
+        assert CLAUDE_CODE_CACHE_LOCK.suffix == ".lock"
+        assert CLAUDE_CODE_CACHE_LOCK.stem == CLAUDE_CODE_CACHE_DIR.name
 
 
 class TestEnsureClaudeCodeBinary:

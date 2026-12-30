@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Runtime package/bootstrap downloads require network access on compute nodes.
+# Scale 32 allocates eight engine nodes; seven DEP2 prefill workers and DEP16 decode use 30 GPUs.
+# Frontend and client share one additional node (nine allocated nodes total).
+general:
+  workload: dsv41flash_agentx_disagg_gb300
+  display_name: DeepSeek-V4.1-Flash AgentX disagg vLLM Dynamo GB300
+  workload_type: inference
+  framework: vllm-dynamo
+  model: DeepSeek-V4.1-Flash
+container:
+  images:
+  - url: vllm/vllm-openai:cu134-nightly-aarch64-01fba62-1111d@sha256:9aa51d63c0f9e408a6a38df5aaeac2794da5de766d7398035a380bdf3d41389a
+    name: dsv41flash-agentx-vllm
+repositories:
+  srt_slurm:
+    url: https://github.com/NVIDIA/srt-slurm.git
+    commit: 9736dd51a3c4facd93a1c2db169b640a4507823f
+downloads:
+  huggingface:
+    repos:
+    - repo_id: deepseek-ai/DeepSeek-V4.1-Flash
+      repo_type: model
+      revision: 314113f8a7dadb388215396ba5fbee2c610a04d6
+      target: workload
+      name: model
+    - repo_id: semianalysisai/cc-traces-weka-062126
+      repo_type: dataset
+      revision: 23f152f6f0f9399a85901b89a6458def0ef16729
+      target: workload
+      name: dataset
+setup:
+  venv_req: true
+  dependencies:
+    pip:
+    - package: srtctl
+      repo_key: srt_slurm
+      editable: true
+    - package: datasets==5.1.0
+  tasks:
+  - name: prepare_agentx
+    cmd: bash setup.sh
+    job_type: local
+run:
+  launcher_type: srt_slurm
+  srt_slurm:
+    recipe: recipes/dsv41flash-agentx-disagg-gb300-c6600.yaml
+    recipe_env: RUN_CONF_AGENTX_RECIPE
+  gpu_configs:
+    gb300:
+      model_configs:
+      - model_size: "552b"
+        dtypes:
+        - mxfp4
+        scales:
+        - 32
+        exact_scales: true

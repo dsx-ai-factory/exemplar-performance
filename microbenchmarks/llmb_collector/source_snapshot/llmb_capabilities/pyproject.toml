@@ -3,11 +3,14 @@
 
 [project]
 name = "llmb-capabilities"
-version = "1.2.0"
+version = "1.2.1"
 description = "Cross-package contract for LLMB capability providers and consumers (constants, dataclass, Protocols, conformance)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
+authors = [
+    { name = "Ehud Kaldor", email = "ekaldor@nvidia.com" }
+]
 requires-python = ">=3.11,<3.16"
 # Stdlib only by design: this package is the contract every provider /
 # consumer in the LLMB ecosystem will install. Adding runtime deps here

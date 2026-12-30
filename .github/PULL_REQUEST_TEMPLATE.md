@@ -7,6 +7,9 @@
 ## Test Plan and Results
 <!-- List check commands and results. Note any checks not run. -->
 
+- [ ] Explained the change and linked the related issue, if any.
+- [ ] Recorded check commands, results, and anything left untested.
+
 <!-- Note: The pull request title will be included in the CHANGELOG. -->
 <!-- All commits must be signed off (git commit -s); see CONTRIBUTING.md. -->
 

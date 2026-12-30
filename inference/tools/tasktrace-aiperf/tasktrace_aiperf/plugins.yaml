@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "1.0"
+
+transport:
+  tasktrace-loop-order:
+    class: tasktrace_aiperf.transport:LoopOrderTransport
+    description: |
+      HTTP transport for replaying a TaskTrace trajectory's LLM calls in step with its tool replay:
+      each request waits for its place in the recorded run (the tool actions recorded before it, or
+      its recorded offset from the tool replay's start) before it is sent.
+    metadata:
+      transport_type: http
+      # No URL schemes: AIPerf picks a transport by scheme when --transport is not given, and would pick this one
+      # for every http URL. It only works with a turn map, so a run asks for it by name.
+      url_schemes: []

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Nemotron-3 Ultra NVFP4 on GB300, 10K/16K: 4 prefill + 4 decode workers, TP4/EP4, one node per worker.
+schema: 2
 base:
   name: nemotron3-ultra-gb300-nvfp4-10k16k-4p4d
 
@@ -9,6 +10,9 @@ base:
     path: nemotron3-ultra-nvfp4
     container: sglang-runtime-1.4.0-inkling-dev.1
     precision: nvfp4
+
+  # FlashInfer 0.6.15 over the image's 0.6.14; see install_flashinfer.sh.
+  setup_script: llmb-nemotron3-ultra-install-flashinfer.sh
 
   identity:
     model:
@@ -25,56 +29,43 @@ base:
   resources:
     gpu_type: gb300
     gpus_per_node: 4
-    prefill_nodes: 4
-    prefill_workers: 4
-    decode_nodes: 4
-    decode_workers: 4
 
   # Single Dynamo frontend.
   frontend:
     type: dynamo
     enable_multiple_frontends: false
+    # It doesn't load FlashInfer; install_flashinfer.sh skips it.
+    env:
+      LLMB_SKIP_FLASHINFER: "1"
 
   dynamo:
-    version: 1.3.0
     install: false
+    source:
+      pypi: 1.3.0
     request_plane: nats
 
-  backend:
-    prefill_environment:
-      UCX_TLS: "rc,cuda_copy,cuda_ipc,self,sm"
-      UCX_NET_DEVICES: "all"
-      UCX_RCACHE_MAX_SIZE: "8G"
-      UCX_RCACHE_MAX_REGIONS: "4096"
-      SGLANG_DISABLE_DEEP_GEMM: "1"
-      NVIDIA_TF32_OVERRIDE: "1"
-      SAFETENSORS_FAST_GPU: "1"
-      PYTHONUNBUFFERED: "1"
-      DYN_SKIP_SGLANG_LOG_FORMATTING: "1"
-      SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE: "100000"
-      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "100000"
-      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "100000"
-      DYN_REQUEST_PLANE: "nats"
-      UCX_RNDV_SCHEME: "get_zcopy"
+  engine: sglang
+  roles:
+    prefill:
+      nodes: 4
+      workers: 4
+      env:
+        UCX_TLS: "rc,cuda_copy,cuda_ipc,self,sm"
+        UCX_RCACHE_MAX_SIZE: "8G"
+        UCX_RCACHE_MAX_REGIONS: "4096"
+        SGLANG_DISABLE_DEEP_GEMM: "1"
+        NVIDIA_TF32_OVERRIDE: "1"
+        SAFETENSORS_FAST_GPU: "1"
+        PYTHONUNBUFFERED: "1"
+        DYN_SKIP_SGLANG_LOG_FORMATTING: "1"
+        SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE: "100000"
+        SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "100000"
+        SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "100000"
+        DYN_REQUEST_PLANE: "nats"
+        UCX_RNDV_SCHEME: "get_zcopy"
 
-    decode_environment:
-      UCX_TLS: "rc,cuda_copy,cuda_ipc,self,sm"
-      UCX_NET_DEVICES: "all"
-      UCX_RCACHE_MAX_SIZE: "8G"
-      UCX_RCACHE_MAX_REGIONS: "4096"
-      SGLANG_DISABLE_DEEP_GEMM: "1"
-      NVIDIA_TF32_OVERRIDE: "1"
-      SAFETENSORS_FAST_GPU: "1"
-      PYTHONUNBUFFERED: "1"
-      DYN_SKIP_SGLANG_LOG_FORMATTING: "1"
-      SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE: "100000"
-      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "100000"
-      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "100000"
-      DYN_REQUEST_PLANE: "nats"
-      UCX_RNDV_SCHEME: "get_zcopy"
-
-    sglang_config:
-      prefill:
+      args:
+        enable-metrics: false
         served-model-name: nemotron-3-ultra
         disaggregation-transfer-backend: nixl
         context-length: 32768
@@ -104,7 +95,27 @@ base:
         max-running-requests: 256
         cuda-graph-max-bs-decode: 256
 
-      decode:
+    decode:
+      nodes: 4
+      workers: 4
+
+      env:
+        UCX_TLS: "rc,cuda_copy,cuda_ipc,self,sm"
+        UCX_RCACHE_MAX_SIZE: "8G"
+        UCX_RCACHE_MAX_REGIONS: "4096"
+        SGLANG_DISABLE_DEEP_GEMM: "1"
+        NVIDIA_TF32_OVERRIDE: "1"
+        SAFETENSORS_FAST_GPU: "1"
+        PYTHONUNBUFFERED: "1"
+        DYN_SKIP_SGLANG_LOG_FORMATTING: "1"
+        SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE: "100000"
+        SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "100000"
+        SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "100000"
+        DYN_REQUEST_PLANE: "nats"
+        UCX_RNDV_SCHEME: "get_zcopy"
+
+      args:
+        enable-metrics: false
         served-model-name: nemotron-3-ultra
         disaggregation-transfer-backend: nixl
         context-length: 32768
@@ -134,16 +145,31 @@ base:
     max_attempts: 360
     interval_seconds: 10
 
+  container_mounts:
+    "$LLMB_REPO/inference/slurm_recipes/llm-serving/common": "/llmb-common"
+
   # Fixed ISL/OSL; 2 x concurrency measured requests and 2 x concurrency warmup requests per concurrency.
   benchmark:
-    type: sa-bench
-    isl: 10240
-    osl: 16384
-    concurrencies: [1, 4, 8, 16, 32]
-    req_rate: inf
-    num_prompts_mult: 2
-    num_warmup_mult: 2
-    random_range_ratio: 1.0
-    use_chat_template: false
+    type: custom
+    container_image: aiperf-0.12.0
+    command: bash /llmb-common/aiperf.sh
+    env:
+      AIPERF_MODEL_ID: "nemotron-3-ultra"
+      CONCURRENCIES: "1 4 8 16 32"
+      SYN_ISL: "10240"
+      SYN_OSL: "16384"
+      SYN_SEED: "42"
+      NUM_DATASET_ENTRIES: "2560"
+      REQUEST_COUNT_MULTIPLIER: "2"
+      WARMUP_REQUEST_MULTIPLIER: "2"
+      AIPERF_CHAT_TEMPLATE_KWARGS: '{"enable_thinking":true}'
 
+
+  observability:
+    tachometer:
+      enabled: false
+  services:
+  - name: otel-collector
+    type: otel-collector
+    enabled: false
 override_validated: {}

@@ -9,11 +9,10 @@ contract is the group name, the :class:`Capability` shape, and each
 capability's documented ``invoke`` signature. See the README "Capability
 registry" section.
 
-``Capability`` and the two capability names below come from the
+``Capability`` and the two capability names below come from the bundled
 ``llmb-capabilities`` contract package rather than being defined/duplicated
-locally, so every producer and consumer shares one definition of the
-entry-point group name, the ``Capability`` shape, and each capability's
-supported ``version`` ceiling.
+locally, so every producer and consumer shares one definition of the entry-point group name,
+the ``Capability`` shape, and each capability's supported ``version`` ceiling.
 """
 
 from __future__ import annotations

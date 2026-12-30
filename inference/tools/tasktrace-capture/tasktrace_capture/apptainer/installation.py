@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import os
 import platform
@@ -17,12 +16,17 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import urllib.error
-import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
+
+from tasktrace_capture.runtimes._shared import (
+    download,
+    node_tmp_dir,
+    sha256_file,
+    user_cache_dir,
+)
 
 MANAGED_APPTAINER_VERSION = "1.5.2"
 MANAGED_APPTAINER_RELEASE = f"{MANAGED_APPTAINER_VERSION}-upstream.1"
@@ -83,9 +87,8 @@ def managed_install_root(architecture: str | None = None) -> Path:
 
     selected = _architecture(architecture)
     suffix = selected[0] if selected is not None else "unsupported"
-    node_tmp = os.environ.get("SLURM_TMPDIR") or tempfile.gettempdir()
     return (
-        Path(node_tmp)
+        Path(node_tmp_dir())
         / f"tasktrace-capture-apptainer-{os.getuid()}"
         / f"apptainer-{MANAGED_APPTAINER_RELEASE}-{suffix}"
     )
@@ -93,12 +96,9 @@ def managed_install_root(architecture: str | None = None) -> Path:
 
 def managed_cache_root() -> Path:
     """Return the persistent cache used to avoid rebuilding each allocation."""
-    configured = os.environ.get("TASKTRACE_CAPTURE_APPTAINER_CACHE_DIR")
-    if configured:
-        return Path(configured).expanduser()
-    xdg_cache = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
-    return base / "tasktrace-capture" / "apptainer" / MANAGED_APPTAINER_RELEASE
+    return user_cache_dir(
+        "TASKTRACE_CAPTURE_APPTAINER_CACHE_DIR", "tasktrace-capture", "apptainer", MANAGED_APPTAINER_RELEASE
+    )
 
 
 def _marker_path(install_root: Path) -> Path:
@@ -203,57 +203,22 @@ def inspect_apptainer_installation() -> ApptainerInstallation:
     )
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _download(
-    url: str,
-    destination: Path,
-    *,
-    expected_sha256: str | None = None,
-) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        request = urllib.request.Request(url, headers={"User-Agent": "tasktrace-capture"})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            with temporary.open("wb") as output:
-                shutil.copyfileobj(response, output, length=1024 * 1024)
-                output.flush()
-                os.fsync(output.fileno())
-        temporary.chmod(0o700)
-        if expected_sha256 is not None and _sha256(temporary) != expected_sha256:
-            raise RuntimeError(f"downloaded file failed SHA-256 verification: {url}")
-        os.replace(temporary, destination)
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"download failed ({exc.code}) for {url}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"download failed for {url}: {exc.reason}") from exc
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def _verified_installer(cache_root: Path) -> Path:
     configured = os.environ.get("TASKTRACE_CAPTURE_APPTAINER_INSTALLER")
     if configured:
         source = Path(configured).expanduser()
         if not source.is_file():
             raise RuntimeError(f"Apptainer installer does not exist: {source}")
-        if _sha256(source) != UPSTREAM_INSTALLER_SHA256:
+        if sha256_file(source) != UPSTREAM_INSTALLER_SHA256:
             raise RuntimeError(f"Apptainer installer SHA-256 mismatch for {source}")
         return source.resolve()
 
     installer = cache_root / f"install-unprivileged-{MANAGED_APPTAINER_VERSION}.sh"
-    if installer.is_file() and _sha256(installer) == UPSTREAM_INSTALLER_SHA256:
+    if installer.is_file() and sha256_file(installer) == UPSTREAM_INSTALLER_SHA256:
         return installer
     installer.unlink(missing_ok=True)
     url = os.environ.get("TASKTRACE_CAPTURE_APPTAINER_INSTALLER_URL", UPSTREAM_INSTALLER_URL)
-    _download(url, installer, expected_sha256=UPSTREAM_INSTALLER_SHA256)
+    download(url, installer, expected_sha256=UPSTREAM_INSTALLER_SHA256)
     return installer
 
 
@@ -527,7 +492,7 @@ def _create_archive(source: Path, destination: Path) -> BundleArtifact:
         with tarfile.open(temporary, "w:gz") as archive:
             archive.add(source, arcname=_ARCHIVE_ROOT, recursive=True)
         temporary.chmod(0o600)
-        digest = _sha256(temporary)
+        digest = sha256_file(temporary)
         os.replace(temporary, destination)
         return BundleArtifact(path=destination, sha256=digest)
     finally:
@@ -553,7 +518,7 @@ def _load_cached_bundle(archive: Path, architecture: str) -> BundleArtifact | No
     ):
         return None
     expected = metadata.get("archive_sha256")
-    if not isinstance(expected, str) or _sha256(archive) != expected:
+    if not isinstance(expected, str) or sha256_file(archive) != expected:
         return None
     return BundleArtifact(path=archive, sha256=expected)
 
@@ -592,8 +557,7 @@ def _build_cached_bundle(
 
         archive.unlink(missing_ok=True)
         _bundle_metadata_path(archive).unlink(missing_ok=True)
-        node_tmp = os.environ.get("SLURM_TMPDIR") or tempfile.gettempdir()
-        workspace = Path(tempfile.mkdtemp(prefix="tasktrace-capture-apptainer-build-", dir=node_tmp))
+        workspace = Path(tempfile.mkdtemp(prefix="tasktrace-capture-apptainer-build-", dir=node_tmp_dir()))
         try:
             installer = _verified_installer(cache_root)
             destination = workspace / _ARCHIVE_ROOT
@@ -636,7 +600,7 @@ def _source_archive(
         archive = Path(configured).expanduser()
         if not archive.is_file():
             raise RuntimeError(f"Apptainer bundle does not exist: {archive}")
-        digest = _sha256(archive)
+        digest = sha256_file(archive)
         expected = os.environ.get("TASKTRACE_CAPTURE_APPTAINER_BUNDLE_SHA256")
         if expected and digest != expected:
             raise RuntimeError(
@@ -651,7 +615,7 @@ def _extract_bundle(
     architecture: str,
     install_root: Path,
 ) -> None:
-    actual = _sha256(artifact.path)
+    actual = sha256_file(artifact.path)
     if actual != artifact.sha256:
         raise RuntimeError(
             f"Apptainer bundle SHA-256 mismatch for {artifact.path}: expected " f"{artifact.sha256}, got {actual}"

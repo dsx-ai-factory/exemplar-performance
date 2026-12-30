@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# ruff: noqa
+
+"""Offline regression tests for UNKNOWN workload identities and catalog collision rejection."""
+
+from __future__ import annotations
+
+import copy
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import benchmark_id as bid  # noqa: E402
+
+fails: list[str] = []
+
+
+def check(label: str, condition: bool, detail: str = "") -> None:
+    print(f"  {'PASS' if condition else 'FAIL'}  {label}" + (f"  [{detail}]" if detail else ""))
+    if not condition:
+        fails.append(label)
+
+
+BASE = {
+    "envelope": {
+        "name": "identity-fixture",
+        "model": "fixture",
+        "gpu_type": "B200",
+        "arch": "amd64",
+        "engine": "vllm",
+        "serving_mode": "aggregated",
+        "framework": "none",
+        "scenario": "llm-perf",
+        "distribution": "synthetic",
+        "mode": "synthetic",
+        "launcher": "aiperf",
+        "goal": "pareto",
+    },
+    "serving": {"tp": 1, "max_model_len": 1024, "extra_args": ["--flag-a"]},
+    "bench": {"synthetic": {"isl": 1024, "osl": 256, "seed": 42}, "sweep_concurrency": [1]},
+}
+
+unknown = copy.deepcopy(BASE)
+unknown.pop("bench")
+try:
+    bid.benchmark_identity(unknown)
+    unknown_refused = False
+    unknown_detail = "identity was produced"
+except bid.UnknownBenchmarkIdentity as exc:
+    unknown_refused = "dataset.sha256" in str(exc) and "synthetic" in str(exc) and "trace_sha256" in str(exc)
+    unknown_detail = str(exc)
+check("no dataset/synthetic/replay workload refuses an UNKNOWN benchmark_id", unknown_refused, unknown_detail)
+
+changed_synthetic = copy.deepcopy(BASE)
+changed_synthetic["bench"]["synthetic"]["osl"] = 512
+check(
+    "complete synthetic workload block participates in benchmark identity",
+    bid.benchmark_identity(changed_synthetic) != bid.benchmark_identity(BASE),
+)
+
+with tempfile.TemporaryDirectory() as td:
+    # A scratch checkout: the toolkit at inference/tools/llmb-k8s, its cases in inference/kubernetes/.
+    root = Path(td) / "inference" / "tools" / "llmb-k8s"
+    root.mkdir(parents=True)
+    (root / "README.md").write_text("<!-- MATRIX:START -->\n<!-- MATRIX:END -->\n")
+    for name, flag in (("first", "--flag-a"), ("second", "--flag-b")):
+        cell = Path(td) / "inference" / "kubernetes" / "llm-serving" / name
+        cell.mkdir(parents=True)
+        recipe = copy.deepcopy(BASE)
+        recipe["envelope"]["name"] = name
+        recipe["serving"]["extra_args"] = [flag]
+        (cell / "recipe.yaml").write_text(yaml.safe_dump(recipe, sort_keys=False))
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "build_catalog.py"), "--check", str(root)],
+        capture_output=True,
+        text=True,
+    )
+    check(
+        "matrix-check rejects same benchmark_id with different recipe content",
+        result.returncode == 1
+        and "BENCHMARK ID COLLISION" in result.stdout
+        and "llm-serving/first" in result.stdout
+        and "llm-serving/second" in result.stdout
+        and "different recipe content" in result.stdout,
+        (result.stdout + result.stderr).strip(),
+    )
+
+print("\nselftest_benchmark_identity: all checks passed" if not fails else "\nFAIL: " + ", ".join(fails))
+sys.exit(1 if fails else 0)

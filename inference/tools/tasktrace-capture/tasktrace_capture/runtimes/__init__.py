@@ -9,8 +9,9 @@ Each supported runtime is a Harbor environment plugin. This module centralizes:
 - Runtime-specific best-effort cleanup (orphaned-container sweep)
 
 Supported runtimes today: ``enroot`` (default), ``docker``, ``apptainer``,
-and ``opensandbox``. Future runtimes plug in by adding a branch here and a
-``*_env.py`` module. The rest of tasktrace-capture is runtime-agnostic.
+``opensandbox``, ``openshell``, and ``current``. Future runtimes plug in by
+adding a branch here and a ``*_env.py`` module. The rest of tasktrace-capture
+is runtime-agnostic.
 """
 
 from __future__ import annotations
@@ -26,8 +27,15 @@ from pathlib import Path
 
 _logger = logging.getLogger(__name__)
 
-SUPPORTED_RUNTIMES = ("enroot", "docker", "apptainer", "opensandbox", "current")
+SUPPORTED_RUNTIMES = ("enroot", "docker", "apptainer", "opensandbox", "openshell", "current")
 _MIN_APPTAINER_VERSION = (1, 4)
+
+OWNER_ENV = "_TASKTRACE_CAPTURE_OWNER"
+
+
+def new_invocation_owner() -> str:
+    """A fresh owner id for one tasktrace-capture invocation."""
+    return f"rt{os.urandom(6).hex()}"
 
 
 def _parse_apptainer_version(output: str) -> tuple[int, int, int] | None:
@@ -52,6 +60,8 @@ def runtime_import_path(name: str) -> str:
         return "tasktrace_capture.apptainer_env:ApptainerEnvironment"
     if name == "opensandbox":
         return "tasktrace_capture.opensandbox_env:OpenSandboxEnvironment"
+    if name == "openshell":
+        return "tasktrace_capture.openshell_env:OpenShellEnvironment"
     if name == "current":
         return "tasktrace_capture.current_env:CurrentEnvironment"
     raise ValueError(f"Unknown runtime: {name!r}. Supported: {', '.join(SUPPORTED_RUNTIMES)}.")
@@ -60,12 +70,16 @@ def runtime_import_path(name: str) -> str:
 def _current_container_checks() -> list[tuple[str, bool, str]]:
     """Preflight for --runtime current: this process must already be inside the task container."""
     from tasktrace_capture.current_env import (
-        CONTAINER_ENVIRON,
+        HIDE_PATHS_ENV,
         IMAGE_REF_ENV,
         WORKDIR_ENV,
         container_environment,
+        container_environment_source,
         current_workdir,
+        hide_paths,
+        isolation_problems,
         logs_root,
+        node_process_list_visible,
     )
 
     workdir = current_workdir()
@@ -100,12 +114,22 @@ def _current_container_checks() -> list[tuple[str, bool, str]]:
         readable = False
     checks.append(
         (
-            f"{CONTAINER_ENVIRON} readable",
+            f"{container_environment_source()} readable",
             readable,
             "Agent commands start from the container's own environment; run tasktrace-capture as the "
             "container's user or root",
         )
     )
+    shares, hidden = node_process_list_visible(), hide_paths()
+    if shares or hidden:
+        problems = isolation_problems([("task workdir", workdir), ("trial logs root", str(root))])
+        hiding = f" and {HIDE_PATHS_ENV}" if hidden else ""
+        label = (
+            f"PID namespace per exec{hiding} (this container shares the node's process list)"
+            if shares
+            else f"{HIDE_PATHS_ENV} applies here"
+        )
+        checks.append((label, not problems, "; ".join(problems)))
     return checks
 
 
@@ -191,7 +215,92 @@ def _docker_bridge_network_check() -> tuple[str, bool, str]:
     return (label, True, "")
 
 
-def runtime_preflight_checks(name: str) -> list[tuple[str, bool, str]]:
+def _openshell_checks(managed_requested: bool = False) -> list[tuple[str, bool, str]]:
+    """Preflight for --runtime openshell: host, CLI resolvable and runnable, gateway connected on the Docker driver."""
+    from tasktrace_capture.openshell import client, host, managed
+
+    is_managed = managed.active() is not None
+    if managed_requested and not is_managed:
+        return managed.requirement_checks()
+    checks = host.host_checks()
+    bin_env = client.OPENSHELL_BIN_ENV
+    explicit = os.environ.get(bin_env, "").strip()
+    binary = client.openshell_binary()
+    if is_managed:
+        label = f"openshell CLI (managed OpenShell {managed.MANAGED_OPENSHELL_VERSION})"
+        hint = f"Remove {managed.cache_root()} to download it again"
+    elif explicit:
+        label = f"openshell CLI ({bin_env}={explicit})"
+        hint = f"{bin_env} must name an executable OpenShell CLI; it never falls back to PATH"
+    else:
+        label = "openshell CLI on PATH" + (f" ({binary})" if binary else "")
+        hint = (
+            f"Install the OpenShell CLI ({client.DOCS_URL}) or set {bin_env} to its executable, "
+            "or use --runtime docker"
+        )
+    checks.append((label, binary is not None, hint))
+    if binary is None:
+        return checks
+
+    def _run(*args: str) -> tuple[int | None, str]:
+        result = client.run(binary, *args, timeout=15)
+        if result is None:
+            return None, ""
+        return result.returncode, f"{result.stdout or ''}\n{result.stderr or ''}".strip()
+
+    rc, version_text = _run("--version")
+    cli_version = client.parse_version(version_text) if rc == 0 else None
+    checks.append(
+        (
+            "openshell CLI runs" + (f" ({version_text.splitlines()[0]})" if rc == 0 and version_text else ""),
+            rc == 0,
+            f"Run `{binary} --version` and fix or reinstall the OpenShell CLI",
+        )
+    )
+    if rc != 0:
+        return checks
+
+    rc, status_text = _run("status")
+    connected, gateway_version = client.parse_status(status_text) if rc == 0 else (False, None)
+    detail = " ".join(status_text.split())[:200]
+    checks.append(
+        (
+            "openshell gateway reachable (`openshell status`)",
+            connected,
+            "Install and start a local gateway with OpenShell's install script, or register and select an "
+            "existing one (`openshell gateway add <endpoint> --local --name <name>`, "
+            "`openshell gateway select <name>`), then confirm `openshell status` prints `Status: Connected`. "
+            "The Docker driver needs Linux >= 6.2 with Landlock ABI >= 3 and Docker Engine >= 28. "
+            f"Setup: {client.DOCS_URL}" + (f"\n      OpenShell said: {detail}" if detail else ""),
+        )
+    )
+    if not connected:
+        return checks
+    checks.append(
+        (
+            f"openshell versions (CLI {cli_version or 'unknown'}, gateway {gateway_version or 'unknown'})",
+            True,
+            "",
+        )
+    )
+    info = client.run(binary, "gateway", "info", "-o", "json", timeout=15)
+    drivers = client.parse_compute_drivers(info.stdout) if info is not None and info.returncode == 0 else None
+    if drivers is None:
+        checks.append(("openshell compute driver (unknown; Docker required)", True, ""))
+    else:
+        checks.append(
+            (
+                f"openshell gateway uses the Docker compute driver ({', '.join(drivers)})",
+                "docker" in drivers,
+                "Without a configured driver the gateway picks Kubernetes or Podman before Docker. Add "
+                "`OPENSHELL_COMPUTE_DRIVER=docker` to ~/.config/openshell/gateway.env, run "
+                "`systemctl --user restart openshell-gateway`, and confirm `openshell gateway info` lists docker",
+            )
+        )
+    return checks
+
+
+def runtime_preflight_checks(name: str, openshell_managed: bool = False) -> list[tuple[str, bool, str]]:
     """Return list of (label, passed, remediation_hint) for the runtime.
 
     cli._check consumes this shape. Does not raise; failed checks become
@@ -437,12 +546,14 @@ def runtime_preflight_checks(name: str) -> list[tuple[str, bool, str]]:
                 "Set OPENSANDBOX_API_KEY to the service API key.",
             ),
         ]
+    if name == "openshell":
+        return [*_openshell_checks(openshell_managed), _claude_code_cache_check()]
     if name == "current":
         return [*_current_container_checks(), _claude_code_cache_check()]
     raise ValueError(f"Unknown runtime: {name!r}. Supported: {', '.join(SUPPORTED_RUNTIMES)}.")
 
 
-def runtime_cleanup(name: str, docker_owner: str | None = None) -> None:
+def runtime_cleanup(name: str, owner: str | None = None) -> None:
     """Best-effort sweep of leftover tasktrace-capture containers.
 
     Never raises. Called from the SIGINT handler and between concurrency
@@ -452,6 +563,8 @@ def runtime_cleanup(name: str, docker_owner: str | None = None) -> None:
     enroot-specific teardown).
 
     docker path removes only Compose projects owned by this invocation.
+
+    openshell path deletes only sandboxes labelled with this invocation's owner.
 
     apptainer path stops only named instances with TaskTrace Capture's private
     ``tasktrace-capture-hb-`` prefix, then removes inactive per-trial local state.
@@ -473,7 +586,7 @@ def runtime_cleanup(name: str, docker_owner: str | None = None) -> None:
             _logger.warning("enroot cleanup raised: %s", exc)
         return
     if name == "docker":
-        if not docker_owner:
+        if not owner:
             return
         try:
             r = subprocess.run(
@@ -490,7 +603,7 @@ def runtime_cleanup(name: str, docker_owner: str | None = None) -> None:
                 text=True,
                 timeout=10,
             )
-            prefix = f"{docker_owner}--"
+            prefix = f"{owner}--"
             ids = [
                 line.split()[0]
                 for line in r.stdout.splitlines()
@@ -591,5 +704,15 @@ def runtime_cleanup(name: str, docker_owner: str | None = None) -> None:
     if name == "opensandbox":
         # Per-trial cleanup is performed by OpenSandboxEnvironment.stop().
         # The remote TTL remains the crash/signal safety net.
+        return
+    if name == "openshell":
+        if not owner:
+            return
+        from tasktrace_capture.openshell.client import delete_owner_sandboxes
+
+        try:
+            delete_owner_sandboxes(owner)
+        except Exception as exc:
+            _logger.warning("openshell cleanup raised: %s", exc)
         return
     raise ValueError(f"Unknown runtime: {name!r}. Supported: {', '.join(SUPPORTED_RUNTIMES)}.")

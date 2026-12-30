@@ -9,9 +9,13 @@
 //! `atif_replay`.
 
 use crate::atif_replay::{
-    read_trajectory, validate_supported_actions, AtifTrajectory, PACING_MODES,
+    normalized_pacing, read_trajectory, select_step_range, validate_supported_actions,
+    AtifTrajectory, ReplayError, PACING_CHOICES,
 };
+use crate::checkpoint::{CheckpointArgs, Setup};
 use crate::network_policy::{resolve_cli_network_policy, NetworkPolicy};
+use crate::openshell_runtime::host_controller_identity;
+use crate::step_range::StepRange;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -21,6 +25,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -65,6 +70,12 @@ impl From<serde_json::Error> for AtifProfileError {
     }
 }
 
+impl From<ReplayError> for AtifProfileError {
+    fn from(error: ReplayError) -> Self {
+        Self(error.to_string())
+    }
+}
+
 /// Full public ATIF-profile request.
 ///
 /// Options unsupported by a selected runtime are retained and validated here
@@ -80,6 +91,8 @@ pub struct AtifProfileConfig {
     pub allocated_cpus: Option<f64>,
     pub pacing: String,
     pub timeout_sec: Option<f64>,
+    pub step_range: StepRange,
+    pub checkpoint: CheckpointArgs,
     pub capture_action_outputs: bool,
     pub prepare_command: Option<String>,
     pub verification_command: Option<String>,
@@ -99,6 +112,7 @@ pub struct AtifProfileConfig {
     pub proc_stat_baseline_sec: f64,
     pub memory_profile: bool,
     pub memory_sample_interval_sec: f64,
+    pub agentscry: Option<crate::process_accounting::AgentScryConfig>,
     pub memory_limit_bytes: Option<u64>,
     pub memory_swap_total_limit_bytes: Option<u64>,
     pub hardware_perf_binary: String,
@@ -122,45 +136,54 @@ pub struct AtifProfileConfig {
     pub patch_roots: Vec<String>,
     pub docker: String,
     pub enroot: String,
+    pub openshell: String,
+    /// Run a private gateway for this profile instead of using `openshell`'s own.
+    pub openshell_managed: bool,
     pub runtime: String,
     pub current_container_exclusive: bool,
     pub run_wave_start_gate: bool,
+    pub pause_on_launch: Option<String>,
 }
 
 impl AtifProfileConfig {
-    fn native_slice_error(&self) -> Option<String> {
+    /// Docker-only profiler, verification, and proxy options the other runtimes reject.
+    fn requests_docker_profilers(&self) -> bool {
+        self.coordinated_baseline
+            || !self.profile_sets.is_empty()
+            || self.scheduler_concurrency
+            || self.scheduler_backend != "bcc"
+            || self.scheduler_bcc_buffer_pages.is_some()
+            || self.scheduler_perf_binary != "perf"
+            || self.scheduler_perf_mmap_pages.is_some()
+            || self.scheduler_attach_timeout_sec != 20.0
+            || self.scheduler_cpu_tolerance_fraction != 0.02
+            || self.scheduler_cpu_tolerance_sec != 0.005
+            || self.proc_stat_comparison
+            || self.proc_stat_interval_sec != 0.5
+            || self.proc_stat_baseline_sec != 5.0
+            || self.memory_profile
+            || self.memory_sample_interval_sec != 0.1
+            || self.memory_limit_bytes.is_some()
+            || self.memory_swap_total_limit_bytes.is_some()
+            || self.hardware_perf_binary != "perf"
+            || self.hardware_perf_events
+                != crate::hardware_perf::PORTABLE_HARDWARE_EVENTS
+                    .iter()
+                    .map(|event| (*event).to_owned())
+                    .collect::<Vec<_>>()
+            || self.hardware_perf_attach_timeout_sec != 20.0
+            || self.hardware_perf_minimum_running_ratio != 0.95
+            || self.verification_command.is_some()
+            || self.network_policy_proxy_image != DEFAULT_PROXY_IMAGE
+            || self.network_policy_external_network != "bridge"
+    }
+
+    pub(crate) fn native_slice_error(&self) -> Option<String> {
         if self.runtime == "current" {
             let unsupported = self.controller_runtime != "image"
                 || self.hide_prepared_python3
-                || self.scheduler_concurrency
-                || self.scheduler_backend != "bcc"
-                || self.scheduler_bcc_buffer_pages.is_some()
-                || self.scheduler_perf_binary != "perf"
-                || self.scheduler_perf_mmap_pages.is_some()
-                || self.scheduler_attach_timeout_sec != 20.0
-                || self.scheduler_cpu_tolerance_fraction != 0.02
-                || self.scheduler_cpu_tolerance_sec != 0.005
-                || self.proc_stat_comparison
-                || self.proc_stat_interval_sec != 0.5
-                || self.proc_stat_baseline_sec != 5.0
-                || self.memory_profile
-                || self.memory_sample_interval_sec != 0.1
-                || self.memory_limit_bytes.is_some()
-                || self.memory_swap_total_limit_bytes.is_some()
-                || self.hardware_perf_binary != "perf"
-                || self.hardware_perf_events
-                    != crate::hardware_perf::PORTABLE_HARDWARE_EVENTS
-                        .iter()
-                        .map(|event| (*event).to_owned())
-                        .collect::<Vec<_>>()
-                || self.hardware_perf_attach_timeout_sec != 20.0
-                || self.hardware_perf_minimum_running_ratio != 0.95
-                || self.coordinated_baseline
-                || !self.profile_sets.is_empty()
-                || self.verification_command.is_some()
+                || self.requests_docker_profilers()
                 || self.network_policy_was_explicit
-                || self.network_policy_proxy_image != DEFAULT_PROXY_IMAGE
-                || self.network_policy_external_network != "bridge"
                 || self.docker != "docker"
                 || self.enroot != "enroot";
             return unsupported.then(|| {
@@ -177,40 +200,13 @@ impl AtifProfileConfig {
             }
             let unsupported = self.cpu_limit.is_some()
                 || self.strace_mode != "none"
-                || self.coordinated_baseline
-                || !self.profile_sets.is_empty()
-                || self.scheduler_concurrency
-                || self.scheduler_backend != "bcc"
-                || self.scheduler_bcc_buffer_pages.is_some()
-                || self.scheduler_perf_binary != "perf"
-                || self.scheduler_perf_mmap_pages.is_some()
-                || self.scheduler_attach_timeout_sec != 20.0
-                || self.scheduler_cpu_tolerance_fraction != 0.02
-                || self.scheduler_cpu_tolerance_sec != 0.005
-                || self.proc_stat_comparison
-                || self.proc_stat_interval_sec != 0.5
-                || self.proc_stat_baseline_sec != 5.0
-                || self.memory_profile
-                || self.memory_sample_interval_sec != 0.1
-                || self.memory_limit_bytes.is_some()
-                || self.memory_swap_total_limit_bytes.is_some()
-                || self.hardware_perf_binary != "perf"
-                || self.hardware_perf_events
-                    != crate::hardware_perf::PORTABLE_HARDWARE_EVENTS
-                        .iter()
-                        .map(|event| (*event).to_owned())
-                        .collect::<Vec<_>>()
-                || self.hardware_perf_attach_timeout_sec != 20.0
-                || self.hardware_perf_minimum_running_ratio != 0.95
-                || self.verification_command.is_some()
+                || self.requests_docker_profilers()
                 || self
                     .legacy_network
                     .as_deref()
                     .is_some_and(|network| network != "none")
                 || self.network_policy.effective_mode()
                     == crate::network_policy::NetworkMode::Allowlist
-                || self.network_policy_proxy_image != DEFAULT_PROXY_IMAGE
-                || self.network_policy_external_network != "bridge"
                 || self.docker != "docker"
                 || self.current_container_exclusive;
             return unsupported.then(|| {
@@ -218,9 +214,18 @@ impl AtifProfileConfig {
                     .to_owned()
             });
         }
+        if self.runtime == "openshell" {
+            let unsupported = self.strace_mode != "none"
+                || self.requests_docker_profilers()
+                || self.enroot != "enroot";
+            return unsupported.then(|| {
+                "native OpenShell ATIF profiling measures task-cgroup CPU only; Docker resource profilers, memory limits, strace, verification, and unrelated runtime overrides are unsupported"
+                    .to_owned()
+            });
+        }
         if self.runtime != "docker" {
             return Some(format!(
-                "native profile atif requires --runtime docker, enroot, or current; {:?} is unsupported",
+                "native profile atif requires --runtime docker, enroot, current, or openshell; {:?} is unsupported",
                 self.runtime
             ));
         }
@@ -263,6 +268,8 @@ struct ParsedArguments {
     allocated_cpus: Option<f64>,
     pacing: String,
     timeout_sec: Option<f64>,
+    step_range: StepRange,
+    checkpoint: CheckpointArgs,
     capture_action_outputs: bool,
     prepare_command: Option<String>,
     verification_command: Option<String>,
@@ -283,6 +290,7 @@ struct ParsedArguments {
     proc_stat_baseline_sec: f64,
     memory_profile: bool,
     memory_sample_interval_sec: f64,
+    agentscry: crate::process_accounting::AgentScryArguments,
     memory_limit_bytes: Option<i64>,
     memory_swap_total_limit_bytes: Option<i64>,
     hardware_perf_binary: String,
@@ -303,9 +311,12 @@ struct ParsedArguments {
     patch_roots: Vec<String>,
     docker: String,
     enroot: String,
+    openshell: String,
+    openshell_gateway: Option<String>,
     runtime: String,
     current_container_exclusive: bool,
     run_wave_start_gate: bool,
+    pause_on_launch: Option<String>,
 }
 
 impl ParsedArguments {
@@ -332,6 +343,7 @@ impl ParsedArguments {
             network_policy_external_network: "bridge".to_owned(),
             docker: "docker".to_owned(),
             enroot: "enroot".to_owned(),
+            openshell: "openshell".to_owned(),
             runtime: "docker".to_owned(),
             ..Self::default()
         }
@@ -449,6 +461,11 @@ pub fn parse_arguments(
                 let value = take()?;
                 parsed.timeout_sec = Some(parse_number(&value, option)?);
             }
+            "--from-step" | "--through-step" => parsed
+                .step_range
+                .set(option, &take()?)
+                .map_err(AtifProfileError::new)?,
+            "--checkpoint" | "--save-checkpoint" => parsed.checkpoint.set(option, take()?),
             "--capture-action-outputs" => {
                 flag(attached)?;
                 parsed.capture_action_outputs = true;
@@ -550,6 +567,11 @@ pub fn parse_arguments(
             "--patch-root" => parsed.patch_roots.push(take()?),
             "--docker" => parsed.docker = take()?,
             "--enroot" => parsed.enroot = take()?,
+            "--openshell" => parsed.openshell = take()?,
+            "--agentscry-dir" => parsed.agentscry.dir = Some(take()?),
+            "--agentscry-image" => parsed.agentscry.image = Some(take()?),
+            "--agentscry-python" => parsed.agentscry.python = Some(take()?),
+            "--openshell-gateway" => parsed.openshell_gateway = Some(take()?),
             "--current-container-exclusive" => {
                 flag(attached)?;
                 parsed.current_container_exclusive = true;
@@ -558,6 +580,7 @@ pub fn parse_arguments(
                 flag(attached)?;
                 parsed.run_wave_start_gate = true;
             }
+            "--pause-on-launch" => parsed.pause_on_launch = Some(take()?),
             _ => {
                 return Err(AtifProfileError::new(format!(
                     "unrecognized arguments: {raw}"
@@ -576,18 +599,21 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
     let output_dir = parsed.output_dir.ok_or_else(|| {
         AtifProfileError::new("the following arguments are required: --output-dir")
     })?;
-    if !matches!(parsed.runtime.as_str(), "docker" | "enroot" | "current") {
+    if !matches!(
+        parsed.runtime.as_str(),
+        "docker" | "enroot" | "current" | "openshell"
+    ) {
         return Err(AtifProfileError::new(format!(
-            "invalid choice for --runtime: {:?} (choose from 'docker', 'enroot', 'current')",
+            "invalid choice for --runtime: {:?} (choose from 'docker', 'enroot', 'current', 'openshell')",
             parsed.runtime
         )));
     }
     if parsed.runtime == "current" && !parsed.controller_runtime_was_explicit {
         parsed.controller_runtime = "image".to_owned();
     }
-    if parsed.runtime != "current" && parsed.image.is_none() {
+    if parsed.runtime != "current" && parsed.image.is_none() && !parsed.checkpoint.resumes() {
         return Err(AtifProfileError::new(
-            "--image is required for Docker and Enroot runtimes",
+            "--image is required for Docker, Enroot, and OpenShell runtimes",
         ));
     }
     if parsed.runtime == "current" && parsed.image.is_some() {
@@ -608,13 +634,18 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
             "--run-wave-start-gate requires --runtime enroot",
         ));
     }
-    parsed.pacing = crate::pacing::canonical(&parsed.pacing).to_owned();
-    if !PACING_MODES.contains(&parsed.pacing.as_str()) {
-        return Err(AtifProfileError::new(format!(
-            "invalid choice for --pacing: {:?}",
-            parsed.pacing
-        )));
+    if parsed.pause_on_launch.is_some() && parsed.runtime != "docker" {
+        return Err(AtifProfileError::new(
+            "--pause-on-launch requires --runtime docker",
+        ));
     }
+    parsed.pacing = normalized_pacing(&parsed.pacing).ok_or_else(|| {
+        AtifProfileError::new(format!(
+            "invalid choice for --pacing: {:?} (choose from {PACING_CHOICES}){}",
+            parsed.pacing,
+            crate::pacing::former_name_note(&parsed.pacing)
+        ))
+    })?;
     if !matches!(
         parsed.controller_runtime.as_str(),
         "image" | "host-mount" | "rust-host-mount"
@@ -900,6 +931,22 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
             "--cpu-limit is Docker-only; use Slurm/taskset CPU allocation for enroot",
         ));
     }
+    if parsed.runtime == "openshell" && cpu_limit.is_some() {
+        return Err(AtifProfileError::new(
+            "--cpu-limit is not supported by --runtime openshell; use --cpuset-cpus",
+        ));
+    }
+    let agentscry = parsed.agentscry.finish().map_err(AtifProfileError::new)?;
+    if agentscry.is_some() && parsed.runtime != "docker" {
+        return Err(AtifProfileError::new(
+            "--agentscry-dir requires --runtime docker",
+        ));
+    }
+    if parsed.runtime == "openshell" && parsed.hide_prepared_python3 {
+        return Err(AtifProfileError::new(
+            "--hide-prepared-python3 is not supported by --runtime openshell: replays run as UID 1000, which cannot remove python3",
+        ));
+    }
     let explicit_network = parsed.network_policy_mode.is_some()
         || !parsed.allowed_hosts.is_empty()
         || parsed.legacy_network.is_some();
@@ -910,6 +957,45 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
     )
     .map_err(|error| AtifProfileError::new(error.to_string()))?
     .unwrap_or_default();
+    let openshell_managed = crate::openshell_managed::parse_gateway_mode(
+        &parsed.runtime,
+        parsed.openshell_gateway.as_deref(),
+        &parsed.openshell,
+        network_policy.effective_mode(),
+    )
+    .map_err(AtifProfileError::new)?;
+    let patch_roots = if parsed.patch_roots.is_empty() {
+        vec!["/tmp".to_owned()]
+    } else {
+        parsed.patch_roots
+    };
+    let checkpoint = parsed
+        .checkpoint
+        .validate(
+            || {
+                Setup::new(
+                    "atif",
+                    &trajectory,
+                    &parsed.runtime,
+                    &parsed.pacing,
+                    &parsed.workdir,
+                    &parsed.shell,
+                    &patch_roots,
+                    &parsed.environment,
+                )
+            },
+            &mut parsed.image,
+            &mut parsed.step_range,
+            [
+                (parsed.prepare_command.is_some(), "--prepare-command"),
+                (parsed.hide_prepared_python3, "--hide-prepared-python3"),
+            ]
+            .into_iter()
+            .find_map(|(given, option)| given.then_some(option)),
+            parsed.verification_command.as_deref(),
+            network_policy.effective_mode() == crate::network_policy::NetworkMode::Allowlist,
+        )
+        .map_err(AtifProfileError::new)?;
     for assignment in &parsed.environment {
         let name = assignment.split('=').next().unwrap_or("");
         if name.is_empty() {
@@ -918,11 +1004,6 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
             )));
         }
     }
-    let patch_roots = if parsed.patch_roots.is_empty() {
-        vec!["/tmp".to_owned()]
-    } else {
-        parsed.patch_roots
-    };
     Ok(AtifProfileConfig {
         trajectory,
         image: parsed.image,
@@ -933,6 +1014,11 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
         allocated_cpus,
         pacing: parsed.pacing,
         timeout_sec,
+        step_range: parsed
+            .step_range
+            .validate()
+            .map_err(AtifProfileError::new)?,
+        checkpoint,
         capture_action_outputs: parsed.capture_action_outputs,
         prepare_command: parsed.prepare_command,
         verification_command: parsed.verification_command,
@@ -952,6 +1038,7 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
         proc_stat_baseline_sec: parsed.proc_stat_baseline_sec,
         memory_profile: parsed.memory_profile,
         memory_sample_interval_sec: parsed.memory_sample_interval_sec,
+        agentscry,
         memory_limit_bytes,
         memory_swap_total_limit_bytes,
         hardware_perf_binary: parsed.hardware_perf_binary,
@@ -979,9 +1066,12 @@ fn validate_arguments(mut parsed: ParsedArguments) -> Result<AtifProfileConfig, 
         patch_roots,
         docker: parsed.docker,
         enroot: parsed.enroot,
+        openshell: parsed.openshell,
+        openshell_managed,
         runtime: parsed.runtime,
         current_container_exclusive: parsed.current_container_exclusive,
         run_wave_start_gate: parsed.run_wave_start_gate,
+        pause_on_launch: parsed.pause_on_launch,
     })
 }
 
@@ -1101,6 +1191,7 @@ pub fn container_profile_config(
     profile.proc_stat_interval_sec = config.proc_stat_interval_sec;
     profile.proc_stat_baseline_sec = config.proc_stat_baseline_sec;
     profile.memory_profile = config.memory_profile;
+    profile.agentscry = config.agentscry.clone();
     profile.memory_sample_interval_sec = config.memory_sample_interval_sec;
     profile.hardware_perf_binary = config.hardware_perf_binary.clone();
     profile.hardware_perf_events = config.hardware_perf_events.clone();
@@ -1133,12 +1224,19 @@ pub fn container_profile_config(
     profile.network_policy_external_network = config.network_policy_external_network.clone();
     profile.runtime = config.runtime.clone();
     profile.run_wave_start_gate = config.run_wave_start_gate;
+    profile.pause_on_launch = config.pause_on_launch.clone();
     profile.docker = config.docker.clone();
     profile.enroot = config.enroot.clone();
+    profile.openshell = config.openshell.clone();
+    profile.openshell_managed = config.openshell_managed;
+    if config.runtime == "openshell" {
+        profile.openshell_read_write = config.patch_roots.clone();
+    }
     profile.attach_timeout = Duration::from_secs_f64(config.scheduler_attach_timeout_sec);
     profile.workload_identity = Some(plan.workload_identity.clone());
     profile.source_identity = Some(plan.source_identity.clone());
     profile.expected_outcome = Some(plan.expected_outcome.clone());
+    profile.checkpoint_label = config.checkpoint.image_label();
     profile
 }
 
@@ -1149,23 +1247,40 @@ pub fn build_container_plan(
     build_container_plan_with_controller(config, controller)
 }
 
-fn current_replay_command(
+/// Read the trajectory and check that the profile can replay it, returning
+/// the indexes of the actions in the step range.
+fn load_trajectory(
     config: &AtifProfileConfig,
-    controller: &RustControllerRuntime,
-) -> Result<String, AtifProfileError> {
-    let output_root = absolute(&config.output_dir)?;
+) -> Result<(AtifTrajectory, Range<usize>), AtifProfileError> {
+    let trajectory = read_trajectory(&config.trajectory)?;
+    validate_supported_actions(&trajectory)?;
+    let selected = select_step_range(&trajectory, config.step_range)?;
+    Ok((trajectory, selected))
+}
+
+/// The steps replayed before the range, when one of them has a tool call to
+/// replay and no checkpoint already holds their result.
+fn replayed_prefix(config: &AtifProfileConfig, trajectory: &AtifTrajectory) -> Option<StepRange> {
+    config.step_range.prefix(|prefix| {
+        !config.checkpoint.resumes() && select_step_range(trajectory, prefix).is_ok()
+    })
+}
+
+fn replay_arguments(
+    config: &AtifProfileConfig,
+    executable: String,
+    trajectory: String,
+    directory: &str,
+    range: StepRange,
+    continues_prefix: bool,
+) -> Vec<String> {
     let mut command = vec![
-        controller.executable.to_string_lossy().into_owned(),
+        executable,
         "replay".to_owned(),
         "atif".to_owned(),
-        fs::canonicalize(&config.trajectory)?
-            .to_string_lossy()
-            .into_owned(),
+        trajectory,
         "--output".to_owned(),
-        output_root
-            .join("replay/replay_report.json")
-            .to_string_lossy()
-            .into_owned(),
+        format!("{directory}/replay_report.json"),
         "--cwd".to_owned(),
         config.workdir.clone(),
         "--pacing".to_owned(),
@@ -1174,10 +1289,7 @@ fn current_replay_command(
     if config.capture_action_outputs {
         command.extend([
             "--action-output-dir".to_owned(),
-            output_root
-                .join("replay/action_outputs")
-                .to_string_lossy()
-                .into_owned(),
+            format!("{directory}/action_outputs"),
         ]);
     }
     if let Some(timeout) = config.timeout_sec {
@@ -1186,11 +1298,25 @@ fn current_replay_command(
     for root in &config.patch_roots {
         command.extend(["--patch-root".to_owned(), root.clone()]);
     }
-    Ok(shell_join(&command))
+    if continues_prefix {
+        command.extend([
+            "--claude-shell-from".to_owned(),
+            format!("{directory}/prefix/replay_report.json"),
+        ]);
+    }
+    command.extend(range.arguments());
+    command
+}
+
+/// Whether the measured replay continues from steps already replayed, by a
+/// prefix replay or by the run that saved the checkpoint it resumes.
+fn continues_prefix(config: &AtifProfileConfig, trajectory: &AtifTrajectory) -> bool {
+    config.checkpoint.resumes() || replayed_prefix(config, trajectory).is_some()
 }
 
 fn current_profile_config(
     config: &AtifProfileConfig,
+    trajectory: &AtifTrajectory,
     controller: &RustControllerRuntime,
 ) -> Result<crate::current_profile::CurrentProfileConfig, AtifProfileError> {
     let invocation_cwd = env::current_dir()?;
@@ -1202,9 +1328,29 @@ fn current_profile_config(
         &invocation_cwd,
     )
     .map_err(|error| AtifProfileError::new(error.to_string()))?;
+    let trajectory_path = fs::canonicalize(&config.trajectory)?;
+    let replay_dir = absolute(&config.output_dir)?.join("replay");
+    let replay = |directory: &Path, range, continues| {
+        shell_join(&replay_arguments(
+            config,
+            controller.executable.to_string_lossy().into_owned(),
+            trajectory_path.to_string_lossy().into_owned(),
+            &directory.to_string_lossy(),
+            range,
+            continues,
+        ))
+    };
     Ok(crate::current_profile::CurrentProfileConfig {
-        command: current_replay_command(config, controller)?,
-        prepare_command: config.prepare_command.clone(),
+        command: replay(
+            &replay_dir,
+            config.step_range,
+            continues_prefix(config, trajectory),
+        ),
+        prepare_command: StepRange::prepare_command(
+            replayed_prefix(config, trajectory),
+            Vec::from_iter(config.prepare_command.clone()),
+            |prefix| replay(&replay_dir.join("prefix"), prefix, false),
+        ),
         output_dir: absolute(&config.output_dir)?.join("container_profile"),
         workdir: PathBuf::from(&config.workdir),
         shell: config.shell.clone(),
@@ -1215,6 +1361,8 @@ fn current_profile_config(
         allocated_cpus: config.allocated_cpus,
         exclusive: config.current_container_exclusive,
         adopt_orphans: false,
+        pid_namespace: crate::current_profile::PidNamespaceRequest::Container,
+        hide_paths: Vec::new(),
     })
 }
 
@@ -1225,10 +1373,7 @@ fn build_container_plan_with_controller(
     if let Some(error) = config.native_slice_error() {
         return Err(AtifProfileError::new(error));
     }
-    let trajectory = read_trajectory(&config.trajectory)
-        .map_err(|error| AtifProfileError::new(error.to_string()))?;
-    validate_supported_actions(&trajectory)
-        .map_err(|error| AtifProfileError::new(error.to_string()))?;
+    let (trajectory, selected) = load_trajectory(config)?;
     let trajectory_parent = config
         .trajectory
         .canonicalize()
@@ -1247,36 +1392,26 @@ fn build_container_plan_with_controller(
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| AtifProfileError::new("ATIF trajectory name must be valid UTF-8"))?;
-    let replay_report = format!("{REPLAY_MOUNT}/replay_report.json");
-    let mut command = vec![
-        RUST_CONTROLLER_EXECUTABLE.to_owned(),
-        "replay".to_owned(),
-        "atif".to_owned(),
-        format!("{TRAJECTORY_MOUNT}/{trajectory_name}"),
-        "--output".to_owned(),
-        replay_report,
-        "--cwd".to_owned(),
-        config.workdir.clone(),
-        "--pacing".to_owned(),
-        config.pacing.clone(),
-    ];
-    if config.capture_action_outputs {
-        command.extend([
-            "--action-output-dir".to_owned(),
-            format!("{REPLAY_MOUNT}/action_outputs"),
-        ]);
-    }
-    if let Some(timeout) = config.timeout_sec {
-        command.extend(["--timeout-sec".to_owned(), python_float(timeout)]);
-    }
-    for root in &config.patch_roots {
-        command.extend(["--patch-root".to_owned(), root.clone()]);
-    }
-    let command = format!(
-        "TASKTRACE_WORKLOAD_ENV_{digest_env}=\"${{{digest_env}-}}\" TASKTRACE_WORKLOAD_ENV_PRESENT_{digest_env}=\"${{{digest_env}+1}}\" {digest_env}={} TASKTRACE_CONTROLLER_ENV_VARS={digest_env} {}",
-        controller.sha256,
-        shell_join(&command),
-        digest_env = RUST_CONTROLLER_DIGEST_ENV,
+    let trajectory_argument = format!("{TRAJECTORY_MOUNT}/{trajectory_name}");
+    let with_controller_environment = |directory: &str, range, continues| {
+        format!(
+            "TASKTRACE_WORKLOAD_ENV_{digest_env}=\"${{{digest_env}-}}\" TASKTRACE_WORKLOAD_ENV_PRESENT_{digest_env}=\"${{{digest_env}+1}}\" {digest_env}={} TASKTRACE_CONTROLLER_ENV_VARS={digest_env} {}",
+            controller.sha256,
+            shell_join(&replay_arguments(
+                config,
+                RUST_CONTROLLER_EXECUTABLE.to_owned(),
+                trajectory_argument.clone(),
+                directory,
+                range,
+                continues,
+            )),
+            digest_env = RUST_CONTROLLER_DIGEST_ENV,
+        )
+    };
+    let command = with_controller_environment(
+        REPLAY_MOUNT,
+        config.step_range,
+        continues_prefix(config, &trajectory),
     );
     let mut prepare = Vec::new();
     if let Some(command) = &config.prepare_command {
@@ -1285,7 +1420,10 @@ fn build_container_plan_with_controller(
     if config.hide_prepared_python3 {
         prepare.push("rm -f /usr/bin/python3 /usr/local/bin/python3".to_owned());
     }
-    let prepare_command = (!prepare.is_empty()).then(|| prepare.join(" && "));
+    let prepare_command =
+        StepRange::prepare_command(replayed_prefix(config, &trajectory), prepare, |prefix| {
+            with_controller_environment(&format!("{REPLAY_MOUNT}/prefix"), prefix, false)
+        });
     let task_name = config
         .task_name
         .clone()
@@ -1298,11 +1436,19 @@ fn build_container_plan_with_controller(
         "rust_controller_binary_sha256": controller.sha256,
     });
     let replay_dir = config.output_dir.join("replay");
-    let mounts = vec![
+    let trajectory_mount = if config.runtime == "openshell" {
+        format!(
+            "type=bind,src={},dst={TRAJECTORY_MOUNT}/{trajectory_name},readonly",
+            fs::canonicalize(&config.trajectory)?.display()
+        )
+    } else {
         format!(
             "type=bind,src={},dst={TRAJECTORY_MOUNT},readonly",
             trajectory_parent.display()
-        ),
+        )
+    };
+    let mounts = vec![
+        trajectory_mount,
         format!(
             "type=bind,src={},dst={REPLAY_MOUNT}",
             absolute(&replay_dir)?.display()
@@ -1329,7 +1475,7 @@ fn build_container_plan_with_controller(
             source_identity,
             expected_outcome: json!({
                 "kind": "source-recorded-action-outcomes",
-                "action_count": trajectory.actions.len(),
+                "action_count": selected.len(),
             }),
             controller,
         },
@@ -1491,11 +1637,11 @@ pub fn compose_pipeline_report(
     );
     report.insert(
         "controller_identity".to_owned(),
-        json!({
-            "kind": "rust-host-mounted-binary",
-            "sha256": controller.sha256,
-            "container_path": RUST_CONTROLLER_EXECUTABLE,
-        }),
+        host_controller_identity(
+            &config.runtime,
+            &controller.sha256,
+            RUST_CONTROLLER_EXECUTABLE,
+        ),
     );
     report.insert(
         "hide_prepared_python3".to_owned(),
@@ -1728,11 +1874,11 @@ pub fn preflight_envelope(
     report.insert("checks".to_owned(), Value::Array(all_checks));
     report.insert(
         "controller_identity".to_owned(),
-        json!({
-            "kind": "rust-host-mounted-binary",
-            "sha256": plan.controller.sha256,
-            "container_path": RUST_CONTROLLER_EXECUTABLE,
-        }),
+        host_controller_identity(
+            &config.runtime,
+            &plan.controller.sha256,
+            RUST_CONTROLLER_EXECUTABLE,
+        ),
     );
     Ok(Value::Object(report))
 }
@@ -1743,12 +1889,9 @@ pub fn preflight_atif_profile(config: &AtifProfileConfig) -> Result<Value, AtifP
         if let Some(error) = config.native_slice_error() {
             return Err(AtifProfileError::new(error));
         }
-        let trajectory = read_trajectory(&config.trajectory)
-            .map_err(|error| AtifProfileError::new(error.to_string()))?;
-        validate_supported_actions(&trajectory)
-            .map_err(|error| AtifProfileError::new(error.to_string()))?;
+        let (trajectory, _) = load_trajectory(config)?;
         let controller = rust_controller_runtime()?;
-        let request = current_profile_config(config, &controller)?;
+        let request = current_profile_config(config, &trajectory, &controller)?;
         let mut preflight = crate::current_profile::preflight_current_profile(&request)
             .map_err(|error| AtifProfileError::new(error.to_string()))?
             .as_object()
@@ -1825,37 +1968,17 @@ pub fn run_atif_profile(
                 "current-container profile cancelled before output creation",
             ));
         }
-        let trajectory = read_trajectory(&config.trajectory)
-            .map_err(|error| AtifProfileError::new(error.to_string()))?;
-        validate_supported_actions(&trajectory)
-            .map_err(|error| AtifProfileError::new(error.to_string()))?;
+        let (trajectory, _) = load_trajectory(config)?;
         let controller = rust_controller_runtime()?;
         prepare_output_root(&config.output_dir)?;
-        let request = current_profile_config(config, &controller)?;
+        let request = current_profile_config(config, &trajectory, &controller)?;
         let mut container_report = crate::current_profile::run_current_profile_with_cancel(
             &request,
             Some(&current_cancelled),
         )
         .map_err(|error| AtifProfileError::new(error.to_string()))?;
         if current_cancelled() {
-            if let Some(validity) = container_report
-                .get_mut("measurement_validity")
-                .and_then(Value::as_object_mut)
-            {
-                validity.insert(
-                    "valid_for_average_cpu_reporting".to_owned(),
-                    Value::Bool(false),
-                );
-                validity.insert("cancelled".to_owned(), Value::Bool(true));
-            }
-            let cancellation = container_report
-                .as_object_mut()
-                .expect("current-container report is an object")
-                .entry("cancellation".to_owned())
-                .or_insert_with(|| json!({}));
-            if let Some(cancellation) = cancellation.as_object_mut() {
-                cancellation.insert("requested".to_owned(), Value::Bool(true));
-            }
+            crate::current_profile::mark_cancelled(&mut container_report);
         }
         return crate::profile_pipeline::finish_profiled_replay(
             &container_report,
@@ -1869,6 +1992,7 @@ pub fn run_atif_profile(
     }
     let (plan, trajectory) = build_container_plan(config)?;
     prepare_output_root(&config.output_dir)?;
+    config.checkpoint.stage_prefix_report(&config.output_dir)?;
     let profile = container_profile_config(config, &plan);
     let profile_run = crate::profile_container::run_profile(profile, cancel_requested)
         .map_err(|error| AtifProfileError::new(error.to_string()))?;
@@ -1879,7 +2003,7 @@ pub fn run_atif_profile(
             .expect("adapter report fields are an object")
             .insert("run_wave_start_gate".to_owned(), gate.clone());
     }
-    crate::profile_pipeline::finish_profiled_replay(
+    let report = crate::profile_pipeline::finish_profiled_replay(
         &profile_run.report,
         &config.output_dir,
         Path::new("replay/replay_report.json"),
@@ -1887,7 +2011,17 @@ pub fn run_atif_profile(
         &config.profile_sets,
         config.coordinated_baseline,
     )
-    .map_err(|error| AtifProfileError::new(error.to_string()))
+    .map_err(|error| AtifProfileError::new(error.to_string()))?;
+    config
+        .checkpoint
+        .save(
+            config.step_range,
+            &report,
+            &config.output_dir,
+            profile_run.checkpoint_image,
+        )
+        .map_err(AtifProfileError::new)?;
+    Ok(report)
 }
 
 fn adapter_report_fields(
@@ -1908,13 +2042,13 @@ fn adapter_report_fields(
             "path": controller.executable,
         })
     } else {
-        json!({
-            "kind": "rust-host-mounted-binary",
-            "sha256": controller.sha256,
-            "container_path": RUST_CONTROLLER_EXECUTABLE,
-        })
+        host_controller_identity(
+            &config.runtime,
+            &controller.sha256,
+            RUST_CONTROLLER_EXECUTABLE,
+        )
     };
-    Ok(json!({
+    let mut fields = json!({
         "schema_version": PROFILE_SCHEMA_VERSION,
         "task_name": config.task_name.clone().unwrap_or_else(|| trajectory.task_name()),
         "source_trial": trajectory.trial_name(),
@@ -1939,11 +2073,18 @@ fn adapter_report_fields(
                 None
             },
         },
-    }))
+    });
+    config.step_range.report_into(
+        replayed_prefix(config, trajectory),
+        &mut fields,
+        &output_root,
+    );
+    config.checkpoint.report_into(&mut fields, &output_root)?;
+    Ok(fields)
 }
 
 fn cli_error(public_program: &str, error: impl fmt::Display) -> i32 {
-    eprintln!("usage: {public_program} [-h] [--image IMAGE] [--runtime {{docker,enroot,current}}] --output-dir OUTPUT_DIR [options] trajectory");
+    eprintln!("usage: {public_program} [-h] [--image IMAGE] [--runtime {{docker,enroot,current,openshell}}] --output-dir OUTPUT_DIR [options] trajectory");
     eprintln!("{public_program}: error: {error}");
     2
 }
@@ -2086,12 +2227,24 @@ pub fn main(arguments: &[OsString], public_program: &str) -> i32 {
 }
 
 pub fn help(program: &str) {
-    println!("usage: {program} [-h] [--image IMAGE] [--runtime {{docker,enroot,current}}]");
+    println!(
+        "usage: {program} [-h] [--image IMAGE] [--runtime {{docker,enroot,current,openshell}}]"
+    );
     println!("       {program} --output-dir OUTPUT_DIR [options] trajectory");
     println!();
     println!("Profile supported actions from an ATIF trajectory in a measured task environment.");
     println!("Native profiles include explicit execve/process tracing, BCC/perf scheduler tracing, and every named profile set.");
     println!("Native Enroot uses --controller-runtime rust-host-mount and is wall-time-only.");
+    println!("--runtime openshell replays in an NVIDIA OpenShell sandbox and reports task-scoped CPU only;");
+    println!("it requires --network-policy no-network or allowlist. --openshell-gateway managed (the default) downloads and");
+    println!("runs OpenShell for this profile; --openshell-gateway existing uses the gateway selected in your OpenShell CLI,");
+    println!("which --openshell PATH selects.");
+    println!("OpenShell replays run as UID 1000 with HOME=/sandbox, as tasktrace-capture recordings do, unless --env sets or unsets HOME.");
+    println!("--from-step and --through-step measure a range of ATIF step_id values; steps before the range replay before measurement starts.");
+    println!("--save-checkpoint DIR (Docker, with --through-step) keeps the container's files after the last step; --checkpoint DIR starts at the next step from them instead of replaying the earlier steps.");
+    println!("--pacing llm-gaps=SCALE multiplies each recorded LLM gap by SCALE; --pacing llm-gaps-fixed=MS waits MS milliseconds in place of each one.");
+    println!("--pause-on-launch LABEL (Docker) labels the container tasktrace.pause-on-launch=LABEL and pauses it before measurement starts; measurement starts after docker unpause.");
+    println!("--agentscry-dir DIR --agentscry-image IMAGE [--agentscry-python PATH] (Docker only) records every replay process's exit accounting with a privileged AgentScry sidecar and assigns each process to the action that started it.");
 }
 
 #[cfg(test)]
@@ -2100,24 +2253,33 @@ mod tests {
     use tempfile::TempDir;
 
     fn trajectory(root: &Path) -> PathBuf {
+        steps_trajectory(root, 1)
+    }
+
+    fn steps_trajectory(root: &Path, count: u64) -> PathBuf {
         let trial = root.join("task__hash/trial");
         fs::create_dir_all(&trial).unwrap();
         let path = trial.join("trajectory.json");
+        let steps: Vec<Value> = (1..=count)
+            .map(|step| {
+                json!({
+                    "step_id": step,
+                    "timestamp": format!("2026-05-24T01:00:0{}+00:00", step - 1),
+                    "tool_calls": [{
+                        "function_name": "exec_command",
+                        "arguments": {"cmd": "true"},
+                    }],
+                    "observation": {"content": "Process exited with code 0"},
+                })
+            })
+            .collect();
         fs::write(
             &path,
             serde_json::to_vec(&json!({
                 "schema_version": "ATIF-v1.5",
                 "session_id": "session",
                 "agent": {"name": "codex"},
-                "steps": [{
-                    "step_id": 1,
-                    "timestamp": "2026-05-24T01:00:00+00:00",
-                    "tool_calls": [{
-                        "function_name": "exec_command",
-                        "arguments": {"cmd": "true"},
-                    }],
-                    "observation": {"content": "Process exited with code 0"},
-                }],
+                "steps": steps,
             }))
             .unwrap(),
         )
@@ -2223,6 +2385,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("does not take a value"));
+    }
+
+    #[test]
+    fn pause_on_launch_is_docker_only_and_pacing_is_normalized() {
+        let root = TempDir::new().unwrap();
+        let path = trajectory(root.path());
+        let output = root.path().join("out");
+
+        let mut docker = arguments(&path, &output);
+        docker.extend([
+            "--pause-on-launch".into(),
+            "wave-1".into(),
+            "--pacing".into(),
+            "llm-gaps=1.0".into(),
+        ]);
+        let docker = parse_arguments(&docker).unwrap().unwrap();
+        assert_eq!(docker.pause_on_launch.as_deref(), Some("wave-1"));
+        assert_eq!(docker.pacing, "llm-gaps");
+
+        let mut enroot = enroot_arguments(&path, &output);
+        enroot.extend(["--pause-on-launch".into(), "wave-1".into()]);
+        assert!(parse_arguments(&enroot)
+            .unwrap_err()
+            .to_string()
+            .contains("requires --runtime docker"));
+
+        let mut alias = arguments(&path, &output);
+        alias.extend(["--pacing".into(), "as-fast-as-possible".into()]);
+        assert!(parse_arguments(&alias)
+            .unwrap_err()
+            .to_string()
+            .contains("as-fast-as-possible is now unpaced"));
     }
 
     #[test]
@@ -2390,7 +2584,8 @@ mod tests {
             executable: env::current_exe().unwrap(),
             sha256: "a".repeat(64),
         };
-        let request = current_profile_config(&config, &controller).unwrap();
+        let request =
+            current_profile_config(&config, &read_trajectory(&path).unwrap(), &controller).unwrap();
         assert!(request.command.contains(" replay atif "));
         assert!(request.command.contains("replay/replay_report.json"));
         assert!(!request.command.contains("python"));
@@ -2448,6 +2643,97 @@ mod tests {
             .mounts
             .iter()
             .any(|mount| { mount.contains("dst=/tasktrace-controller/tasktrace,readonly") }));
+    }
+
+    fn range_plan(root: &Path, range: &[&str]) -> Result<AtifContainerPlan, AtifProfileError> {
+        trajectory_range_plan(root, &steps_trajectory(root, 3), range)
+    }
+
+    fn trajectory_range_plan(
+        root: &Path,
+        trajectory: &Path,
+        range: &[&str],
+    ) -> Result<AtifContainerPlan, AtifProfileError> {
+        let mut values = arguments(trajectory, &root.join("out"));
+        values.extend(range.iter().map(OsString::from));
+        values.extend(["--prepare-command".into(), "echo ready".into()]);
+        let config = parse_arguments(&values)?.unwrap();
+        let controller = RustControllerRuntime {
+            sha256: "controller-digest".to_owned(),
+            executable: root.join("tasktrace"),
+        };
+        Ok(build_container_plan_with_controller(&config, controller)?.0)
+    }
+
+    #[test]
+    fn step_range_replays_earlier_steps_in_the_prepare_command() {
+        let root = TempDir::new().unwrap();
+        let plan = range_plan(root.path(), &["--from-step", "2", "--through-step", "2"]).unwrap();
+        assert!(
+            plan.command.ends_with("--from-step 2 --through-step 2"),
+            "{}",
+            plan.command
+        );
+        assert!(plan
+            .command
+            .contains("--output /tasktrace/replay_report.json"));
+        assert!(plan
+            .command
+            .contains("--claude-shell-from /tasktrace/prefix/replay_report.json"));
+        let prepare = plan.prepare_command.unwrap();
+        assert!(prepare.starts_with("(echo ready) && { "), "{prepare}");
+        assert!(!prepare.contains("--claude-shell-from"), "{prepare}");
+        assert!(prepare.contains(
+            "TASKTRACE_CONTROLLER_ENV_VARS=TASKTRACE_RUST_CONTROLLER_SHA256 /tasktrace-controller/tasktrace replay atif"
+        ));
+        assert!(prepare.contains("--output /tasktrace/prefix/replay_report.json"));
+        assert!(prepare.contains("--through-step 1;"), "{prepare}");
+        assert!(!prepare.contains("--from-step"));
+        assert!(prepare.ends_with("--through-step 1; [ $? -le 1 ]; }"));
+        assert_eq!(plan.expected_outcome["action_count"], 1);
+    }
+
+    #[test]
+    fn step_range_from_the_first_step_needs_no_prefix() {
+        let root = TempDir::new().unwrap();
+        let plan = range_plan(root.path(), &["--through-step", "2"]).unwrap();
+        assert_eq!(plan.prepare_command.as_deref(), Some("(echo ready)"));
+        assert!(plan.command.ends_with("--through-step 2"));
+        assert!(!plan.command.contains("--claude-shell-from"));
+        assert_eq!(plan.expected_outcome["action_count"], 2);
+    }
+
+    #[test]
+    fn step_range_after_steps_without_tool_calls_needs_no_prefix() {
+        let root = TempDir::new().unwrap();
+        let path = steps_trajectory(root.path(), 3);
+        let mut trajectory: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        trajectory["steps"][0] = json!({"step_id": 1, "timestamp": "2026-05-24T01:00:00+00:00",
+                                        "source": "user", "message": "Fix it."});
+        fs::write(&path, trajectory.to_string()).unwrap();
+        let plan = trajectory_range_plan(root.path(), &path, &["--from-step", "2"]).unwrap();
+        assert_eq!(plan.prepare_command.as_deref(), Some("(echo ready)"));
+        assert!(plan.command.ends_with("--from-step 2"));
+        assert_eq!(plan.expected_outcome["action_count"], 2);
+    }
+
+    #[test]
+    fn step_range_is_validated_before_any_container_starts() {
+        let root = TempDir::new().unwrap();
+        for (range, expected) in [
+            (
+                &["--from-step", "3", "--through-step", "2"][..],
+                "from step 3 is after through step 2",
+            ),
+            (&["--from-step", "0"][..], "invalid value for --from-step"),
+            (
+                &["--from-step", "9"][..],
+                "contain no replayable tool calls",
+            ),
+        ] {
+            let error = range_plan(root.path(), range).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -2535,6 +2821,258 @@ mod tests {
             "atif"
         );
     }
+
+    fn openshell_arguments(path: &Path, output: &Path) -> Vec<OsString> {
+        let mut values = enroot_arguments(path, output);
+        let runtime = values.iter().position(|value| value == "enroot").unwrap();
+        values[runtime] = "openshell".into();
+        values
+    }
+
+    #[test]
+    fn openshell_accepts_the_cpu_slice_and_keeps_docker_the_default() {
+        let root = TempDir::new().unwrap();
+        let path = trajectory(root.path());
+        let output = root.path().join("out");
+
+        let default = parse_arguments(&arguments(&path, &output))
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.runtime, "docker");
+        assert_eq!(default.openshell, "openshell");
+
+        let config = parse_arguments(&openshell_arguments(&path, &output))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.runtime, "openshell");
+        assert_eq!(config.cpuset_cpus.as_deref(), Some("16-19"));
+        assert!(config.native_slice_error().is_none());
+        let profile = container_profile_config(
+            &config,
+            &AtifContainerPlan {
+                image: "sha256:image".to_owned(),
+                command: "true".to_owned(),
+                prepare_command: None,
+                output_dir: output.join("container_profile"),
+                mounts: Vec::new(),
+                workload_identity: json!({}),
+                source_identity: json!({}),
+                expected_outcome: json!({}),
+                controller: RustControllerRuntime {
+                    executable: root.path().join("controller"),
+                    sha256: "a".repeat(64),
+                },
+            },
+        );
+        assert_eq!(profile.runtime, "openshell");
+        assert_eq!(profile.openshell, "openshell");
+        assert!(
+            profile.openshell_managed,
+            "managed is the default gateway mode"
+        );
+        assert_eq!(profile.openshell_read_write, ["/tmp"]);
+        assert!(!profile.terminate_descendants_at_finish);
+
+        let mut allowlist = openshell_arguments(&path, &output);
+        let policy = allowlist
+            .iter()
+            .position(|value| value == "--network-policy")
+            .unwrap();
+        allowlist[policy + 1] = "allowlist".into();
+        allowlist.extend([
+            "--allowed-host".into(),
+            "example.com".into(),
+            "--openshell".into(),
+            "/opt/openshell/bin/openshell".into(),
+        ]);
+        let error = parse_arguments(&allowlist).unwrap_err().to_string();
+        assert!(
+            error.contains("add --openshell-gateway existing"),
+            "{error}"
+        );
+        allowlist.extend(["--openshell-gateway".into(), "existing".into()]);
+        let allowlist = parse_arguments(&allowlist).unwrap().unwrap();
+        assert!(allowlist.native_slice_error().is_none());
+        assert_eq!(allowlist.openshell, "/opt/openshell/bin/openshell");
+        assert!(!allowlist.openshell_managed);
+    }
+
+    #[test]
+    fn a_checkpoint_saved_by_one_profile_starts_the_next_one() {
+        let root = TempDir::new().unwrap();
+        let path = steps_trajectory(root.path(), 3);
+        let output = root.path().join("out");
+        let directory = root.path().join("checkpoint");
+        let parse = |extra: &[&str], image: bool| {
+            let mut values = arguments(&path, &output);
+            if !image {
+                values.drain(1..=2);
+            }
+            values.extend(extra.iter().map(OsString::from));
+            parse_arguments(&values).map(Option::unwrap)
+        };
+        let save = [
+            "--through-step",
+            "1",
+            "--save-checkpoint",
+            directory.to_str().unwrap(),
+        ];
+        let saved = parse(
+            &[&save[..], &["--verification-command", "true"]].concat(),
+            true,
+        )
+        .unwrap();
+        fs::create_dir_all(output.join("replay")).unwrap();
+        fs::write(output.join("replay/replay_report.json"), "{}").unwrap();
+        let report = json!({
+            "checkpoint": {"valid": true},
+            "checkpoint_image": {"image": "sha256:saved", "tag": "tasktrace-checkpoint:1"},
+        });
+        saved
+            .checkpoint
+            .save(saved.step_range, &report, &output, None)
+            .unwrap();
+
+        let resume = ["--checkpoint", directory.to_str().unwrap()];
+        let resumed = parse(&resume, false).unwrap();
+        assert_eq!(resumed.image.as_deref(), Some("sha256:saved"));
+        assert_eq!(resumed.step_range.to_string(), "steps 2 through the end");
+        // The resumed replay continues the Claude Code shell the save run left.
+        let controller = RustControllerRuntime {
+            sha256: "controller-digest".to_owned(),
+            executable: root.path().join("tasktrace"),
+        };
+        let (plan, _) = build_container_plan_with_controller(&resumed, controller).unwrap();
+        assert!(plan
+            .command
+            .contains("--claude-shell-from /tasktrace/prefix/replay_report.json"));
+        let resumed_output = root.path().join("resumed");
+        resumed
+            .checkpoint
+            .stage_prefix_report(&resumed_output)
+            .unwrap();
+        assert_eq!(
+            fs::read(resumed_output.join("replay/prefix/replay_report.json")).unwrap(),
+            b"{}"
+        );
+        for (extra, image, reason) in [
+            (
+                &["--pacing", "unpaced"][..],
+                false,
+                "--pacing recorded, not unpaced",
+            ),
+            (&["--env", "A=1"], false, "different --env"),
+            (&["--workdir", "/src"], false, "--workdir /app, not /src"),
+            (
+                &["--patch-root", "/repo"],
+                false,
+                "--patch-root /tmp, not /repo",
+            ),
+            (
+                &["--hide-prepared-python3"],
+                false,
+                "drop --hide-prepared-python3",
+            ),
+            (&[], true, "drop --image"),
+        ] {
+            let error = parse(&[&resume[..], extra].concat(), image)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn openshell_rejects_what_it_cannot_measure_or_enforce() {
+        let root = TempDir::new().unwrap();
+        let path = trajectory(root.path());
+        let output = root.path().join("out");
+        let error = |extra: &[&str], drop_policy: bool| {
+            let mut values = openshell_arguments(&path, &output);
+            if drop_policy {
+                let policy = values
+                    .iter()
+                    .position(|value| value == "--network-policy")
+                    .unwrap();
+                values.drain(policy..=policy + 1);
+            }
+            values.extend(extra.iter().map(OsString::from));
+            match parse_arguments(&values) {
+                Err(error) => error.to_string(),
+                Ok(config) => config.unwrap().native_slice_error().unwrap_or_default(),
+            }
+        };
+        assert!(error(&[], true).contains("no public mode"));
+        assert!(error(&["--cpu-limit", "2"], false).contains("--cpu-limit is not supported"));
+        assert!(error(&["--hide-prepared-python3"], false)
+            .contains("--hide-prepared-python3 is not supported"));
+        assert!(error(&["--strace-mode", "execve"], false)
+            .contains("native OpenShell ATIF profiling measures task-cgroup CPU only"));
+
+        let mut docker = arguments(&path, &output);
+        docker.extend(["--openshell".into(), "openshell2".into()]);
+        assert!(parse_arguments(&docker)
+            .unwrap_err()
+            .to_string()
+            .contains("--openshell requires --runtime openshell"));
+        let mut unknown = arguments(&path, &output);
+        unknown.extend(["--runtime".into(), "podman".into()]);
+        assert!(parse_arguments(&unknown)
+            .unwrap_err()
+            .to_string()
+            .contains("'openshell'"));
+    }
+
+    #[test]
+    fn openshell_plan_uploads_the_trajectory_file() {
+        let root = TempDir::new().unwrap();
+        let path = trajectory(root.path());
+        fs::write(
+            path.parent().unwrap().join("unrelated.log"),
+            b"not uploaded",
+        )
+        .unwrap();
+        let output = root.path().join("out");
+        let config = parse_arguments(&openshell_arguments(&path, &output))
+            .unwrap()
+            .unwrap();
+        let controller = RustControllerRuntime {
+            executable: root.path().join("controller"),
+            sha256: "c".repeat(64),
+        };
+        let (plan, _) = build_container_plan_with_controller(&config, controller).unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        assert_eq!(
+            plan.mounts[0],
+            format!(
+                "type=bind,src={},dst={TRAJECTORY_MOUNT}/trajectory.json,readonly",
+                canonical.display()
+            )
+        );
+        assert!(plan
+            .command
+            .contains(&format!("{TRAJECTORY_MOUNT}/trajectory.json")));
+
+        let docker = parse_arguments(&arguments(&path, &output))
+            .unwrap()
+            .unwrap();
+        let (docker_plan, _) = build_container_plan_with_controller(
+            &docker,
+            RustControllerRuntime {
+                executable: root.path().join("controller"),
+                sha256: "c".repeat(64),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            docker_plan.mounts[0],
+            format!(
+                "type=bind,src={},dst={TRAJECTORY_MOUNT},readonly",
+                canonical.parent().unwrap().display()
+            )
+        );
+    }
+
     #[test]
     fn invalid_replay_pipeline_cannot_exit_success_with_zero_mismatches() {
         let mut report = json!({

@@ -1,7 +1,6 @@
 # GLM5 inference recipe — disaggregated (TRT-LLM Dynamo)
 
-LLMB-native recipe for the GLM-5 NVFP4 inference benchmark on gb300, in
-disaggregated-serving topology.
+LLMB-native recipe for the GLM-5 NVFP4 inference benchmark on gb300, in disaggregated-serving topology.
 
 ## At a glance
 
@@ -14,8 +13,7 @@ disaggregated-serving topology.
 | **Backend**          | TRT-LLM Dynamo, disaggregated serving                      |
 | **Override env var** | `RUN_CONF_GLM5_RECIPE`                                     |
 
-See the [umbrella README](../../../../README.md) for the shared installation,
-submission, results, and conventions reference.
+See the [umbrella README](../../../../README.md) for the shared installation, submission, results, and conventions reference.
 
 ## Prepare environment
 
@@ -82,21 +80,17 @@ export RUN_CONF_GLM5_RECIPE="recipes/8k_1k/ctx12dep2_gen1dep16_batch64_eplb0_mtp
 llmb-run submit -w inference_glm5 -s 744b --dtype nvfp4 --scale 40
 ```
 
-The 32k_4k long-context variants take substantially longer to run than the
-8k_1k ones. If a run ends in
-`TIMEOUT`, extend `default_time_limit` in
-`$LLMB_WORKLOAD/srt-slurm/srtslurm.yaml` and resubmit.
+The 32k_4k long-context variants take substantially longer to run than the 8k_1k ones. If a run ends in `TIMEOUT`, extend `default_time_limit` in `$LLMB_WORKLOAD/srt-slurm/srtslurm.yaml` and resubmit.
 
-To make the override sticky across submits, add it to `cluster_config.yaml`'s
-`environment:` block at install time (or post-install by editing the file).
+To make the override sticky across submits, add it to `cluster_config.yaml`'s `environment:` block at install time (or post-install by editing the file).
 
 ## Where artifacts and logs land
 
 - **Model weights**: `$LLMB_WORKLOAD/glm5-nvfp4/`
-- **Container `.sqsh`**: `$LLMB_INSTALL/images/trtllm-runtime-1.1.0-dev.3.sqsh`
+- **Container `.sqsh`**: `$LLMB_INSTALL/images/trtllm-runtime-1.1.0-dev.3.sqsh` and `$LLMB_INSTALL/images/aiperf-0.12.0.sqsh`
 - **Recipes**: `$LLMB_INSTALL/llmb_repo/inference/slurm_recipes/llm-serving/glm5/disagg/gb300/trtllm_dynamo/recipes/`
 - **Benchmark artifacts**: `$LLMB_WORKLOAD/experiments/<configuration>/<timestamp>/<jobid>/`
-- **Benchmark numbers**: `<jobdir>/logs/benchmark.out`
+- **Benchmark numbers**: `<jobdir>/logs/aiperf/concurrency_<N>/`, one folder per concurrency
 
 `$LLMB_WORKLOAD` = `$LLMB_INSTALL/workloads/inference_glm5`
 
@@ -110,58 +104,22 @@ llmb-run jobs
 
 ## Reading benchmark results
 
-After a successful run, `benchmark.out` lands at:
+After a successful run, each concurrency's aiperf results land at:
 
 ```text
-$LLMB_WORKLOAD/experiments/<configuration>/<timestamp>/<jobid>/logs/benchmark.out
+$LLMB_WORKLOAD/experiments/<configuration>/<timestamp>/<jobid>/logs/aiperf/concurrency_<N>/
 ```
 
 `$LLMB_WORKLOAD` = `$LLMB_INSTALL/workloads/inference_glm5`.
 
-The file contains **two blocks per concurrency** in the sweep — a **warmup**
-block (smaller `Successful requests`, ignore it) followed by the actual
-**measured** block (larger `Successful requests`). The default recipe sweeps
-concurrency 64, 128, 256 — so expect 6 blocks total (3 warmup + 3 measured).
-The warmup uses `2 × concurrency` prompts, and the measured run uses
-`16 × concurrency` prompts. For the default sweep, that means 128/1024,
-256/2048, and 512/4096 warmup/measured prompts, respectively.
+At each concurrency, aiperf sends `2 × concurrency` warm-up requests, which it excludes, then `16 × concurrency` measured requests to the chat completions endpoint. Input lengths (chat template included) and output lengths are drawn uniformly from 80% to 100% of the recipe's ISL and OSL, and every request runs to its output length. `profile_export_aiperf.csv` holds the summary. The three key metrics:
 
-A redacted measured-block example:
-
-```text
-Maximum request concurrency: ****
-============ Serving Benchmark Result ============
-Successful requests:                     ****
-Benchmark duration (s):                  ****
-Total input tokens:                      ****
-Total generated tokens:                  ****
-Request throughput (req/s):              ****
-Output token throughput (tok/s):         ****        ← key metric
-Peak output token throughput (tok/s):    ****
-Total Token throughput (tok/s):          ****        ← key metric
----------------Time to First Token----------------
-Mean TTFT (ms):                          ****
-Median TTFT (ms):                        ****
-P99 TTFT (ms):                           ****
------Time per Output Token (excl. 1st token)------
-Mean TPOT (ms):                          ****
-Median TPOT (ms):                        ****        ← key metric
-P99 TPOT (ms):                           ****
-==================================================
-```
-
-The three key metrics:
-
-| Metric                              | Meaning                                                                       |
-| ----------------------------------- | ----------------------------------------------------------------------------- |
-| **Output token throughput (tok/s)** | Output tokens generated per second, aggregated across all concurrent requests |
-| **Total Token throughput (tok/s)**  | (Input + output) tokens per second, aggregated across all concurrent requests |
-| **Median TPOT (ms)**                | Median time per output token, excluding the first                             |
+| Metric                        | Meaning                                                                       |
+| ----------------------------- | ----------------------------------------------------------------------------- |
+| **Output Token Throughput**   | Output tokens generated per second, aggregated across all concurrent requests |
+| **Total Token Throughput**    | (Input + output) tokens per second, aggregated across all concurrent requests |
+| **Inter Token Latency** (p50) | Median time per output token, excluding the first (TPOT)                      |
 
 ## Troubleshooting
 
-Start with `llmb-run jobs` to refresh the recorded state and
-`llmb-run jobs log <job-id>` to read the orchestration log. For backend or
-benchmark failures, inspect the files under the experiment's `logs/` directory.
-If a run reaches the configured Slurm time limit, extend `default_time_limit`
-in `$LLMB_WORKLOAD/srt-slurm/srtslurm.yaml` and resubmit.
+Start with `llmb-run jobs` to refresh the recorded state and `llmb-run jobs log <job-id>` to read the orchestration log. For backend or benchmark failures, inspect the files under the experiment's `logs/` directory. If a run reaches the configured Slurm time limit, extend `default_time_limit` in `$LLMB_WORKLOAD/srt-slurm/srtslurm.yaml` and resubmit.

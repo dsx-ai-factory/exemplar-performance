@@ -11,7 +11,7 @@ set -eu -o pipefail
 
 export WORKLOAD_TYPE=pretrain
 export MODEL_NAME=deepseek-v4
-export FW_VERSION=26.08.01
+export FW_VERSION=26.10.01
 export OPENBLAS_NUM_THREADS=1
 
 : "${LLMB_INSTALL:?LLMB_INSTALL is a required variable.}"
@@ -90,6 +90,12 @@ ENABLE_PCT_BINDING=${ENABLE_PCT_BINDING,,}
 if [[ $PROFILE_ENABLED == "true" ]] && [[ $PYTORCH_PROFILE_ENABLED == "true" ]]; then
     echo "ERROR: ENABLE_PROFILE and ENABLE_PYTORCH_PROFILE are mutually exclusive." >&2
     exit 1
+fi
+
+# B200 runs the NCCL EP variant of the Megatron-Bridge recipe.
+VARIANT_ARGS=()
+if [[ $GPU_TYPE == "b200" ]]; then
+    VARIANT_ARGS=(--config_variant ncclep)
 fi
 
 PROFILE_ARGS=()
@@ -174,6 +180,7 @@ PYTHONPATH="$MCORE:$MBRIDGE/src:$MBRIDGE/scripts/performance:${PYTHONPATH:-}" \
     --max_steps "$MAX_STEPS" \
     --packager none \
     --enable_pct_binding "$ENABLE_PCT_BINDING" \
+    "${VARIANT_ARGS[@]}" \
     "${PROFILE_ARGS[@]}" \
     -E PYTHONPATH="$POD_PYTHONPATH" \
     "${HF_ENV_ARGS[@]}" \

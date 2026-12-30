@@ -1,0 +1,3248 @@
+[
+  {
+    "name": "tasktrace-capture-replay-swebench-verified-gb300-cpu",
+    "model": "nemotron-3-ultra-nvfp4",
+    "gpu_type": "gb300",
+    "arch": "arm64",
+    "engine": "none",
+    "serving_mode": "none",
+    "scenario": "agentic",
+    "distribution": "swebench-verified",
+    "mode": "tasktrace-capture-replay",
+    "launcher": "tasktrace",
+    "goal": "replay-fidelity",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.agentic.v1",
+      "image_ref": "ghcr.io/epoch-research/swe-bench.eval.arm64.django__django-11490@sha256:58f9edb89a621c2121dc3132ce311130d61d8a3a8075e250231f2a9d757b9a78",
+      "image_digest": "sha256:58f9edb89a621c2121dc3132ce311130d61d8a3a8075e250231f2a9d757b9a78"
+    },
+    "exemplar": {
+      "metric": "replay_tool_busy_sec",
+      "unit": "s",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "longest per-container replay tool time over every rung, measured without a reference; every replay must pass the TaskTrace check (fidelity PASS, clean capture/stage/replay exits, image identity match); scored by analysis/agentic/aggregate_metrics.py + scripts/run_result.py"
+    },
+    "requires": {
+      "tolerations": [
+        "nvidia.com/gpu",
+        "kubernetes.io/arch"
+      ],
+      "storage": [
+        "MODEL_CACHE_PVC"
+      ],
+      "secrets": [
+        "IMAGE_PULL_SECRET",
+        "TASKTRACE_API_KEY_SECRET"
+      ]
+    },
+    "_agent": "mini-swe-agent",
+    "_task": "django__django-11490",
+    "_path": "inference/kubernetes/agent-tools/tasktrace-capture-replay/swebench-verified-gb300-cpu",
+    "recipe_hash": "d66f677d8fc173edb05c1e062ad87948816312478b696b2a903193d54ad2ffa2",
+    "benchmark_id": "2d1f831659cb65cf6609c30cb79963752fe0df3de71b2dd2608eb7efcca2bdb9",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "tasktrace-capture-replay-swebench-verified-gb300-gpu",
+    "model": "nemotron-3-ultra-nvfp4",
+    "gpu_type": "gb300",
+    "arch": "arm64",
+    "engine": "vllm",
+    "serving_mode": "aggregated",
+    "scenario": "agentic",
+    "distribution": "swebench-verified",
+    "mode": "tasktrace-capture-replay",
+    "launcher": "tasktrace",
+    "goal": "replay-fidelity",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.agentic.v1",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/vllm-runtime@sha256:9fefbd10b63c52030326e22ed0eb9d87082fee53709fe327b5b2773e267792bc",
+      "image_digest": "sha256:9fefbd10b63c52030326e22ed0eb9d87082fee53709fe327b5b2773e267792bc"
+    },
+    "exemplar": {
+      "metric": "replay_tool_busy_sec",
+      "unit": "s",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "longest per-container replay tool time over every rung, measured without a reference; every replay must pass the TaskTrace check (fidelity PASS, every recorded LLM call replayed, clean capture/stage/replay exits, image identity match); scored by analysis/agentic/aggregate_metrics.py + scripts/run_result.py"
+    },
+    "requires": {
+      "gpu": {
+        "count": 4
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "kubernetes.io/arch"
+      ],
+      "storage": [
+        "MODEL_CACHE_PVC"
+      ],
+      "secrets": [
+        "IMAGE_PULL_SECRET"
+      ]
+    },
+    "_agent": "mini-swe-agent",
+    "_task": "django__django-11490",
+    "_path": "inference/kubernetes/agent-tools/tasktrace-capture-replay/swebench-verified-gb300-gpu",
+    "recipe_hash": "719c118e1fa3ce476ae027a64772199d5b550c507f302a0fe9917f0222ced110",
+    "benchmark_id": "d2568cc623f15e745860667714a7ce9a3156e6220448cc6bd08688e39188fdce",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "tasktrace-replay-swebench-verified-gb300-cpu",
+    "model": "nemotron-3-ultra-nvfp4",
+    "gpu_type": "gb300",
+    "arch": "arm64",
+    "engine": "none",
+    "serving_mode": "none",
+    "scenario": "agentic",
+    "distribution": "swebench-verified",
+    "mode": "tasktrace-replay",
+    "launcher": "tasktrace",
+    "goal": "replay-fidelity",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.agentic.v1",
+      "image_ref": "ghcr.io/epoch-research/swe-bench.eval.arm64.django__django-11490@sha256:58f9edb89a621c2121dc3132ce311130d61d8a3a8075e250231f2a9d757b9a78",
+      "image_digest": "sha256:58f9edb89a621c2121dc3132ce311130d61d8a3a8075e250231f2a9d757b9a78"
+    },
+    "exemplar": {
+      "metric": "replay_tool_busy_sec",
+      "unit": "s",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "longest per-container replay tool time over every rung, measured without a reference; every replay must pass the TaskTrace check (fidelity PASS, clean exits); scored by analysis/agentic/aggregate_metrics.py + scripts/run_result.py"
+    },
+    "requires": {
+      "tolerations": [
+        "nvidia.com/gpu",
+        "kubernetes.io/arch"
+      ],
+      "storage": [
+        "MODEL_CACHE_PVC"
+      ],
+      "secrets": [
+        "IMAGE_PULL_SECRET"
+      ]
+    },
+    "_agent": "mini-swe-agent",
+    "_task": "django__django-11490",
+    "_path": "inference/kubernetes/agent-tools/tasktrace-replay/swebench-verified-gb300-cpu",
+    "recipe_hash": "d1fbc61d84d1ff9f6489a4961572d97731cb11f5990661eb3c3c7a1bdb83165b",
+    "benchmark_id": "81f19c9e2619849dc3e6562eae26491d2a8f7ea5d6604b541a8905f94dc0fd8c",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "tasktrace-replay-swebench-verified-gb300-gpu",
+    "model": "nemotron-3-ultra-nvfp4",
+    "gpu_type": "gb300",
+    "arch": "arm64",
+    "engine": "vllm",
+    "serving_mode": "aggregated",
+    "scenario": "agentic",
+    "distribution": "swebench-verified",
+    "mode": "tasktrace-replay",
+    "launcher": "tasktrace",
+    "goal": "replay-fidelity",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.agentic.v1",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/vllm-runtime@sha256:9fefbd10b63c52030326e22ed0eb9d87082fee53709fe327b5b2773e267792bc",
+      "image_digest": "sha256:9fefbd10b63c52030326e22ed0eb9d87082fee53709fe327b5b2773e267792bc"
+    },
+    "exemplar": {
+      "metric": "replay_tool_busy_sec",
+      "unit": "s",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "longest per-container replay tool time over every rung, measured without a reference; every replay must pass the TaskTrace check (fidelity PASS, every recorded LLM call replayed, clean exits); scored by analysis/agentic/aggregate_metrics.py + scripts/run_result.py"
+    },
+    "requires": {
+      "gpu": {
+        "count": 4
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "kubernetes.io/arch"
+      ],
+      "storage": [
+        "MODEL_CACHE_PVC"
+      ],
+      "secrets": [
+        "IMAGE_PULL_SECRET"
+      ]
+    },
+    "_agent": "mini-swe-agent",
+    "_task": "django__django-11490",
+    "_path": "inference/kubernetes/agent-tools/tasktrace-replay/swebench-verified-gb300-gpu",
+    "recipe_hash": "ee46b43766d6780dd2e9988cbcf090c347fa0d6e0c965a55d2420a940910ff31",
+    "benchmark_id": "6fc3ae0166bd23a1aad377af797fc05460ebfaa90ac220f93c23f8054110d6f2",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-agg-16k512-sglang15-c4-256",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "aggregated",
+    "framework": "none",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "lmsysorg/sglang:v0.5.15.post1-cu130",
+      "image_digest": "sha256:00c53fe4c31bf22d7b37537f28bbdfd924c02de13cdfb4bff7378c9c34d75ab2",
+      "image_ref": "docker.io/lmsysorg/sglang@sha256:00c53fe4c31bf22d7b37537f28bbdfd924c02de13cdfb4bff7378c9c34d75ab2"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 8
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Agg/16k_512/glm5-fp8-b200-sglang15-agg-c4-256",
+    "recipe_hash": "037533fa47c86d041a1d8bf2e1258d6bada56008b6891204cdb7e46392c97e15",
+    "benchmark_id": "9e5a169d1a950f4726e7ea57821810a0b99fe768067423bca047bb8b068cc975",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-agg-1k1k-sglang15-c4-1024",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "aggregated",
+    "framework": "none",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "lmsysorg/sglang:v0.5.15.post1-cu130",
+      "image_digest": "sha256:00c53fe4c31bf22d7b37537f28bbdfd924c02de13cdfb4bff7378c9c34d75ab2",
+      "image_ref": "docker.io/lmsysorg/sglang@sha256:00c53fe4c31bf22d7b37537f28bbdfd924c02de13cdfb4bff7378c9c34d75ab2"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 8
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Agg/1k_1k/glm5-fp8-b200-sglang15-agg-c4-1024",
+    "recipe_hash": "4960f32cf04f3e86410044cddd9219eb4ac402e0f52e90345ca64c25e1d0159b",
+    "benchmark_id": "06399fbaa6f723923d8bcecfa3a8e201f9022fa5da2dc6aa2405494be9e11f0e",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-agg-8k1k-sglang15-c4-256",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "aggregated",
+    "framework": "none",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "lmsysorg/sglang:v0.5.15.post1-cu130",
+      "image_digest": "sha256:00c53fe4c31bf22d7b37537f28bbdfd924c02de13cdfb4bff7378c9c34d75ab2",
+      "image_ref": "docker.io/lmsysorg/sglang@sha256:00c53fe4c31bf22d7b37537f28bbdfd924c02de13cdfb4bff7378c9c34d75ab2"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 8
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Agg/8k_1k/glm5-fp8-b200-sglang15-agg-c4-256",
+    "recipe_hash": "d917e533cc9a2d9488c252e74deb520ba1e0f2b10959a3c59eff0f4c53397756",
+    "benchmark_id": "4388f43080d7f13cf3e2547c9ae125e0d86d2839c545c2cb5b60d7fe5e5d539c",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-hightpt-c224-1p2d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 24
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-hightpt-c224-1p2d",
+    "recipe_hash": "7809f23ce62e7e8709af2e35094bcc9c53c4fea01691337e077a548b6422c42e",
+    "benchmark_id": "636b4bea01d0cfce27763b61d95c76328375d46b8ca15b55c87b4951cdbbd7a2",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-16k512-hightpt-dynamo14-c240-1p1d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-hightpt-c240-1p1d",
+    "recipe_hash": "619ac611524c664594180f32366e416a12e679ad83a6fac61d05473a078439cc",
+    "benchmark_id": "ddc55b211bbecf79be68dbdca78537f365d73845d2bc5a24a73291e164da80bc",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-hightpt-c304-2p1d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 24
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-hightpt-c304-2p1d",
+    "recipe_hash": "23850c53dc8bd906c72e638e83b47a189dc8e5102f8d9bce326cfef49978c8d3",
+    "benchmark_id": "4939baeeec3d58dc464f4afced0b79d48dae15ce01546e8c72c1da53e5be7570",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c128-1p2d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 24
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c128-1p2d",
+    "recipe_hash": "a6c2b50b00b9086d114472e3dae2fa89bd2a7890497cc06dfc49b2e431b9c111",
+    "benchmark_id": "a43d9a5ea0fc01879c49922ae2c4946c8a1b0413010a9a76bbceb72bb943e059",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c128-1p3d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 32
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c128-1p3d",
+    "recipe_hash": "10adc113eb2772347a8b84e74cf95b6187f3a6a4082ee92df896a9a15294964d",
+    "benchmark_id": "034d730aa00bfb2e9eebea4995bbe80078aac8f36bbec0b979860ff6ea7fdf50",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c32-1p7d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 64
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c32-1p7d",
+    "recipe_hash": "5bc0e89550a5a62c6ee4b1d5a4cac1a49a6c70cd84806d66ff7ed777ea08ea65",
+    "benchmark_id": "d7366f36ae80589ebf7bb414266c5567a623fd86eb483c71c3a8f088038f8438",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c64-1p5d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 48
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c64-1p5d",
+    "recipe_hash": "5f43643cef29d61339f8f6fad0c2f35404f872f21e2d2d42d983e709cbdd70da",
+    "benchmark_id": "4e56b4f775ccd10084b3e636a1107083e4961e5fa5d0fb80fa94292982b18fd2",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c8-1p8d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c8-1p8d",
+    "recipe_hash": "af1a0cc4b620b45998f4369bcf51d8e2726ad17f9d7891f9289342f92920e3ad",
+    "benchmark_id": "c67c34b422d2df0377ab9b8cc92951be529569022fffdb3db5fe1305b99c0ef4",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c96-1p4d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 40
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/16k_512/glm5-fp8-b200-sglang-dynamo14-16k512-lowlat-c96-1p4d",
+    "recipe_hash": "a8600318461149f3f312c49da3bab729118fe174f3465b71347dd2abe41252e3",
+    "benchmark_id": "ac567418ce9ee3280f0862c7924114ba005969e5dc4d8d4c9edb1a335dc0ed8c",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-1k1k-hightpt-c1248-1p2d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 24
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/1k_1k/glm5-fp8-b200-sglang-dynamo14-1k1k-hightpt-c1248-1p2d",
+    "recipe_hash": "229d1c8196ca4584995b1f016801012d484d563f39cbf423002cef9a7370cfda",
+    "benchmark_id": "cab044a1772a093acc45c15998640737c0f135273c8ba3ad18fdc3a62ca6f6be",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-1k1k-hightpt-dynamo14-c2576-1p1d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/1k_1k/glm5-fp8-b200-sglang-dynamo14-1k1k-hightpt-c2576-1p1d",
+    "recipe_hash": "c63018fd4582051cc0255304d1ab08d69b8333b2e53429601d85aaa0a34809ba",
+    "benchmark_id": "719a5a33c9478c21ead657387a9247ad6002cde08631600639ca52814602714f",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-1k1k-hightpt-c576-1p4d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 40
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/1k_1k/glm5-fp8-b200-sglang-dynamo14-1k1k-hightpt-c576-1p4d",
+    "recipe_hash": "25c2ebb8774cb3cda47c38906be6bd90cb852c8e8754ef67ae24825cd5fcc068",
+    "benchmark_id": "5c0a5734f9c04155e85374acc8307399906f001e07e585e7344eea73be860aea",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-1k1k-hightpt-c800-1p3d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 32
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/1k_1k/glm5-fp8-b200-sglang-dynamo14-1k1k-hightpt-c800-1p3d",
+    "recipe_hash": "8ba07c1967e8db154dd2315adef3e536605be36f12417d0a0dfbd00e0b627d5e",
+    "benchmark_id": "de276ba22abd84d54c7a7698f7df95221972550b4342e736e98c53b02cc0eac8",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-1k1k-lowlat-c16-1p8d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/1k_1k/glm5-fp8-b200-sglang-dynamo14-1k1k-lowlat-c16-1p8d",
+    "recipe_hash": "67c4851a9fe450bcfbc9689157eee86020a94f0616a1b28ec0fe7cd5f9822947",
+    "benchmark_id": "97aa11d008e50349d0cbcc215eaa528749fe99a2f99ced1b1bf6dccd74c1e0ba",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-1k1k-lowlat-c512x256x128x64x32-1p8d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/1k_1k/glm5-fp8-b200-sglang-dynamo14-1k1k-lowlat-c512x256x128x64x32-1p8d",
+    "recipe_hash": "c94e8e7083bdbbaa92d568b778453bbec82e9292aa8b5e946eca3c5bd3544ab7",
+    "benchmark_id": "baa1c238bc3597812ae57afcb5d6453ef1c0726e7d8687591906820cb0315353",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-hightpt-c224-1p2d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 24
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-hightpt-c224-1p2d",
+    "recipe_hash": "0eb6363f8e57c9bc4c9f1944b461403920d19bdc8fd50552c8e6f22b0ef6f49d",
+    "benchmark_id": "434af2573699781ca54dc593bc0be472d7498d7041a9797fea38de27a2d3b6f5",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-8k1k-hightpt-dynamo14-c240-1p1d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-hightpt-c240-1p1d",
+    "recipe_hash": "123e9c4d74aa51b2f48321af8d96d994bbee3fe06bc8f4643ad859be024164b0",
+    "benchmark_id": "b1ac06c0546e6ca09b9b643491af855e501764df8666fdb080e16f1460546bbf",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-hightpt-c560-2p1d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 24
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-hightpt-c560-2p1d",
+    "recipe_hash": "d6f79e58142a67270fd5e673d3773025f9cc1aa9c8e2d3dc79d1a30d043b5924",
+    "benchmark_id": "a39a60cc20386dc8b90347b48d33b88319f5e71ccc8deb783aaf3e3b5dc54445",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c12-1p8d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c12-1p8d",
+    "recipe_hash": "878517de6dae73d957f5bfd2f942afb65668069d4ca9dd78e0e14726ce681a00",
+    "benchmark_id": "baf77c9f1e9bebd5c69bb96b868bb8029c10ed9a21e95f606eb3f22df26b2522",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c128-1p5d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 48
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c128-1p5d",
+    "recipe_hash": "b265bbb061e3581163030cc4c4756374a45ead6af68f898d1aa6b3c5097c9066",
+    "benchmark_id": "1ee2e4a8535596e4224f89d2bf6abc6e35c12c87620eadbf8ac885a60fab0d18",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c200-1p4d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 40
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c200-1p4d",
+    "recipe_hash": "f967b55ff6af9bcf46fe1c14ff4568e02b38757f268a9b28957d7f647974c37e",
+    "benchmark_id": "d6fce654a1f8129bdc2025d499f2b710b5ce6440d8d1abb32b895e9bb6c9495a",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c256-1p2d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 24
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c256-1p2d",
+    "recipe_hash": "bca2052c57faa32b3939d4766f7293ac54cfffca32f9dc27f3d87c733e1f133c",
+    "benchmark_id": "09c404d1052fe9ad9d7c7d02da57bc30c5aef05cb8d5bc5a84f06fae85bff8a7",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c256-1p3d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 32
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c256-1p3d",
+    "recipe_hash": "e0de8f0c842171e12ffc781798b6521880b443f135d55d91df750dc2aa511713",
+    "benchmark_id": "7bf69c8bf84439ad288404e5a6daf5fb50dafc3823eeaf2fd5d88f83a4715832",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c64-1p7d",
+    "model": "glm5-fp8",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 64
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/B200_k8s/Disagg/sglang_dynamo/8k_1k/glm5-fp8-b200-sglang-dynamo14-8k1k-lowlat-c64-1p7d",
+    "recipe_hash": "e3e66d21e423d37b89786a04e6f530e8664a0dd677d0a7a261806af44bfba9b7",
+    "benchmark_id": "b8c65d1bb5bf1908ea2b67cd789aef15b8b2cd4fd03674faf5490689bcd748a7",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ht-c1300-10p8d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/hightpt/glm5-gb300-dyn13-16k512-ht-c1300-10p8d",
+    "recipe_hash": "c546ab63718529808965335834e39e3754696fb5bc1c6137223f8e14329fabdf",
+    "benchmark_id": "63bb3c48d528a3edd21b0f9f1072ea50e260c094e064b73bdb5fa49c78d610c3",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ht-c1700-12p6d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/hightpt/glm5-gb300-dyn13-16k512-ht-c1700-12p6d",
+    "recipe_hash": "2c0729485eaf1e9fc6f607c65df67ac067730be8a413181dbc7c9f13e7558527",
+    "benchmark_id": "39e99a5d22439b24c3b5827bcd68f59b0e2e92c23279ef1e9d7d5b0b95313453",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ht-c2800-14p4d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/hightpt/glm5-gb300-dyn13-16k512-ht-c2800-14p4d",
+    "recipe_hash": "4f00181807a1aac98a90730bf5a90bf436ff24f95e0d8c74694e6f8374b3f5fb",
+    "benchmark_id": "0a75f9d3044fcbec287aba95a673b3ef2beb65a18457622c0d15b023969535dc",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ht-c900-8p10d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/hightpt/glm5-gb300-dyn13-16k512-ht-c900-8p10d",
+    "recipe_hash": "ccea77e5ea56ab6d4e2299875ce5b361c41683b85f1b8f1def46c77041f7c0da",
+    "benchmark_id": "0cd89b46ac1877066382bba25b012db3f288e18fa2a34978105082377d396173",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ll-c128-1p17d-bs8",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/lowlatency/glm5-gb300-dyn13-16k512-ll-c128-1p17d-bs8",
+    "recipe_hash": "584cde23e702e6d5f0f86d730f3f2990cf792f99229b0ff1dde9aa043d296824",
+    "benchmark_id": "e6e2a448753db9f81c89a0636fb84a9b088c36aeb9ac6b88abcb5991f073f5d0",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ll-c150-1p9d-bs15",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 40
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/lowlatency/glm5-gb300-dyn13-16k512-ll-c150-1p9d-bs15",
+    "recipe_hash": "3c2aa74785c8aede2ff8735add58e66d3b71d386d447ffba276ee91cadb6249f",
+    "benchmark_id": "15b0dc6c10cc209e23c458cb48f917a18bd21558fce09cf67d27f22113d4be13",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ll-c32-1p17d-bs8",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/lowlatency/glm5-gb300-dyn13-16k512-ll-c32-1p17d-bs8",
+    "recipe_hash": "5d5084633640a03a240d24aa01e31bad45df2e1644a3c33a188324adc1b4ed68",
+    "benchmark_id": "bd21c809f832c2fa4892b33f5aac43c031bf3cd8cb724ee3fda59780dc84a956",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-16k512-ll-c64-1p17d-bs8",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/16K_512/lowlatency/glm5-gb300-dyn13-16k512-ll-c64-1p17d-bs8",
+    "recipe_hash": "37d5906be6eedd3367f6113d2cb54be4c1efdfb3625442c0e55bb5a89e5be6a6",
+    "benchmark_id": "623c092d53d5ee80e3cc73b39637b3e7a5516b6a72e780c2d34c10342568181c",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-1k1k-ht-c5700-4p14d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/1k_1k/hightpt/glm5-gb300-dyn13-1k1k-ht-c5700-4p14d",
+    "recipe_hash": "5b15692e76cb7a3fc5619798ecb3c3180fbd974d984cbcb8666836eb2040b6f4",
+    "benchmark_id": "717e6e8311a96ce28d7f975cb3aa5f26933cebfa959ded00a274038c5dad7ed9",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-1k1k-ll-c128-1p17d-bs32",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/1k_1k/lowlatency/glm5-gb300-dyn13-1k1k-ll-c128-1p17d-bs32",
+    "recipe_hash": "c02da2d61c4af72b3ad51a8ec06e31d210bb8bb19cf9609ffeae10865b7112a2",
+    "benchmark_id": "5c615b071376b544ff56ab0c20fecdbdb308b5690c5f7332a16003b1583d09a8",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-1k1k-ll-c256-1p17d-bs32",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/1k_1k/lowlatency/glm5-gb300-dyn13-1k1k-ll-c256-1p17d-bs32",
+    "recipe_hash": "ed26efe26c9767eff98ac00c9e8d7003f1fe1a0a6dd524a235e4b8d2b6983c47",
+    "benchmark_id": "3f1e4e14f69d693ee1b2d093ba8b24189755ac70c1627b0f395eb1d3a4a57929",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-1k1k-ll-c512-1p17d-bs32",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/1k_1k/lowlatency/glm5-gb300-dyn13-1k1k-ll-c512-1p17d-bs32",
+    "recipe_hash": "fbc9fdca58da0896be90e5c7a0c81544989dbf625d0dd76a837de7fd5adc0e53",
+    "benchmark_id": "4bb39bb2be47d0b7000b79ac17d8bf3cda924996728674a0a019c5f5dadcab8c",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-1k1k-ll-c64-1p17d-bs32",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/1k_1k/lowlatency/glm5-gb300-dyn13-1k1k-ll-c64-1p17d-bs32",
+    "recipe_hash": "94dc26e38c4fa161c22a1e71d739f0d913100b7351e2c97a514a25501ea62838",
+    "benchmark_id": "a2f0192b5df920ec8a6a6a9bd07b918ea7f67853ae8811ff0f25e94b5f322d48",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ht-c1300-10p8d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/hightpt/glm5-gb300-dyn13-8k1k-ht-c1300-10p8d",
+    "recipe_hash": "e5cd1aef324b1801e92ae683918cbffecdbd58452e45c3bbe2e2da6c644b80b9",
+    "benchmark_id": "c710996939065c2e31d4f0b81e68d2095cc61965bd4a33d31daecf6d60bf93c8",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ht-c1700-12p6d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/hightpt/glm5-gb300-dyn13-8k1k-ht-c1700-12p6d",
+    "recipe_hash": "5147e5d19c3ea4ec8ea094af5d1daf7ac43e60b44dc8a04d26d6abc2799f508a",
+    "benchmark_id": "d982743f0c547429898039f8e00ebbc76e5db574f7b279ee31514c8970bcc5d5",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ht-c2800-14p4d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/hightpt/glm5-gb300-dyn13-8k1k-ht-c2800-14p4d",
+    "recipe_hash": "4c0678309d21e39b00dd8870081d2ea1cf2ad916532ed0939200e026aff10686",
+    "benchmark_id": "59819fff73bc99880f116cce4e6d9fcf5cf9d649c2d723a0cfeae5926acacd30",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ht-c900-8p10d",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/hightpt/glm5-gb300-dyn13-8k1k-ht-c900-8p10d",
+    "recipe_hash": "02376a691cda4567604d42682e27c9ac3d2b7f27ad32880041331e84409da98e",
+    "benchmark_id": "04caa23b96a59129f26b5cceb0d41fd1ed42abc230e81d2e3b062bad401004dd",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ll-c128-1p17d-bs8",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/lowlatency/glm5-gb300-dyn13-8k1k-ll-c128-1p17d-bs8",
+    "recipe_hash": "6553e1ea3dfa92eec64364a790ca997889163268ccf2c248ccc293e66cfa8fbc",
+    "benchmark_id": "11f149810f2ec04332f51ac2c17a0f6136b08b535ae230dfb3bcc7265de69a74",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ll-c150-1p9d-bs15",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 40
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/lowlatency/glm5-gb300-dyn13-8k1k-ll-c150-1p9d-bs15",
+    "recipe_hash": "65fa27b2567c1d4c5f1cbe8c1b5ccf7e79d75420da0318e9887e82cfdb37f580",
+    "benchmark_id": "58b0a01508e16f3b556212b2c5240d112ad6713ea2b3c20a30457914544fb689",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ll-c32-1p17d-bs8",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/lowlatency/glm5-gb300-dyn13-8k1k-ll-c32-1p17d-bs8",
+    "recipe_hash": "e29c0dda6148f6fc9977203a4615ac686dd022e5ea3328eac188233ca743348d",
+    "benchmark_id": "fefacbf938a64acb47e51ac3dfc7bf96117bdd2566c9826ba7774a24a2979095",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "glm5-gb300-dyn13-8k1k-ll-c64-1p17d-bs8",
+    "model": "glm5-fp8",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.3.0",
+      "image_digest": "sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:04b328da910ea84550a47757bf6eb79ee0da07d01fe336b89cab6d5c00bf8920",
+      "source_frameworks": {
+        "dynamo": "1.3.0",
+        "sglang": "0.5.14"
+      }
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung"
+    },
+    "requires": {
+      "gpu": {
+        "count": 72
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/Glm5/Gb300_k8s/Disagg/sglang_dynamo/8k_1k/lowlatency/glm5-gb300-dyn13-8k1k-ll-c64-1p17d-bs8",
+    "recipe_hash": "32e404143483615a08664e60fbddaf860fdb6b8071810be8677cdd030c3baaa8",
+    "benchmark_id": "b3ee84eeeb50ddaef246b4ffe51e0e802acbd878002ccef3c02a82d611db964c",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-nvfp4-b200-sglang-dynamo14-10k16k-1p1d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "cache": {
+        "size": "800Gi",
+        "access_mode": "rwx"
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/B200_k8s/Disagg/sglang_dynamo/10k16k/nemotron-ultra-nvfp4-b200-sglang-dynamo14-10k16k-1p1d",
+    "recipe_hash": "ce8e84356f0884c991c469b877cf67e67efb679e20dc01383a386fdebd5b3bf3",
+    "benchmark_id": "baf8a32834a756eff8fc71b4f7be563f68522a12ba42b64a2bdbda55b125694b",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-nvfp4-b200-sglang-dynamo14-50k2k-1p1d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "cache": {
+        "size": "800Gi",
+        "access_mode": "rwx"
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/B200_k8s/Disagg/sglang_dynamo/50k2k/nemotron-ultra-nvfp4-b200-sglang-dynamo14-50k2k-1p1d",
+    "recipe_hash": "7113aeff3ea9054b63a66b1ab389a76f1ca7922f60f991aee5c8c036eb034b46",
+    "benchmark_id": "46f50067f0b5cf257f8c6b6e5674cafc4313af0474be189284fdb801f26121c4",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-nvfp4-b200-sglang-dynamo14-8k64k-1p1d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "B200",
+    "arch": "amd64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "cache": {
+        "size": "800Gi",
+        "access_mode": "rwx"
+      },
+      "tolerations": [
+        "nvidia.com/gpu",
+        "dedicated"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/B200_k8s/Disagg/sglang_dynamo/8k64k/nemotron-ultra-nvfp4-b200-sglang-dynamo14-8k64k-1p1d",
+    "recipe_hash": "41037ba35d4fc60dd176925c5578328e2c98d27b23164f63aae3222389afe047",
+    "benchmark_id": "3bd5b03ce3e9527e07180aa3445a300998013f4b91d6b234106df4f8c57621c8",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-10k16k-1p1d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 8
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/10k16k/nemotron-ultra-gb300-sglang-dynamo14-10k16k-1p1d",
+    "recipe_hash": "e8ff67ce7639685a6671367fd15071c653fad98b81a7e20141ffcdcd9a4fd9ca",
+    "benchmark_id": "9f2c77978bf4e746d792e5354ef37f0b89178a9efec914a0b5420691d271c2e6",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-10k16k-1p3d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/10k16k/nemotron-ultra-gb300-sglang-dynamo14-10k16k-1p3d",
+    "recipe_hash": "01b899a11bd6fcd29244d18cda8eebfe24d0cbd6f8025546e10c79d3addc78f2",
+    "benchmark_id": "6da4fbf11cec85fe73be77dc27d7612b1d4332a11b6bb99e1b1d172a6842bd80",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-10k16k-4p4d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 32
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/10k16k/nemotron-ultra-gb300-sglang-dynamo14-10k16k-4p4d",
+    "recipe_hash": "978c7d025a3f870af45e9c69001ce2e392a5656a1ec608e3bea4233f14ec622f",
+    "benchmark_id": "4c74a0f969e98d809c7b53d9db3117f6bf90c55d035d937b416df5b3036af797",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-50k2k-10p2d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 48
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/50k2k/nemotron-ultra-gb300-sglang-dynamo14-50k2k-10p2d",
+    "recipe_hash": "68246998d124d9df329c0a7235bdcf61d4a030a0eb20482a1c066c7c13881381",
+    "benchmark_id": "8c59419cd80b49b5f558cda17b6a352fc74c82ed6537d10b6235a404d6e872b4",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-50k2k-1p1d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 8
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/50k2k/nemotron-ultra-gb300-sglang-dynamo14-50k2k-1p1d",
+    "recipe_hash": "ca5d31270b42ac5a4e534ab4b49b5e7375f407c9ed924acd90b3c9368a7d55e0",
+    "benchmark_id": "7fa07f7eb9293f1999a9a28243fa84668b755faab915b08e9a6e7b400f3306f6",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-50k2k-8p2d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 40
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/50k2k/nemotron-ultra-gb300-sglang-dynamo14-50k2k-8p2d",
+    "recipe_hash": "a4caf379298968f2f8255331cb959801072aa5b06668c76d9467a6b127077b5e",
+    "benchmark_id": "9ea2f8d5bfd97c6c08f9859636e9957f5af5967f04b9002e868213544f715208",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-8k64k-1p1d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 8
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/8k64k/nemotron-ultra-gb300-sglang-dynamo14-8k64k-1p1d",
+    "recipe_hash": "a7991927d584cad4a36b433d875ebd7fa6bc1066d20f792505e68e34586b8e8d",
+    "benchmark_id": "f1e89811f186382b7f92cf845b7c7ba49591a2c1c89db6f1681febcbf401ef00",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-8k64k-1p3d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 16
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/8k64k/nemotron-ultra-gb300-sglang-dynamo14-8k64k-1p3d",
+    "recipe_hash": "11da41c0285ed55d4b0c7c963e3f8dd1caeda6fc7122a3bec1e2feec3d403ce5",
+    "benchmark_id": "4c10011e53a65e8010015c2738ff1887fc0a14d035b7f4b415f926a1a376d749",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  },
+  {
+    "name": "nemotron-ultra-gb300-sglang-dynamo14-8k64k-4p4d",
+    "model": "nemotron-ultra-nvfp4",
+    "gpu_type": "GB300",
+    "arch": "arm64",
+    "engine": "sglang",
+    "serving_mode": "disaggregated",
+    "framework": "dynamo",
+    "scenario": "llm-perf",
+    "distribution": "synthetic",
+    "mode": "synthetic",
+    "launcher": "aiperf",
+    "goal": "pareto",
+    "status": "wip",
+    "results_link": "./RESULTS.md",
+    "provenance": {
+      "schema_version": "k8s.llm-perf.v1",
+      "official": false,
+      "source_image_tag": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1",
+      "image_digest": "sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9",
+      "image_ref": "nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9"
+    },
+    "exemplar": {
+      "metric": "pareto_geomean",
+      "unit": "geomean(tps/gpu*tps/user)",
+      "reference": null,
+      "tolerance_pct": 5,
+      "comparison": "point-by-point geomean g(p)=sqrt(Output-TPS/GPU * Output-TPS/user) per rung; scalar = geomean over rungs"
+    },
+    "requires": {
+      "gpu": {
+        "count": 32
+      },
+      "rdma": true,
+      "infra": [
+        "etcd",
+        "nats"
+      ],
+      "tolerations": [
+        "nvidia.com/gpu"
+      ]
+    },
+    "_path": "inference/kubernetes/llm-serving/nemotron_ultra_disagg/Gb300_k8s/Disagg/sglang_dynamo/8k64k/nemotron-ultra-gb300-sglang-dynamo14-8k64k-4p4d",
+    "recipe_hash": "6b3e512b728c041376b1412511d1f968e49d16197b95731432785228cc9eb99f",
+    "benchmark_id": "8ccbb88eb5d37a8b0eaf0ccacebe623759e5de41ea7da1a4553bcdc1079c5444",
+    "_tuning": false,
+    "_wall_h": "",
+    "_gpu_h": ""
+  }
+]

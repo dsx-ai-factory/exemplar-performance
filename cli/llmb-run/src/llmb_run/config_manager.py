@@ -6,6 +6,7 @@
 import logging
 import os
 import pathlib
+import shutil
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Dict
@@ -509,23 +510,19 @@ def get_cluster_config() -> ClusterConfig:
     config['cwd'] = pathlib.Path.cwd()
     # Resolve and validate Slurm targets once during load, then expose typed config object.
     cluster_config = ClusterConfig.from_dict(config)
-    _export_kubeconfig(cluster_config)
+    if cluster_config.execution_target == ExecutionTarget.KUBERNETES:
+        _configure_kubernetes_environment(cluster_config)
     return cluster_config
 
 
-def _export_kubeconfig(config: ClusterConfig) -> None:
-    """Make kubectl/nvcrectl use the kubeconfig the install was validated against.
-
-    Every runtime kubectl/nvcrectl call (launch, status polling, logs, cancel, and the
-    launch.sh subprocess that submits the WorkloadRun) inherits this process's environment,
-    so exporting KUBECONFIG once here covers all of them. Without it they use the ambient
-    default context, which can be a different cluster.
-    """
-    kubeconfig = (
-        (config.extras.get('kubernetes') or {}).get('kubeconfig')
-        if config.execution_target == ExecutionTarget.KUBERNETES
-        else None
-    )
+def _configure_kubernetes_environment(config: ClusterConfig) -> None:
+    """Share the client and kubeconfig with runtime commands and launch scripts."""
+    kubeconfig = (config.extras.get('kubernetes') or {}).get('kubeconfig')
     if kubeconfig:
         os.environ['KUBECONFIG'] = os.path.expanduser(str(kubeconfig))
         logger.debug(f"Using kubeconfig from cluster config: {os.environ['KUBECONFIG']}")
+
+    bin_dir = pathlib.Path(config.llmb_install).expanduser().resolve() / 'bin'
+    if not shutil.which('nvcrectl') and shutil.which('nvcrectl', path=str(bin_dir)):
+        path = os.environ.get('PATH', os.defpath)
+        os.environ['PATH'] = os.pathsep.join(filter(None, (path, str(bin_dir))))

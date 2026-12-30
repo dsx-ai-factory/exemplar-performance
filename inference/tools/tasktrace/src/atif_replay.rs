@@ -8,6 +8,7 @@
 //! dialects whose offline semantics are defined by this repository, preserves
 //! source-outcome mismatches as evidence, and stops after the first timeout.
 
+use crate::step_range::StepRange;
 use crate::timebase::{
     clock_reference, monotonic_ns, realtime_midpoint_and_uncertainty, realtime_ns,
 };
@@ -23,23 +24,43 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU64;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const REPLAY_SCHEMA_VERSION: &str = "offline-atif-trajectory-replay.v1";
-pub const PACING_MODES: &[&str] = &["recorded", "unpaced", "llm-gaps"];
+pub const PACING_CHOICES: &str = "'recorded', 'unpaced', 'llm-gaps', 'llm-gaps=SCALE' (0 < SCALE <= 1000), 'llm-gaps-fixed=MS' (0 < MS <= 86400000)";
+/// The canonical spelling of a pacing mode, or `None` when it is not one.
+pub fn normalized_pacing(value: &str) -> Option<String> {
+    Pacing::parse(value).map(Pacing::display_string)
+}
+/// Largest `llm-gaps=SCALE`, so a scaled wait always fits in a `Duration`.
+const MAX_LLM_GAP_SCALE: f64 = 1000.0;
+/// Largest `llm-gaps-fixed=MS`: one day.
+const MAX_LLM_GAP_FIXED_MS: f64 = 86_400_000.0;
 const DEFAULT_WRITE_STDIN_YIELD_SEC: f64 = 5.0;
+/// Codex's bounds on an empty `write_stdin` poll (Codex 0.81.0+; the cap is
+/// its default background-terminal limit from 0.105.0).
+const CODEX_EMPTY_POLL_MIN_YIELD_SEC: f64 = 5.0;
+const CODEX_EMPTY_POLL_MAX_YIELD_SEC: f64 = 300.0;
+/// Under `unpaced`, an empty poll whose recording saw the session exit waits
+/// for that exit until the session has run this many times its recorded run.
+const UNPACED_RECORDED_EXIT_WAIT_FACTOR: f64 = 2.0;
 const PREVIEW_LENGTH: usize = 1000;
 const MINI_SWE_AGENT_ORIGINAL_FORMAT: &str = "mini-swe-agent-1.1";
 const CLAUDE_CODE_AGENT_NAME: &str = "claude-code";
+const PI_AGENT_NAME: &str = "pi";
+const PI_READ_MAX_BYTES: usize = 50 * 1024;
+const PI_READ_MAX_LINES: usize = 2000;
 const CONTROLLER_ENV_VARS_MARKER: &str = "TASKTRACE_CONTROLLER_ENV_VARS";
 const WORKLOAD_ENV_PREFIX: &str = "TASKTRACE_WORKLOAD_ENV_";
 const WORKLOAD_ENV_PRESENT_PREFIX: &str = "TASKTRACE_WORKLOAD_ENV_PRESENT_";
@@ -60,11 +81,17 @@ pub(crate) fn is_supported_tool(tool: &str) -> bool {
             | "claude_glob"
             | "claude_task_stop"
             | "claude_task_output"
+            | "pi_read"
+            | "pi_write"
+            | "pi_edit"
     )
 }
 
 pub(crate) fn is_source_executed_supported_action(action: &AtifAction) -> bool {
-    is_supported_tool(&action.tool) && source_outcome(action).status != "skipped_not_executed"
+    is_supported_tool(&action.tool)
+        && source_outcome(action).status != "skipped_not_executed"
+        && !(action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME)
+            && action.observation.is_null())
 }
 
 fn is_metadata_tool(tool: &str) -> bool {
@@ -159,6 +186,10 @@ pub struct AtifAction {
     pub code_mode: bool,
     pub parallel_group_id: Option<String>,
     pub source_agent_original_format: Option<String>,
+    pub source_cwd: Option<String>,
+    /// Claude Code subagent call (`extra.is_sidechain`, or in an embedded subagent
+    /// trajectory); its `cd` does not move the shell.
+    pub source_sidechain: bool,
     pub arguments: Map<String, Value>,
     pub observation: Value,
     pub observation_text: String,
@@ -203,8 +234,6 @@ pub struct AtifTrajectory {
     pub session_id: Option<String>,
     pub subagent_trajectories_flattened: usize,
     pub actions: Vec<AtifAction>,
-    // Retain node provenance even when a nested Codex exec node has no actions.
-    pub contains_codex_exec: bool,
 }
 
 impl AtifTrajectory {
@@ -226,34 +255,45 @@ impl AtifTrajectory {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pacing {
     Recorded,
     Unpaced,
-    LlmGaps,
+    /// Multiplier on each recorded LLM gap.
+    LlmGaps(f64),
+    /// Milliseconds to wait in place of each recorded LLM gap.
+    LlmGapsFixed(f64),
 }
 
 impl Pacing {
-    fn parse(value: &str) -> Result<Self, ReplayError> {
-        let value = crate::pacing::canonical(value);
-        if !PACING_MODES.contains(&value) {
-            return Err(ReplayError::new(format!(
-                "unsupported pacing mode: {value:?}"
-            )));
+    /// Callers report a `None` with `PACING_CHOICES`, which states each limit.
+    fn parse(value: &str) -> Option<Self> {
+        let in_range = |text: &str, max: f64| {
+            text.parse::<f64>()
+                .ok()
+                .filter(|number| *number > 0.0 && *number <= max)
+        };
+        if let Some(scale) = value.strip_prefix("llm-gaps=") {
+            return in_range(scale, MAX_LLM_GAP_SCALE).map(Self::LlmGaps);
+        }
+        if let Some(ms) = value.strip_prefix("llm-gaps-fixed=") {
+            return in_range(ms, MAX_LLM_GAP_FIXED_MS).map(Self::LlmGapsFixed);
         }
         match value {
-            "recorded" => Ok(Self::Recorded),
-            "unpaced" => Ok(Self::Unpaced),
-            "llm-gaps" => Ok(Self::LlmGaps),
-            _ => unreachable!("validated ATIF pacing mode"),
+            "recorded" => Some(Self::Recorded),
+            "unpaced" => Some(Self::Unpaced),
+            "llm-gaps" => Some(Self::LlmGaps(1.0)),
+            _ => None,
         }
     }
 
-    fn as_str(self) -> &'static str {
+    fn display_string(self) -> String {
         match self {
-            Self::Recorded => "recorded",
-            Self::Unpaced => "unpaced",
-            Self::LlmGaps => "llm-gaps",
+            Self::Recorded => "recorded".to_owned(),
+            Self::Unpaced => "unpaced".to_owned(),
+            Self::LlmGaps(scale) if scale == 1.0 => "llm-gaps".to_owned(),
+            Self::LlmGaps(scale) => format!("llm-gaps={scale}"),
+            Self::LlmGapsFixed(ms) => format!("llm-gaps-fixed={ms}"),
         }
     }
 }
@@ -267,6 +307,8 @@ pub struct ReplayOptions {
     pub artifacts_dir: Option<PathBuf>,
     pub action_output_dir: Option<PathBuf>,
     pub patch_roots: Vec<PathBuf>,
+    /// Replay report of the earlier steps, whose Claude Code shell this replay continues.
+    pub claude_shell_from: Option<PathBuf>,
 }
 
 impl ReplayOptions {
@@ -278,6 +320,7 @@ impl ReplayOptions {
             artifacts_dir: None,
             action_output_dir: None,
             patch_roots: Vec::new(),
+            claude_shell_from: None,
         }
     }
 }
@@ -445,6 +488,9 @@ fn text_content(value: &Value) -> String {
 }
 
 fn source_agent_original_format(agent: &Map<String, Value>) -> Option<String> {
+    if agent.get("name").and_then(Value::as_str) == Some(PI_AGENT_NAME) {
+        return Some(PI_AGENT_NAME.to_owned());
+    }
     agent
         .get("extra")
         .and_then(Value::as_object)
@@ -2271,10 +2317,12 @@ fn canonical_tool(tool: &str, original_format: Option<&str>, claude_code: bool) 
         }
         .to_owned();
     }
-    if original_format == Some(MINI_SWE_AGENT_ORIGINAL_FORMAT) && tool == "bash" {
-        "exec_command".to_owned()
-    } else {
-        tool.to_owned()
+    match (original_format, tool) {
+        (Some(MINI_SWE_AGENT_ORIGINAL_FORMAT | PI_AGENT_NAME), "bash") => "exec_command".to_owned(),
+        (Some(PI_AGENT_NAME), "read") => "pi_read".to_owned(),
+        (Some(PI_AGENT_NAME), "write") => "pi_write".to_owned(),
+        (Some(PI_AGENT_NAME), "edit") => "pi_edit".to_owned(),
+        _ => tool.to_owned(),
     }
 }
 
@@ -2285,7 +2333,10 @@ fn canonical_arguments(
     claude_code: bool,
 ) -> Map<String, Value> {
     if ((claude_code && source_tool == "Bash")
-        || (original_format == Some(MINI_SWE_AGENT_ORIGINAL_FORMAT) && source_tool == "bash"))
+        || (matches!(
+            original_format,
+            Some(MINI_SWE_AGENT_ORIGINAL_FORMAT | PI_AGENT_NAME)
+        ) && source_tool == "bash"))
         && !arguments.contains_key("cmd")
     {
         if let Some(Value::String(command)) = arguments.get("command") {
@@ -2361,6 +2412,58 @@ fn call_observation(
     Err(ReplayError::new(format!(
         "ATIF tool call {call_id:?} has no exact observation binding"
     )))
+}
+
+fn pi_call_observation(
+    step: &Map<String, Value>,
+    call_id: Option<&str>,
+) -> Result<Value, ReplayError> {
+    if step.get("observation").map_or(true, Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let Some(call_id) = call_id.filter(|id| !id.is_empty()) else {
+        return Err(ReplayError::new("Pi tool call has no tool_call_id"));
+    };
+    if step
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map_or(true, |calls| {
+            calls
+                .iter()
+                .filter(|call| call.get("tool_call_id").and_then(Value::as_str) == Some(call_id))
+                .count()
+                != 1
+        })
+    {
+        return Err(ReplayError::new("Pi tool call identity is duplicated"));
+    }
+    let matches = step
+        .get("observation")
+        .and_then(|observation| observation.get("results"))
+        .and_then(Value::as_array)
+        .map(|results| {
+            results
+                .iter()
+                .filter(|result| {
+                    result.get("source_call_id").and_then(Value::as_str) == Some(call_id)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    match matches.as_slice() {
+        [result] => Ok((*result).clone()),
+        [] => Ok(Value::Null),
+        _ => Err(ReplayError::new(format!(
+            "Pi tool call {call_id:?} has duplicate observations"
+        ))),
+    }
+}
+
+fn pi_result_is_error(observation: &Value) -> Option<bool> {
+    observation
+        .get("extra")
+        .and_then(|extra| extra.get("isError"))
+        .and_then(Value::as_bool)
 }
 
 fn mini_swe_call_observation(
@@ -2600,6 +2703,226 @@ fn safe_claude_monitor_literal(value: &str) -> bool {
     nonempty
 }
 
+/// Read the absolute directory Claude Code's shell was in when the step started (`extra.cwd`).
+fn claude_step_cwd(
+    step: &Map<String, Value>,
+    step_id: &Value,
+) -> Result<Option<String>, ReplayError> {
+    match step.get("extra").and_then(|extra| extra.get("cwd")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(cwd)) if !cwd.contains('\0') && Path::new(cwd).is_absolute() => {
+            Ok(Some(cwd.clone()))
+        }
+        Some(_) => Err(ReplayError::new(format!(
+            "Claude Code step {step_id} extra.cwd is not an absolute path"
+        ))),
+    }
+}
+
+/// Claude Code's shell directory as replay reproduces it. A foreground Bash call
+/// that succeeds somewhere other than where it started moves the shell; a
+/// subagent's call never does. A step's `extra.cwd` is taken when the model issued
+/// the call, so it predates the `cd` of an earlier call of the same response.
+#[derive(Default)]
+struct ClaudeShellCwd {
+    current: Option<String>,
+    /// `extra.cwd` of the previous main-agent call.
+    previous_snapshot: Option<String>,
+}
+
+impl ClaudeShellCwd {
+    /// Continue from the shell an earlier replay of the same session recorded in its report.
+    fn continuing(path: &Path, session_id: &Option<String>) -> Result<Self, ReplayError> {
+        let unreadable = |error: String| {
+            ReplayError::new(format!(
+                "unable to read the Claude Code shell from {}: {error}",
+                path.display()
+            ))
+        };
+        let report = fs::read(path).map_err(|error| unreadable(error.to_string()))?;
+        let report: Value = serde_json::from_slice(&report)
+            .map_err(|error: serde_json::Error| unreadable(error.to_string()))?;
+        if report["schema_version"] != REPLAY_SCHEMA_VERSION || !report["summary"].is_object() {
+            return Err(unreadable("it is not an ATIF replay report".to_owned()));
+        }
+        if report["source_session_id"] != json!(session_id) {
+            return Err(unreadable("it replays another session".to_owned()));
+        }
+        let shell = &report["summary"]["claude_shell"];
+        let directory = |name: &str| match &shell[name] {
+            Value::Null => Ok(None),
+            Value::String(directory) if Path::new(directory).is_absolute() => {
+                Ok(Some(directory.clone()))
+            }
+            _ => Err(unreadable(format!(
+                "summary.claude_shell.{name} is not an absolute path"
+            ))),
+        };
+        Ok(Self {
+            current: directory("cwd")?,
+            previous_snapshot: directory("snapshot")?,
+        })
+    }
+
+    /// What a replay of the next steps continues from, unless it starts in `default` anyway.
+    fn report(&self, default: &str) -> Option<Value> {
+        let current = self.current.as_ref()?;
+        (current != default || self.previous_snapshot.is_some())
+            .then(|| json!({"cwd": current, "snapshot": self.previous_snapshot}))
+    }
+
+    /// Where a main-agent call starts: in its snapshot when that changed since the
+    /// previous call, and otherwise where the replayed shell is, at first `default`.
+    fn start(&mut self, snapshot: Option<&str>, default: &str) -> String {
+        match snapshot {
+            Some(snapshot) if self.previous_snapshot.as_deref() != Some(snapshot) => {
+                self.previous_snapshot = Some(snapshot.to_owned());
+                self.current = Some(snapshot.to_owned());
+                snapshot.to_owned()
+            }
+            _ => self
+                .current
+                .get_or_insert_with(|| snapshot.unwrap_or(default).to_owned())
+                .clone(),
+        }
+    }
+
+    fn finished(
+        &mut self,
+        action: &AtifAction,
+        expected: &SourceOutcome,
+        outcome: &Map<String, Value>,
+    ) {
+        // A recorded failure means Claude Code's `pwd -P` never ran.
+        if expected.status == "ok" {
+            if let Some(end) = outcome.get("replay_end_cwd").and_then(Value::as_str) {
+                self.current = Some(end.to_owned());
+            }
+        }
+        if let Some(reset) = claude_shell_reset(action) {
+            self.current = Some(reset.to_owned());
+        }
+    }
+}
+
+/// The directory in the `Shell cwd was reset to DIR` notice Claude Code adds to a
+/// Bash call's stderr when the shell left the allowed directories.
+fn claude_shell_reset(action: &AtifAction) -> Option<&str> {
+    if action.source_tool != "Bash" {
+        return None;
+    }
+    let stderr = match action
+        .observation
+        .pointer("/extra/tool_result_metadata/tool_use_result/stderr")
+    {
+        Some(stderr) => stderr.as_str()?,
+        // Harbor's text form keeps stderr in a `[stderr]` section.
+        None => {
+            let (_, stderr) = action.observation_text.split_once("\n[stderr]\n")?;
+            let markers = [
+                "\n[exit_code]",
+                "\n[interrupted]",
+                "\n[is_image]",
+                "\n[metadata]",
+            ];
+            let end = markers
+                .iter()
+                .filter_map(|marker| stderr.find(marker))
+                .min();
+            &stderr[..end.unwrap_or(stderr.len())]
+        }
+    };
+    let line = stderr.trim_end().lines().last()?;
+    let directory = line.rsplit_once("Shell cwd was reset to ")?.1;
+    Path::new(directory).is_absolute().then_some(directory)
+}
+
+/// Where a Claude Code Bash command left the shell, when it is not where it started.
+fn claude_shell_end(cwd_file: &Path, start: &Path) -> Result<Option<String>, ReplayError> {
+    let end = match fs::read_to_string(cwd_file) {
+        Ok(end) => end,
+        // The command failed, so `pwd -P` did not run.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    fs::remove_file(cwd_file)?;
+    let end = end.trim_end_matches('\n');
+    // The command may have removed the directory it started in.
+    let moved = fs::canonicalize(start).map_or(true, |start| start != Path::new(end));
+    Ok((moved && Path::new(end).is_dir()).then(|| end.to_owned()))
+}
+
+/// Directory a Claude Code Grep or Glob resolves a missing or relative `path` from.
+fn claude_search_base(action: &AtifAction) -> Option<&str> {
+    match action.arguments.get("path") {
+        Some(Value::String(path)) if Path::new(path).is_absolute() => None,
+        _ => action.source_cwd.as_deref(),
+    }
+}
+
+/// Path a Claude Code file tool used, resolved from the recorded directory when relative.
+fn claude_recorded_file_path(action: &AtifAction) -> Option<String> {
+    let path = action.arguments.get("file_path").and_then(Value::as_str)?;
+    Some(match action.source_cwd.as_deref() {
+        Some(cwd) if !Path::new(path).is_absolute() => {
+            Path::new(cwd).join(path).to_string_lossy().into_owned()
+        }
+        _ => path.to_owned(),
+    })
+}
+
+/// Path a Claude Code Grep or Glob searched, resolved from the recorded directory when relative.
+fn claude_recorded_search_path(action: &AtifAction) -> Option<String> {
+    let path = action.arguments.get("path").and_then(Value::as_str);
+    match (path, claude_search_base(action)) {
+        (Some(path), Some(base)) if !path.contains('\0') => {
+            Some(Path::new(base).join(path).to_string_lossy().into_owned())
+        }
+        (path, base) => path.or(base).map(str::to_owned),
+    }
+}
+
+/// Report a Grep or Glob whose recorded directory is missing as a launch failure.
+fn missing_recorded_search_root(action: &AtifAction) -> Option<Map<String, Value>> {
+    let root = claude_search_base(action)?;
+    if Path::new(root).is_dir() {
+        return None;
+    }
+    Some(Map::from_iter([
+        ("status".to_owned(), json!("failed")),
+        ("returncode".to_owned(), Value::Null),
+        (
+            "stderr_preview".to_owned(),
+            json!(format!(
+                "ATIF action {} workdir does not exist: {root}",
+                action.index
+            )),
+        ),
+        ("launch_failed".to_owned(), json!(true)),
+        ("command_executed".to_owned(), json!(false)),
+    ]))
+}
+
+/// Claude Code's readings of exit 1 from grep/rg, find, diff and test.
+const CLAUDE_EXIT_1_INTERPRETATIONS: [&str; 4] = [
+    "No matches found",
+    "Some directories were inaccessible",
+    "Files differ",
+    "Condition is false",
+];
+
+/// Claude Code's reading of a non-zero Bash exit, recorded instead of the exit code.
+fn claude_return_code_interpretation(action: &AtifAction) -> Option<&str> {
+    if action.source_tool != "Bash" {
+        return None;
+    }
+    action
+        .observation
+        .pointer("/extra/tool_result_metadata/tool_use_result/returnCodeInterpretation")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
 fn claude_result_is_error(observation: &Value) -> Option<bool> {
     observation
         .get("extra")
@@ -2677,9 +3000,22 @@ fn claude_bash_timeout(arguments: &Map<String, Value>) -> Result<Option<f64>, Re
     Ok(Some(timeout / 1000.0))
 }
 
+fn pi_bash_timeout(arguments: &Map<String, Value>) -> Result<Option<f64>, ReplayError> {
+    let Some(value) = arguments.get("timeout") else {
+        return Ok(None);
+    };
+    value
+        .as_f64()
+        .filter(|timeout| timeout.is_finite() && *timeout > 0.0 && *timeout <= 2_147_483.647)
+        .map(Some)
+        .ok_or_else(|| ReplayError::new("Pi bash timeout must be a valid positive number"))
+}
+
 struct TrajectoryNode<'a> {
     id: String,
     value: &'a Map<String, Value>,
+    /// The top-level trajectory rather than an embedded subagent's.
+    root: bool,
 }
 
 fn collect_trajectory_nodes<'a>(
@@ -2704,6 +3040,7 @@ fn collect_trajectory_nodes<'a>(
     nodes.push(TrajectoryNode {
         id: id.clone(),
         value,
+        root,
     });
     let children = match value.get("subagent_trajectories") {
         None | Some(Value::Null) => &[][..],
@@ -3439,12 +3776,6 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
     let subagent_trajectories_flattened = normalization
         .as_ref()
         .map_or(nodes.len() - 1, |value| value.source_ids.len() - 1);
-    let contains_codex_exec = nodes.iter().any(|node| {
-        node.value
-            .get("agent")
-            .and_then(Value::as_object)
-            .is_some_and(is_codex_code_mode)
-    });
     let mut actions = Vec::new();
     let mut background_task_ids = BTreeSet::new();
     let mut claude_orchestration_ids = BTreeSet::new();
@@ -3467,6 +3798,7 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
         } else {
             source_agent_original_format(&node_agent)
         };
+        let pi = node_original_format.as_deref() == Some(PI_AGENT_NAME);
         let steps = node
             .value
             .get("steps")
@@ -3487,6 +3819,8 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
                     )))
                 }
             };
+            let pi_parallel_group_id =
+                (pi && tool_calls.len() > 1).then(|| format!("{}:step-{step_number}:pi", node.id));
             let telemetry_only = match step
                 .get("extra")
                 .and_then(|extra| extra.get("riptide_telemetry_only"))
@@ -3575,6 +3909,11 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
                         "unsupported Claude Code tool: {source_tool}"
                     )));
                 }
+                if pi && !matches!(source_tool, "bash" | "read" | "write" | "edit") {
+                    return Err(ReplayError::new(format!(
+                        "unsupported Pi tool: {source_tool}"
+                    )));
+                }
                 if claude_code
                     && source_tool == "Bash"
                     && arguments.get("dangerouslyDisableSandbox") == Some(&Value::Bool(true))
@@ -3593,11 +3932,22 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
                     )?
                 } else if claude_code {
                     call_observation(step, tool_call.get("tool_call_id").and_then(Value::as_str))?
+                } else if pi {
+                    pi_call_observation(
+                        step,
+                        tool_call.get("tool_call_id").and_then(Value::as_str),
+                    )?
                 } else {
                     step.get("observation").cloned().unwrap_or(Value::Null)
                 };
                 if mini_swe {
                     mini_swe_result(&observation)?;
+                }
+                if pi && !observation.is_null() && pi_result_is_error(&observation).is_none() {
+                    return Err(ReplayError::new(format!(
+                        "Pi result for action {} has no boolean extra.isError",
+                        actions.len() + 1
+                    )));
                 }
                 let consistent_result_error = if claude_code {
                     claude_consistent_result_is_error(&observation)?
@@ -3631,7 +3981,9 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
                     (claude_code && source_tool == "Bash" && consistent_result_error != Some(true))
                         .then(|| claude_background_task_id(&observation))
                         .flatten();
-                claude_bash_timeout(&arguments)?;
+                if claude_code && source_tool == "Bash" {
+                    claude_bash_timeout(&arguments)?;
+                }
                 if claude_code
                     && matches!(source_tool, "TaskStop" | "TaskOutput")
                     && consistent_result_error != Some(true)
@@ -3772,6 +4124,8 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
                             code_mode: true,
                             parallel_group_id: nested_action.parallel_group_id,
                             source_agent_original_format: node_original_format.clone(),
+                            source_cwd: None,
+                            source_sidechain: false,
                             arguments: nested_action.arguments,
                             observation_text: text_content(&nested_observation),
                             observation: nested_observation,
@@ -3779,6 +4133,11 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
                     }
                 } else {
                     let index = actions.len() + 1;
+                    let source_cwd = if claude_code {
+                        claude_step_cwd(step, &step_id)?
+                    } else {
+                        None
+                    };
                     let code_mode_metadata = code_mode && is_code_mode_metadata_tool(source_tool);
                     let orchestration_metadata = claude_code
                         && matches!(source_tool, "TaskStop" | "TaskOutput")
@@ -3807,8 +4166,16 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
                             source_tool.to_owned()
                         },
                         code_mode: code_mode_metadata,
-                        parallel_group_id: None,
+                        parallel_group_id: pi_parallel_group_id.clone(),
                         source_agent_original_format: node_original_format.clone(),
+                        source_cwd,
+                        source_sidechain: claude_code
+                            && (!node.root
+                                || step
+                                    .get("extra")
+                                    .and_then(|extra| extra.get("is_sidechain"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true)),
                         arguments: canonical_arguments(
                             arguments,
                             source_tool,
@@ -3858,28 +4225,16 @@ pub fn read_trajectory(path: &Path) -> Result<AtifTrajectory, ReplayError> {
             .map(str::to_owned),
         subagent_trajectories_flattened,
         actions,
-        contains_codex_exec,
     })
 }
 
 pub fn validate_supported_actions(trajectory: &AtifTrajectory) -> Result<(), ReplayError> {
-    if trajectory.contains_codex_exec
-        || is_codex_code_mode(&trajectory.agent)
-        || trajectory.actions.iter().any(|action| action.code_mode)
-    {
+    if trajectory.actions.iter().any(|action| {
+        matches!(action.tool.as_str(), "pi_read" | "pi_write" | "pi_edit")
+            && action.source_agent_original_format.as_deref() != Some(PI_AGENT_NAME)
+    }) {
         return Err(ReplayError::new(
-            "Codex exec ATIF replay and profiling are not supported in release 26.10",
-        ));
-    }
-    if is_claude_code(&trajectory.agent)
-        || trajectory.source_agent_original_format.as_deref() == Some(CLAUDE_CODE_AGENT_NAME)
-        || trajectory.actions.iter().any(|action| {
-            action.source_agent_original_format.as_deref() == Some(CLAUDE_CODE_AGENT_NAME)
-                || action.tool.starts_with("claude_")
-        })
-    {
-        return Err(ReplayError::new(
-            "Claude Code ATIF replay and profiling are not supported in release 26.10",
+            "Pi file tools require agent.name=pi provenance",
         ));
     }
     for action in trajectory
@@ -3894,15 +4249,17 @@ pub fn validate_supported_actions(trajectory: &AtifTrajectory) -> Result<(), Rep
         .iter()
         .filter(|action| {
             action.parallel_group_id.is_some()
-                && !(action.code_mode
-                    && (is_metadata_action(action)
-                        || (action.tool == "exec_command"
-                            && action.arguments.get("run_in_background")
-                                != Some(&Value::Bool(true))
-                            && !action.arguments.contains_key("session_id"))
-                        || (action.tool == "write_stdin"
-                            && action.arguments.get("chars").and_then(Value::as_str) == Some("")
-                            && action.arguments.contains_key("session_id"))))
+                && !(action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME)
+                    || (action.code_mode
+                        && (is_metadata_action(action)
+                            || (action.tool == "exec_command"
+                                && action.arguments.get("run_in_background")
+                                    != Some(&Value::Bool(true))
+                                && !action.arguments.contains_key("session_id"))
+                            || (action.tool == "write_stdin"
+                                && action.arguments.get("chars").and_then(Value::as_str)
+                                    == Some("")
+                                && action.arguments.contains_key("session_id")))))
         })
         .filter_map(|action| action.parallel_group_id.as_deref())
         .collect();
@@ -3961,6 +4318,14 @@ fn preview(value: &str) -> String {
 }
 
 fn recorded_tool_wall_sec(action: &AtifAction) -> Option<f64> {
+    if action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME) {
+        return action
+            .observation
+            .get("extra")
+            .and_then(|extra| extra.get("timestamp"))
+            .and_then(Value::as_f64)
+            .map(|finished_ms| (finished_ms / 1_000.0 - action.timestamp_sec).max(0.0));
+    }
     let expression = RegexBuilder::new(r"Wall time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds")
         .case_insensitive(true)
         .build()
@@ -3969,6 +4334,24 @@ fn recorded_tool_wall_sec(action: &AtifAction) -> Option<f64> {
         .captures(&action.observation_text)
         .and_then(|captures| captures[1].parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn pi_exit_code(content: &str) -> Option<i64> {
+    Regex::new(r"(?i)(?:command\s+)?exited with (?:code|status)\s+(-?\d+)")
+        .expect("static Pi exit-code regex")
+        .captures(content)
+        .and_then(|captures| captures[1].parse().ok())
+}
+
+fn pi_timed_out(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    lower.contains("command timed out") || lower.contains("timed out after")
+}
+
+fn pi_rejected_before_execution(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    lower.contains("validation failed for tool")
+        || (lower.contains("tool call") && lower.contains("was not executed"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4042,11 +4425,7 @@ fn source_argument_parse_failed(action: &AtifAction) -> bool {
         );
     }
     match action.tool.as_str() {
-        "exec_command" => !action
-            .arguments
-            .get("cmd")
-            .or_else(|| action.arguments.get("command"))
-            .is_some_and(Value::is_string),
+        "exec_command" => command_argument(action).is_none(),
         "write_stdin" => !action.arguments.get("session_id").is_some_and(|value| {
             value.as_u64().is_some() || value.as_str().is_some_and(|id| !id.is_empty())
         }),
@@ -4056,6 +4435,41 @@ fn source_argument_parse_failed(action: &AtifAction) -> bool {
 }
 
 fn source_outcome(action: &AtifAction) -> SourceOutcome {
+    if action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME) {
+        if action.observation.is_null() {
+            return SourceOutcome {
+                status: "unknown".to_owned(),
+                returncode: None,
+                session_id: None,
+            };
+        }
+        if pi_result_is_error(&action.observation) == Some(false) {
+            return SourceOutcome {
+                status: "ok".to_owned(),
+                returncode: None,
+                session_id: None,
+            };
+        }
+        if pi_rejected_before_execution(&action.observation_text) {
+            return SourceOutcome {
+                status: "skipped_not_executed".to_owned(),
+                returncode: None,
+                session_id: None,
+            };
+        }
+        if pi_timed_out(&action.observation_text) {
+            return SourceOutcome {
+                status: "timed_out".to_owned(),
+                returncode: None,
+                session_id: None,
+            };
+        }
+        return SourceOutcome {
+            status: "failed".to_owned(),
+            returncode: pi_exit_code(&action.observation_text),
+            session_id: None,
+        };
+    }
     if action.source_agent_original_format.as_deref() == Some(MINI_SWE_AGENT_ORIGINAL_FORMAT)
         && action.source_tool == "bash"
     {
@@ -4168,9 +4582,17 @@ fn source_outcome(action: &AtifAction) -> SourceOutcome {
                 .contains("[error] tool reported failure")
                 || shell_command_not_found(action)
         });
+        let interpretation = claude_return_code_interpretation(action).filter(|_| !is_error);
         return SourceOutcome {
-            status: if is_error { "failed" } else { "ok" }.to_owned(),
-            returncode: None,
+            status: if is_error || interpretation.is_some() {
+                "failed"
+            } else {
+                "ok"
+            }
+            .to_owned(),
+            returncode: interpretation
+                .filter(|text| CLAUDE_EXIT_1_INTERPRETATIONS.contains(text))
+                .map(|_| 1),
             session_id: None,
         };
     }
@@ -4415,25 +4837,40 @@ impl ReplayPathPolicy {
         for action in &trajectory.actions {
             match action.tool.as_str() {
                 "claude_read" => {
-                    if let Some(path) = action.arguments.get("file_path").and_then(Value::as_str) {
-                        if claude_task_output_path(path).is_none() {
-                            policy.grant_recorded_absolute(path, cwd, PathAccess::Read, false)?;
+                    if let Some(path) = claude_recorded_file_path(action) {
+                        if claude_task_output_path(&path).is_none() {
+                            policy.grant_recorded_absolute(&path, cwd, PathAccess::Read, false)?;
                         }
                     }
                 }
                 "claude_write" => {
-                    if let Some(path) = action.arguments.get("file_path").and_then(Value::as_str) {
-                        policy.grant_recorded_absolute(path, cwd, PathAccess::Write, false)?;
+                    if let Some(path) = claude_recorded_file_path(action) {
+                        policy.grant_recorded_absolute(&path, cwd, PathAccess::Write, false)?;
                     }
                 }
                 "claude_edit" => {
-                    if let Some(path) = action.arguments.get("file_path").and_then(Value::as_str) {
+                    if let Some(path) = claude_recorded_file_path(action) {
+                        policy.grant_recorded_absolute(&path, cwd, PathAccess::ReadWrite, false)?;
+                    }
+                }
+                "pi_read" => {
+                    if let Some(path) = action.arguments.get("path").and_then(Value::as_str) {
+                        policy.grant_recorded_absolute(path, cwd, PathAccess::Read, false)?;
+                    }
+                }
+                "pi_write" => {
+                    if let Some(path) = action.arguments.get("path").and_then(Value::as_str) {
+                        policy.grant_recorded_absolute(path, cwd, PathAccess::Write, false)?;
+                    }
+                }
+                "pi_edit" => {
+                    if let Some(path) = action.arguments.get("path").and_then(Value::as_str) {
                         policy.grant_recorded_absolute(path, cwd, PathAccess::ReadWrite, false)?;
                     }
                 }
                 "claude_grep" | "claude_glob" => {
-                    if let Some(path) = action.arguments.get("path").and_then(Value::as_str) {
-                        policy.grant_recorded_absolute(path, cwd, PathAccess::Read, true)?;
+                    if let Some(path) = claude_recorded_search_path(action) {
+                        policy.grant_recorded_absolute(&path, cwd, PathAccess::Read, true)?;
                     }
                 }
                 "apply_patch" => {
@@ -4725,16 +5162,28 @@ fn session_yield_sec(arguments: &Map<String, Value>) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The requested yield clamped to Codex's empty-poll bounds, as in `write_stdin`
+/// in openai/codex `codex-rs/core/src/unified_exec/process_manager.rs`.
+fn codex_empty_poll_yield_sec(arguments: &Map<String, Value>) -> f64 {
+    session_yield_sec(arguments).clamp(
+        CODEX_EMPTY_POLL_MIN_YIELD_SEC,
+        CODEX_EMPTY_POLL_MAX_YIELD_SEC,
+    )
+}
+
 fn command_cwd(action: &AtifAction, default_cwd: &Path) -> Result<PathBuf, ReplayError> {
-    let Some(requested) = action.arguments.get("workdir") else {
-        return Ok(default_cwd.to_path_buf());
+    let requested = match action.arguments.get("workdir") {
+        Some(requested) => requested.as_str().ok_or_else(|| {
+            ReplayError::new(format!(
+                "ATIF action {} workdir is not a string",
+                action.index
+            ))
+        })?,
+        None => match action.source_cwd.as_deref() {
+            Some(recorded) => recorded,
+            None => return Ok(default_cwd.to_path_buf()),
+        },
     };
-    let requested = requested.as_str().ok_or_else(|| {
-        ReplayError::new(format!(
-            "ATIF action {} workdir is not a string",
-            action.index
-        ))
-    })?;
     let requested = Path::new(requested);
     let workdir = if requested.is_absolute() {
         requested.to_path_buf()
@@ -4791,14 +5240,37 @@ fn configure_environment(command: &mut Command) {
 }
 
 fn configure_new_session(command: &mut Command) {
+    let replayed_command_nofile = REPLAYED_COMMAND_NOFILE.get().copied();
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() >= 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
             }
+            if let Some(limit) = replayed_command_nofile {
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
         });
+    }
+}
+
+/// The open-file limit the controller started with; replayed commands get it back.
+static REPLAYED_COMMAND_NOFILE: OnceLock<libc::rlimit> = OnceLock::new();
+
+/// Raise the soft open-file limit to the hard limit. Docker's default soft limit
+/// is 1024, and session tracking holds one pidfd per live descendant.
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        REPLAYED_COMMAND_NOFILE.get_or_init(|| limit);
+        limit.rlim_cur = limit.rlim_max;
+        // On failure the controller keeps its original limit.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
     }
 }
 
@@ -4933,6 +5405,15 @@ fn open_pidfd(identity: ProcIdentity) -> io::Result<Option<OwnedFd>> {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {
             Some(libc::ESRCH) => Ok(None),
+            // Older kernels give EINVAL, not ESRCH, for a process reaped after
+            // the /proc scan while its PID still names a live group or session.
+            Some(libc::EINVAL)
+                if read_proc_identity(identity.pid)?.map_or(true, |current| {
+                    current.start_time_ticks != identity.start_time_ticks
+                }) =>
+            {
+                Ok(None)
+            }
             _ => Err(error),
         };
     }
@@ -4994,6 +5475,9 @@ struct TrackedProcess {
 #[derive(Debug)]
 struct ProcessTreeTracker {
     processes: BTreeMap<i32, TrackedProcess>,
+    /// (PID, start time) of tracked processes that exited while /proc still
+    /// lists them, so a zombie's pidfd is not reopened on the next scan.
+    exited: BTreeSet<(i32, u64)>,
     leader_reaped: bool,
 }
 
@@ -5001,6 +5485,7 @@ impl ProcessTreeTracker {
     fn capture(root_pid: i32) -> io::Result<Self> {
         let mut tracker = Self {
             processes: BTreeMap::new(),
+            exited: BTreeSet::new(),
             leader_reaped: false,
         };
         let table = read_proc_table()?;
@@ -5017,7 +5502,7 @@ impl ProcessTreeTracker {
                 format!("live subprocess root {root_pid} exited during pidfd capture"),
             ));
         }
-        tracker.discover_from_table(&table)?;
+        tracker.discover_from_table(&table, None)?;
         Ok(tracker)
     }
 
@@ -5026,6 +5511,9 @@ impl ProcessTreeTracker {
             .processes
             .get(&identity.pid)
             .is_some_and(|tracked| tracked.identity.start_time_ticks == identity.start_time_ticks)
+            || self
+                .exited
+                .contains(&(identity.pid, identity.start_time_ticks))
         {
             return Ok(());
         }
@@ -5043,20 +5531,61 @@ impl ProcessTreeTracker {
         Ok(())
     }
 
-    fn discover_from_table(&mut self, table: &BTreeMap<i32, ProcIdentity>) -> io::Result<()> {
-        let mut reachable = BTreeSet::new();
-        for tracked in self.processes.values() {
-            if table.get(&tracked.identity.pid).is_some_and(|current| {
-                current.start_time_ticks == tracked.identity.start_time_ticks
-            }) && !pidfd_has_exited(&tracked.pidfd)?
-            {
-                reachable.insert(tracked.identity.pid);
+    /// Close the pidfds of tracked processes that have exited, so a long session
+    /// holds descriptors only for its live descendants.
+    fn release_exited(&mut self, table: &BTreeMap<i32, ProcIdentity>) -> io::Result<()> {
+        let mut exited = Vec::new();
+        for (pid, tracked) in &self.processes {
+            if pidfd_has_exited(&tracked.pidfd)? {
+                exited.push(*pid);
             }
         }
-        if reachable.is_empty() {
-            return Ok(());
+        for pid in exited {
+            if let Some(tracked) = self.processes.remove(&pid) {
+                self.exited.insert((pid, tracked.identity.start_time_ticks));
+            }
         }
+        // A PID absent from /proc cannot reappear with the same start time.
+        self.exited.retain(|(pid, start_time_ticks)| {
+            table
+                .get(pid)
+                .is_some_and(|current| current.start_time_ticks == *start_time_ticks)
+        });
+        Ok(())
+    }
 
+    /// Track the snapshot's descendants of tracked processes and, with `group`,
+    /// the members of that process group.
+    fn discover_from_table(
+        &mut self,
+        table: &BTreeMap<i32, ProcIdentity>,
+        group: Option<i32>,
+    ) -> io::Result<()> {
+        // Seed with every tracked process the snapshot lists, including one
+        // that exited since: by the next scan its children are reparented.
+        let mut reachable: BTreeSet<i32> = self
+            .processes
+            .values()
+            .filter(|tracked| {
+                table.get(&tracked.identity.pid).is_some_and(|current| {
+                    current.start_time_ticks == tracked.identity.start_time_ticks
+                })
+            })
+            .map(|tracked| tracked.identity.pid)
+            .collect();
+        // Close exited pidfds before opening new ones.
+        self.release_exited(table)?;
+        if let Some(group) = group {
+            // Even an exited, unreaped leader reserves its PGID. Capture its
+            // group members before try_wait can release that numeric identity.
+            for identity in table
+                .values()
+                .filter(|identity| identity.process_group == group)
+            {
+                reachable.insert(identity.pid);
+                self.insert_identity(*identity)?;
+            }
+        }
         // Repeated passes intentionally follow the snapshot's full ancestry,
         // including grandchildren whose direct parent exits during capture.
         loop {
@@ -5079,22 +5608,12 @@ impl ProcessTreeTracker {
     }
 
     fn refresh(&mut self) -> io::Result<()> {
-        self.discover_from_table(&read_proc_table()?)
+        self.discover_from_table(&read_proc_table()?, None)
     }
 
     fn poll_child(&mut self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
-        let table = read_proc_table()?;
-        if !self.leader_reaped {
-            // Even an exited, unreaped leader reserves its PGID. Capture its
-            // group members before try_wait can release that numeric identity.
-            for identity in table
-                .values()
-                .filter(|identity| identity.process_group == child.id() as i32)
-            {
-                self.insert_identity(*identity)?;
-            }
-        }
-        self.discover_from_table(&table)?;
+        let group = (!self.leader_reaped).then_some(child.id() as i32);
+        self.discover_from_table(&read_proc_table()?, group)?;
         let status = child.try_wait()?;
         self.leader_reaped |= status.is_some();
         Ok(status)
@@ -5217,6 +5736,7 @@ fn terminate_and_wait_for_containment(
         // Never derive ancestry from a numeric PID after its leader was reaped.
         ProcessTreeTracker {
             processes: BTreeMap::new(),
+            exited: BTreeSet::new(),
             leader_reaped: true,
         }
     };
@@ -5559,6 +6079,8 @@ struct RunningSession {
     log_path: PathBuf,
     terminal: Option<PtyCapture>,
     tracker: ProcessTreeTracker,
+    started: Instant,
+    source_start_sec: f64,
 }
 
 impl RunningSession {
@@ -5711,6 +6233,8 @@ fn execution_shell(action: &AtifAction) -> Result<(&str, &str), ReplayError> {
     let mini_swe = action.source_agent_original_format.as_deref()
         == Some(MINI_SWE_AGENT_ORIGINAL_FORMAT)
         && action.source_tool == "bash";
+    let pi = action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME)
+        && action.source_tool == "bash";
     let default_shell = if mini_swe { "/bin/sh" } else { "/bin/bash" };
     let shell = match action.arguments.get("shell") {
         None => default_shell,
@@ -5733,6 +6257,7 @@ fn execution_shell(action: &AtifAction) -> Result<(&str, &str), ReplayError> {
     let login = match action.arguments.get("login") {
         None => {
             !mini_swe
+                && !pi
                 && action.source_agent_original_format.as_deref() != Some(CLAUDE_CODE_AGENT_NAME)
         }
         Some(Value::Bool(login)) => *login,
@@ -5754,19 +6279,16 @@ fn execute_command(
     artifacts_dir: &Path,
     action_output_dir: Option<&Path>,
 ) -> Result<Map<String, Value>, ReplayError> {
-    let command_text = action
-        .arguments
-        .get("cmd")
-        .or_else(|| action.arguments.get("command"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ReplayError::new(format!(
-                "ATIF action {} exec_command has no string cmd",
-                action.index
-            ))
-        })?;
+    let command_text = command_argument(action).ok_or_else(|| {
+        ReplayError::new(format!(
+            "ATIF action {} exec_command has no string cmd",
+            action.index
+        ))
+    })?;
     let mini_swe = action.source_agent_original_format.as_deref()
         == Some(MINI_SWE_AGENT_ORIGINAL_FORMAT)
+        && action.source_tool == "bash";
+    let pi = action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME)
         && action.source_tool == "bash";
     let (shell, shell_flag) = execution_shell(action)?;
     let tty = action
@@ -5866,6 +6388,8 @@ fn execute_command(
                 log_path: log_path.clone(),
                 terminal,
                 tracker,
+                started: Instant::now(),
+                source_start_sec: action.timestamp_sec,
             },
         );
         let session = sessions
@@ -5896,13 +6420,12 @@ fn execute_command(
         ]));
     }
 
-    let recorded_timeout = if action.source_agent_original_format.as_deref()
-        == Some(CLAUDE_CODE_AGENT_NAME)
-        && action.source_tool == "Bash"
-    {
-        claude_bash_timeout(&action.arguments)?
-    } else {
-        None
+    let recorded_timeout = match action.source_agent_original_format.as_deref() {
+        Some(CLAUDE_CODE_AGENT_NAME) if action.source_tool == "Bash" => {
+            claude_bash_timeout(&action.arguments)?
+        }
+        Some(PI_AGENT_NAME) if action.source_tool == "bash" => pi_bash_timeout(&action.arguments)?,
+        _ => None,
     };
     let timeout = match (timeout_sec, recorded_timeout) {
         (Some(global), Some(recorded)) => Some(global.min(recorded)),
@@ -5910,13 +6433,37 @@ fn execute_command(
     }
     .map(Duration::from_secs_f64);
     let replay_command = deterministic_mktemp_command(action, command_text, expected)?;
+    let mut replay_command = replay_command.unwrap_or_else(|| command_text.to_owned());
+    // Claude Code's own Bash wrapper, which records where the shell ends.
+    let claude_cwd_file = if action.source_agent_original_format.as_deref()
+        == Some(CLAUDE_CODE_AGENT_NAME)
+        && action.source_tool == "Bash"
+    {
+        let cwd_file = fs::canonicalize(artifacts_dir)?.join(format!(
+            ".claude-cwd-{:04}-{}",
+            action.index,
+            std::process::id()
+        ));
+        let cwd_path = cwd_file
+            .to_str()
+            .ok_or_else(|| ReplayError::new("replay artifacts directory is not UTF-8"))?;
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        replay_command = format!(
+            "eval {} && pwd -P >| {}",
+            quote(&replay_command),
+            quote(cwd_path)
+        );
+        Some(cwd_file)
+    } else {
+        None
+    };
     let output = run_captured_command(CapturedCommand {
         shell,
         shell_flag,
-        command_text: replay_command.as_deref().unwrap_or(command_text),
+        command_text: &replay_command,
         cwd: &command_cwd,
         timeout,
-        combine_output: mini_swe,
+        combine_output: mini_swe || pi,
         tty,
         artifacts_dir,
         action_index: action.index,
@@ -5926,7 +6473,7 @@ fn execute_command(
     insert(&mut result, "process_root_pid", output.process_root_pid);
     if let Some(output_dir) = action_output_dir {
         fs::create_dir_all(output_dir)?;
-        if mini_swe {
+        if mini_swe || pi {
             let path = output_dir.join(format!("action-{:04}.output.txt", action.index));
             fs::write(&path, &output.stdout)?;
             insert(
@@ -5967,6 +6514,11 @@ fn execute_command(
     }
     insert(&mut result, "stdout_preview", preview(&output.stdout));
     insert(&mut result, "stderr_preview", preview(&output.stderr));
+    if let Some(cwd_file) = claude_cwd_file {
+        if let Some(end) = claude_shell_end(&cwd_file, &command_cwd)? {
+            insert(&mut result, "replay_end_cwd", end);
+        }
+    }
     Ok(result)
 }
 
@@ -5978,22 +6530,41 @@ fn session_id_text(value: &Value) -> Option<String> {
     }
 }
 
+/// The background session or task that an action reads, writes, or stops.
+fn referenced_session(action: &AtifAction) -> Option<String> {
+    match action.tool.as_str() {
+        "write_stdin" => action.arguments.get("session_id").and_then(session_id_text),
+        "claude_task_output" | "claude_task_stop" => claude_task_id(action).ok().map(str::to_owned),
+        "claude_read" => action
+            .arguments
+            .get("file_path")
+            .and_then(Value::as_str)
+            .and_then(claude_task_output_path),
+        _ => None,
+    }
+}
+
+fn command_argument(action: &AtifAction) -> Option<&str> {
+    action
+        .arguments
+        .get("cmd")
+        .or_else(|| action.arguments.get("command"))
+        .and_then(Value::as_str)
+}
+
 fn write_stdin(
     action: &AtifAction,
     timeout_sec: Option<f64>,
-    _expected: &SourceOutcome,
+    unpaced: bool,
+    expected: &SourceOutcome,
     sessions: &mut HashMap<String, RunningSession>,
 ) -> Result<Map<String, Value>, ReplayError> {
-    let session_id = action
-        .arguments
-        .get("session_id")
-        .and_then(session_id_text)
-        .ok_or_else(|| {
-            ReplayError::new(format!(
-                "ATIF action {} write_stdin has no session_id",
-                action.index
-            ))
-        })?;
+    let session_id = referenced_session(action).ok_or_else(|| {
+        ReplayError::new(format!(
+            "ATIF action {} write_stdin has no session_id",
+            action.index
+        ))
+    })?;
     let Some(session) = sessions.get_mut(&session_id) else {
         // Earlier replay divergence can prevent a source-recorded session from
         // being created. Retain that as an action failure so the report still
@@ -6056,14 +6627,30 @@ fn write_stdin(
     // Source terminal state is only the comparison target: timing drift must
     // not kill the live replay session or abort the remaining trajectory.
     let yielded = session_yield_sec(&action.arguments);
-    let observation_sec = if yielded > 0.0 {
+    let codex_sec = if chars.is_empty() {
+        codex_empty_poll_yield_sec(&action.arguments)
+    } else if yielded > 0.0 {
         yielded
     } else {
         DEFAULT_WRITE_STDIN_YIELD_SEC
     };
+    // Unpaced replay drops the model's think time, so a background command the
+    // recording saw exit at this poll may still be running. The next step
+    // depended on that exit, so wait for it, up to a multiple of its recorded run.
+    let observation_sec =
+        if unpaced && chars.is_empty() && matches!(expected.status.as_str(), "ok" | "failed") {
+            let recorded_run = action.timestamp_sec + recorded_tool_wall_sec(action).unwrap_or(0.0)
+                - session.source_start_sec;
+            let limit = UNPACED_RECORDED_EXIT_WAIT_FACTOR * recorded_run;
+            codex_sec.max(limit - session.started.elapsed().as_secs_f64())
+        } else {
+            codex_sec
+        };
     let remaining_timeout =
         timeout_sec.map(|timeout| (timeout - input_started.elapsed().as_secs_f64()).max(0.0));
-    let hard_timeout_wins = remaining_timeout.is_some_and(|timeout| timeout <= observation_sec);
+    // A timeout within Codex's own wait stops the session. Within the extra wait
+    // for a recorded exit, it only ends that wait, and the session keeps running.
+    let hard_timeout_wins = remaining_timeout.is_some_and(|timeout| timeout <= codex_sec);
     status = if input_timed_out {
         None
     } else {
@@ -6096,7 +6683,7 @@ fn write_stdin(
         }
     });
     let actual_status = process_status(returncode);
-    Ok(Map::from_iter([
+    let mut result = Map::from_iter([
         ("status".to_owned(), json!(actual_status)),
         ("returncode".to_owned(), json!(returncode)),
         ("process_root_pid".to_owned(), json!(session.child.id())),
@@ -6105,7 +6692,21 @@ fn write_stdin(
             "session_output_preview".to_owned(),
             session_output_preview(session)?,
         ),
-    ]))
+    ]);
+    let beyond_codex_sec = input_started.elapsed().as_secs_f64() - codex_sec;
+    if observation_sec > codex_sec && beyond_codex_sec > 0.0 {
+        insert(
+            &mut result,
+            "completion_timing_drift",
+            "waited_for_recorded_exit",
+        );
+        insert(
+            &mut result,
+            "wait_beyond_codex_sec",
+            rounded(beyond_codex_sec),
+        );
+    }
+    Ok(result)
 }
 
 fn claude_file_path(
@@ -6125,6 +6726,267 @@ fn claude_file_path(
             ))
         })?;
     policy.resolve(path, cwd, access)
+}
+
+fn pi_file_path(
+    action: &AtifAction,
+    cwd: &Path,
+    policy: &ReplayPathPolicy,
+    access: PathAccess,
+) -> Result<PathBuf, ReplayError> {
+    let path = action
+        .arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.contains('\0'))
+        .ok_or_else(|| {
+            ReplayError::new(format!("ATIF action {} has no string path", action.index))
+        })?;
+    policy.resolve(path, cwd, access)
+}
+
+fn pi_write(
+    action: &AtifAction,
+    cwd: &Path,
+    policy: &ReplayPathPolicy,
+) -> Result<Map<String, Value>, ReplayError> {
+    let content = action
+        .arguments
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReplayError::new("Pi write content is missing or is not a string"))?;
+    let path = pi_file_path(action, cwd, policy, PathAccess::Write)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, content)?;
+    Ok(Map::from_iter([
+        ("status".to_owned(), json!("ok")),
+        ("returncode".to_owned(), json!(0)),
+        ("path".to_owned(), json!(path.to_string_lossy())),
+        (
+            "bytes_written".to_owned(),
+            json!(content.encode_utf16().count()),
+        ),
+    ]))
+}
+
+fn pi_read_text(
+    source: &str,
+    raw_path: &str,
+    offset: usize,
+    requested_limit: Option<usize>,
+) -> Result<(String, usize), ReplayError> {
+    let all_lines = source.split('\n').collect::<Vec<_>>();
+    let start = offset - 1;
+    if start >= all_lines.len() {
+        return Err(ReplayError::new(format!(
+            "Offset {offset} is beyond end of file ({} lines total)",
+            all_lines.len()
+        )));
+    }
+    let end = requested_limit
+        .map(|limit| all_lines.len().min(start.saturating_add(limit)))
+        .unwrap_or(all_lines.len());
+    let selected = all_lines[start..end].join("\n");
+    let mut selected_lines = if selected.is_empty() {
+        Vec::new()
+    } else {
+        selected.split('\n').collect::<Vec<_>>()
+    };
+    if selected.ends_with('\n') {
+        selected_lines.pop();
+    }
+    if selected_lines.len() <= PI_READ_MAX_LINES && selected.len() <= PI_READ_MAX_BYTES {
+        let lines_read = selected_lines.len();
+        let mut output = selected;
+        if requested_limit.is_some() && end < all_lines.len() {
+            output.push_str(&format!(
+                "\n\n[{} more lines in file. Use offset={} to continue.]",
+                all_lines.len() - end,
+                end + 1
+            ));
+        }
+        return Ok((output, lines_read));
+    }
+    if selected_lines
+        .first()
+        .is_some_and(|line| line.len() > PI_READ_MAX_BYTES)
+    {
+        let bytes = selected_lines[0].len();
+        let size = if bytes < 1024 {
+            format!("{bytes}B")
+        } else if bytes < 1024 * 1024 {
+            format!("{:.1}KB", bytes as f64 / 1024.0)
+        } else {
+            format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+        };
+        return Ok((
+            format!(
+                "[Line {offset} is {size}, exceeds 50.0KB limit. Use bash: sed -n '{offset}p' {raw_path} | head -c {PI_READ_MAX_BYTES}]"
+            ),
+            0,
+        ));
+    }
+    let mut output = Vec::new();
+    let mut bytes = 0;
+    let mut truncated_by_bytes = false;
+    for line in selected_lines.iter().take(PI_READ_MAX_LINES) {
+        let line_bytes = line.len() + usize::from(!output.is_empty());
+        if bytes + line_bytes > PI_READ_MAX_BYTES {
+            truncated_by_bytes = true;
+            break;
+        }
+        output.push(*line);
+        bytes += line_bytes;
+    }
+    let end_line = offset + output.len() - 1;
+    let suffix = if truncated_by_bytes {
+        format!(
+            "[Showing lines {offset}-{end_line} of {} (50.0KB limit). Use offset={} to continue.]",
+            all_lines.len(),
+            end_line + 1
+        )
+    } else {
+        format!(
+            "[Showing lines {offset}-{end_line} of {}. Use offset={} to continue.]",
+            all_lines.len(),
+            end_line + 1
+        )
+    };
+    Ok((format!("{}\n\n{suffix}", output.join("\n")), output.len()))
+}
+
+fn pi_read(
+    action: &AtifAction,
+    cwd: &Path,
+    policy: &ReplayPathPolicy,
+) -> Result<Map<String, Value>, ReplayError> {
+    let positive = |key: &str, default: usize| match action.arguments.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                ReplayError::new(format!(
+                    "ATIF action {} read {key} must be a positive integer",
+                    action.index
+                ))
+            }),
+    };
+    let offset = positive("offset", 1)?;
+    let requested_limit = action
+        .arguments
+        .contains_key("limit")
+        .then(|| positive("limit", PI_READ_MAX_LINES))
+        .transpose()?;
+    let path = pi_file_path(action, cwd, policy, PathAccess::Read)?;
+    let raw_path = action
+        .arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ReplayError::new(format!("ATIF action {} has no string path", action.index))
+        })?;
+    let source = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+    let (content, lines_read) = pi_read_text(&source, raw_path, offset, requested_limit)?;
+    Ok(Map::from_iter([
+        ("status".to_owned(), json!("ok")),
+        ("returncode".to_owned(), json!(0)),
+        ("path".to_owned(), json!(path.to_string_lossy())),
+        ("offset".to_owned(), json!(offset)),
+        (
+            "limit".to_owned(),
+            json!(requested_limit.unwrap_or(PI_READ_MAX_LINES)),
+        ),
+        ("lines_read".to_owned(), json!(lines_read)),
+        ("bytes_read".to_owned(), json!(content.len())),
+        (
+            "content_sha256".to_owned(),
+            json!(format!("{:x}", Sha256::digest(content.as_bytes()))),
+        ),
+    ]))
+}
+
+fn pi_edit(
+    action: &AtifAction,
+    cwd: &Path,
+    policy: &ReplayPathPolicy,
+) -> Result<Map<String, Value>, ReplayError> {
+    let edits = action
+        .arguments
+        .get("edits")
+        .and_then(Value::as_array)
+        .filter(|edits| !edits.is_empty())
+        .ok_or_else(|| ReplayError::new("Pi edit edits are missing or empty"))?;
+    let path = pi_file_path(action, cwd, policy, PathAccess::ReadWrite)?;
+    let raw = fs::read(&path)?;
+    let text = String::from_utf8(raw)
+        .map_err(|_| ReplayError::new(format!("Pi edit file is not UTF-8: {}", path.display())))?;
+    let bom = text.starts_with('\u{feff}');
+    let crlf = text.contains("\r\n");
+    let source = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut replacements = Vec::new();
+    // shortcut: Pi's Unicode fuzzy fallback needs NFKC range mapping if a trace depends on it.
+    for edit in edits {
+        let edit = edit
+            .as_object()
+            .ok_or_else(|| ReplayError::new("Pi edit entry is not an object"))?;
+        let old = edit
+            .get("oldText")
+            .and_then(Value::as_str)
+            .filter(|old| !old.is_empty())
+            .ok_or_else(|| ReplayError::new("Pi edit oldText is empty or missing"))?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let new = edit
+            .get("newText")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ReplayError::new("Pi edit newText is missing"))?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let matches = source
+            .match_indices(&old)
+            .map(|(start, _)| start)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(ReplayError::new(format!(
+                "Pi edit oldText matched {} times in {}",
+                matches.len(),
+                path.display()
+            )));
+        }
+        replacements.push((matches[0], matches[0] + old.len(), new));
+    }
+    replacements.sort_by_key(|(start, _, _)| *start);
+    if replacements.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+        return Err(ReplayError::new("Pi edit ranges overlap"));
+    }
+    let mut output = source.clone();
+    for (start, end, replacement) in replacements.iter().rev() {
+        output.replace_range(*start..*end, replacement);
+    }
+    if output == source {
+        return Err(ReplayError::new("Pi edit produced no changes"));
+    }
+    if crlf {
+        output = output.replace('\n', "\r\n");
+    }
+    if bom {
+        output.insert(0, '\u{feff}');
+    }
+    fs::write(&path, output)?;
+    Ok(Map::from_iter([
+        ("status".to_owned(), json!("ok")),
+        ("returncode".to_owned(), json!(0)),
+        ("path".to_owned(), json!(path.to_string_lossy())),
+        ("blocks_replaced".to_owned(), json!(replacements.len())),
+    ]))
 }
 
 fn claude_write(
@@ -6221,29 +7083,35 @@ fn claude_read_path(action: &AtifAction, path: &Path) -> Result<Map<String, Valu
     Ok(result)
 }
 
-fn grep_files(root: &Path, filter: Option<&str>) -> Result<Vec<PathBuf>, ReplayError> {
-    if root.is_file() {
-        return Ok(vec![root.to_path_buf()]);
-    }
-    if !root.is_dir() {
+/// Checks the Grep root and glob; returns the walker for a directory, `None` for a file.
+fn grep_walker(root: &Path, filter: Option<&str>) -> Result<Option<WalkBuilder>, ReplayError> {
+    if !root.is_file() && !root.is_dir() {
         return Err(ReplayError::new(format!(
             "Grep path does not exist: {}",
             root.display()
         )));
     }
-    let mut walker = WalkBuilder::new(root);
-    walker.add_custom_ignore_filename(".rgignore");
+    // ripgrep rejects a bad glob even for a file, which it searches whatever the glob.
+    let glob_error = |error: ignore::Error| ReplayError::new(error.to_string());
+    let mut overrides = OverrideBuilder::new(root);
     if let Some(filter) = filter {
-        let mut overrides = OverrideBuilder::new(root);
-        overrides
-            .add(filter)
-            .map_err(|error| ReplayError::new(error.to_string()))?;
-        walker.overrides(
-            overrides
-                .build()
-                .map_err(|error| ReplayError::new(error.to_string()))?,
-        );
+        overrides.add(filter).map_err(glob_error)?;
     }
+    let overrides = overrides.build().map_err(glob_error)?;
+    if root.is_file() {
+        return Ok(None);
+    }
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .add_custom_ignore_filename(".rgignore")
+        .overrides(overrides);
+    Ok(Some(walker))
+}
+
+fn grep_files(root: &Path, filter: Option<&str>) -> Result<Vec<PathBuf>, ReplayError> {
+    let Some(walker) = grep_walker(root, filter)? else {
+        return Ok(vec![root.to_path_buf()]);
+    };
     let mut files = Vec::new();
     for entry in walker.build() {
         let entry = entry.map_err(|error| ReplayError::new(error.to_string()))?;
@@ -6299,9 +7167,11 @@ fn claude_grep_with_policy(
             action.index
         ))
     })?;
-    let path = match string("path") {
-        Some(path) => policy.resolve(path, cwd, PathAccess::Read)?,
-        None => resolve_allow_missing(cwd)?,
+    let base = claude_search_base(action);
+    let path = match (string("path"), base) {
+        (Some(path), _) => policy.resolve(path, base.map_or(cwd, Path::new), PathAccess::Read)?,
+        (None, Some(base)) => policy.resolve(base, cwd, PathAccess::Read)?,
+        (None, None) => resolve_allow_missing(cwd)?,
     };
     let mode = action
         .arguments
@@ -6337,11 +7207,47 @@ fn claude_grep_with_policy(
         Some(_) => return Err(ReplayError::new("Claude Code Grep -i must be a boolean")),
     };
     let multiline = action.arguments.get("multiline") == Some(&Value::Bool(true));
-    let expression = RegexBuilder::new(pattern)
+    // Like ripgrep 14: `(?:pattern)`, so `a)|(b` is valid, and its default size limit.
+    let expression = match RegexBuilder::new(&format!("(?:{pattern})"))
         .multi_line(multiline)
         .case_insensitive(case_insensitive)
+        .size_limit(100 << 20)
         .build()
-        .map_err(|error| ReplayError::new(format!("invalid Grep pattern: {error}")))?;
+    {
+        Ok(expression) => expression,
+        // Claude Code before 2.1.208 replied to a pattern ripgrep rejected with an
+        // empty search. It checks the path, and ripgrep the glob and type, first.
+        Err(regex::Error::Syntax(error)) if claude_grep_recorded_no_results(action, mode) => {
+            grep_walker(&path, string("glob"))?;
+            if let Some(kind) = string("type") {
+                grep_type_matches(&path, kind)?;
+            }
+            return Ok(Map::from_iter([
+                ("status".to_owned(), json!("ok")),
+                ("returncode".to_owned(), json!(1)),
+                ("path".to_owned(), json!(path.to_string_lossy())),
+                ("output_mode".to_owned(), json!(mode)),
+                (
+                    "matches_sha256".to_owned(),
+                    json!(format!("{:x}", Sha256::digest(b""))),
+                ),
+                ("matches".to_owned(), json!(0)),
+                (
+                    "total_matches".to_owned(),
+                    json!((mode == "count").then_some(0)),
+                ),
+                (
+                    "invalid_pattern_reported_as_no_matches".to_owned(),
+                    json!(true),
+                ),
+                (
+                    "stderr_preview".to_owned(),
+                    json!(format!("invalid Grep pattern: {error}")),
+                ),
+            ]));
+        }
+        Err(error) => return Err(ReplayError::new(format!("invalid Grep pattern: {error}"))),
+    };
     let started = Instant::now();
     let mut rendered_matches = Vec::new();
     let mut total_matches = 0_u64;
@@ -6425,6 +7331,22 @@ fn claude_grep_with_policy(
     ]))
 }
 
+/// Whether Claude Code recorded this Grep as its zero-result reply for `mode`.
+fn claude_grep_recorded_no_results(action: &AtifAction, mode: &str) -> bool {
+    // Some ATIF exports append "\n\n[metadata] {...}" to the content; the raw
+    // tool result keeps the reply Claude Code sent.
+    let reply = action
+        .observation
+        .pointer("/extra/tool_result_metadata/raw_tool_result/content")
+        .map_or_else(|| action.observation_text.clone(), text_content);
+    let expected = match mode {
+        "files_with_matches" => "No files found",
+        "content" => "No matches found",
+        _ => "No matches found\n\nFound 0 total occurrences across 0 files.",
+    };
+    claude_result_is_error(&action.observation) != Some(true) && reply == expected
+}
+
 fn claude_grep_input_validation_parameter(action: &AtifAction) -> Option<&str> {
     const RECOGNIZED: &[&str] = &[
         "pattern",
@@ -6459,12 +7381,7 @@ fn claude_file_action(
         "claude_write" => claude_write(action, cwd, policy),
         "claude_edit" => claude_edit(action, cwd, policy),
         "claude_read" => {
-            let task_id = action
-                .arguments
-                .get("file_path")
-                .and_then(Value::as_str)
-                .and_then(claude_task_output_path);
-            if let Some(task_id) = task_id {
+            if let Some(task_id) = referenced_session(action) {
                 let session = sessions.get(&task_id).ok_or_else(|| {
                     ReplayError::new(format!(
                         "Claude Code Read references unknown background task {task_id:?}"
@@ -6545,10 +7462,14 @@ fn claude_glob(
             "Claude Code Glob pattern is empty or contains a null byte",
         ));
     }
+    let base = claude_search_base(action);
     let root = match action.arguments.get("path") {
-        None => cwd.to_path_buf(),
+        None => match base {
+            Some(recorded) => policy.resolve(recorded, cwd, PathAccess::Read)?,
+            None => cwd.to_path_buf(),
+        },
         Some(Value::String(path)) if !path.contains('\0') => {
-            policy.resolve(path, cwd, PathAccess::Read)?
+            policy.resolve(path, base.map_or(cwd, Path::new), PathAccess::Read)?
         }
         _ => {
             return Err(ReplayError::new(
@@ -6632,16 +7553,15 @@ fn claude_edit(
     let path = claude_file_path(action, cwd, policy, PathAccess::ReadWrite)?;
     let source = fs::read_to_string(&path)?;
     let count = source.match_indices(old).count();
-    let replace_all = action
-        .arguments
-        .get("replace_all")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| {
+    let replace_all = match action.arguments.get("replace_all") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
             ReplayError::new(format!(
-                "ATIF action {} Edit has no boolean replace_all",
+                "ATIF action {} Edit has nonboolean replace_all",
                 action.index
             ))
-        })?;
+        })?,
+    };
     if count == 0 || (!replace_all && count != 1) {
         return Err(ReplayError::new(format!(
             "ATIF action {} Edit old_string matched {count} times in {}",
@@ -6681,6 +7601,88 @@ fn result_status(result: &Map<String, Value>) -> Option<&str> {
     result.get("status").and_then(Value::as_str)
 }
 
+/// Find the actions recorded in an inclusive range of ATIF steps, as indexes
+/// into the trajectory's actions; an unbounded range keeps them all.
+///
+/// Step numbers are the trajectory's own `step_id` values, so they must be
+/// increasing integers. A range is rejected when one of its actions uses a
+/// background session that an earlier step started, because a replay that
+/// begins at the range cannot reach that session.
+pub fn select_step_range(
+    trajectory: &AtifTrajectory,
+    range: StepRange,
+) -> Result<Range<usize>, ReplayError> {
+    if !range.is_bounded() {
+        return Ok(0..trajectory.actions.len());
+    }
+    let from = range.from_step.map_or(1, NonZeroU64::get);
+    let through = range.through_step.map_or(u64::MAX, NonZeroU64::get);
+    let (mut start, mut end) = (0, 0);
+    let mut previous: Option<(u64, &str)> = None;
+    let mut live = BTreeSet::new();
+    for action in &trajectory.actions {
+        let step = action
+            .step_id
+            .as_u64()
+            .filter(|step| *step > 0)
+            .ok_or_else(|| {
+                ReplayError::new(format!(
+                    "step ranges need positive integer ATIF step_id values; action {} has step_id {}",
+                    action.index, action.step_id
+                ))
+            })?;
+        if let Some((previous_step, previous_source)) =
+            previous.replace((step, action.source_trajectory_id.as_str()))
+        {
+            if step < previous_step
+                || (step == previous_step && previous_source != action.source_trajectory_id)
+            {
+                return Err(ReplayError::new(format!(
+                    "step ranges need increasing ATIF step_id values, but action {} is step {step} after step {previous_step}; flattened subagent trajectories number their own steps",
+                    action.index
+                )));
+            }
+        }
+        if step > through {
+            continue;
+        }
+        end += 1;
+        let outcome = source_outcome(action);
+        let started = outcome.session_id.filter(|_| outcome.status == "running");
+        if step < from {
+            start += 1;
+            live.extend(started);
+            continue;
+        }
+        let command = command_argument(action).unwrap_or_default();
+        if let Some(id) = referenced_session(action)
+            .or_else(|| {
+                live.iter()
+                    .find(|id| command.contains(&format!("/tasks/{id}.output")))
+                    .cloned()
+            })
+            .filter(|id| live.contains(id))
+        {
+            return Err(ReplayError::new(format!(
+                "step {step} (action {}) uses background session {id:?}, which a step before {from} started; start the range at or before the step that starts it",
+                action.index
+            )));
+        }
+        if let Some(id) = started {
+            live.remove(&id);
+        }
+    }
+    if !trajectory.actions[start..end]
+        .iter()
+        .any(is_source_executed_supported_action)
+    {
+        return Err(ReplayError::new(format!(
+            "{range} contain no replayable tool calls"
+        )));
+    }
+    Ok(start..end)
+}
+
 /// Replay all supported source actions and return the stable v1 JSON report.
 pub fn replay_trajectory(
     trajectory: &AtifTrajectory,
@@ -6711,16 +7713,29 @@ pub fn replay_trajectory(
         .iter()
         .filter(|action| is_source_executed_supported_action(action))
         .collect();
-    if executable.is_empty() {
+    if executable.is_empty()
+        && !trajectory.actions.iter().any(|action| {
+            action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME)
+                && action.observation.is_null()
+        })
+    {
         return Err(ReplayError::new(
             "ATIF trajectory has no source-executed supported actions to replay",
         ));
     }
-    let first_timestamp = executable[0].timestamp_sec;
+    let first_timestamp = executable
+        .first()
+        .copied()
+        .or_else(|| trajectory.actions.first())
+        .map(|action| action.timestamp_sec)
+        .unwrap_or(0.0);
     let source_end = executable
         .last()
-        .expect("nonempty executable list")
-        .timestamp_sec;
+        .copied()
+        .or_else(|| trajectory.actions.last())
+        .map(|action| action.timestamp_sec)
+        .unwrap_or(first_timestamp);
+    raise_open_file_limit();
     let replay_started = Instant::now();
     let mut previous_source_finish: Option<f64> = None;
     let mut previous_replay_finish: Option<Instant> = None;
@@ -6729,9 +7744,37 @@ pub fn replay_trajectory(
     let mut session_order = Vec::<String>::new();
     let mut terminated_session_ids = Vec::<String>::new();
     let mut aborted_after_timeout_action_index: Option<usize> = None;
+    let mut claude_shell = match &options.claude_shell_from {
+        Some(path) => ClaudeShellCwd::continuing(path, &trajectory.session_id)?,
+        None => ClaudeShellCwd::default(),
+    };
+    let default_cwd = fs::canonicalize(&options.cwd)?
+        .to_string_lossy()
+        .into_owned();
 
     let replay_result = (|| -> Result<(), ReplayError> {
         for action in &trajectory.actions {
+            let claude_main = action.source_agent_original_format.as_deref()
+                == Some(CLAUDE_CODE_AGENT_NAME)
+                && !action.source_sidechain;
+            let mut recorded_cwd = None;
+            let started_elsewhere;
+            let action = if claude_main {
+                let snapshot = action.source_cwd.as_deref();
+                let start = claude_shell.start(snapshot, &default_cwd);
+                if start == snapshot.unwrap_or(&default_cwd) {
+                    action
+                } else {
+                    recorded_cwd = Some(snapshot);
+                    started_elsewhere = AtifAction {
+                        source_cwd: Some(start),
+                        ..action.clone()
+                    };
+                    &started_elsewhere
+                }
+            } else {
+                action
+            };
             let expected = source_outcome(action);
             let mut result = Map::new();
             insert(&mut result, "action_index", action.index as u64);
@@ -6761,6 +7804,11 @@ pub fn replay_trajectory(
                 "source_returncode",
                 expected.returncode.map(Value::from).unwrap_or(Value::Null),
             );
+            if action.source_agent_original_format.as_deref() == Some(CLAUDE_CODE_AGENT_NAME) {
+                if let Some(text) = claude_return_code_interpretation(action) {
+                    insert(&mut result, "source_returncode_interpretation", text);
+                }
+            }
             insert(
                 &mut result,
                 "source_reported_wall_time_sec",
@@ -6778,6 +7826,16 @@ pub fn replay_trajectory(
                         .unwrap_or(Value::Null),
                 );
                 insert(&mut result, "outcome_matches_source", true);
+                results.push(result);
+                continue;
+            }
+            if action.source_agent_original_format.as_deref() == Some(PI_AGENT_NAME)
+                && action.observation.is_null()
+            {
+                insert(&mut result, "status", "source_outcome_unavailable");
+                insert(&mut result, "command_executed", false);
+                insert(&mut result, "status_matches_source", Value::Null);
+                insert(&mut result, "outcome_matches_source", Value::Null);
                 results.push(result);
                 continue;
             }
@@ -6801,19 +7859,36 @@ pub fn replay_trajectory(
                         thread::sleep(Duration::from_secs_f64(sleep));
                     }
                 }
-                Pacing::LlmGaps => {
+                Pacing::LlmGaps(scale) => {
                     if let (Some(source_finish), Some(replay_finish)) =
                         (previous_source_finish, previous_replay_finish)
                     {
                         let gap = (action.timestamp_sec - source_finish).max(0.0);
                         insert(&mut result, "source_llm_gap_sec", rounded(gap));
-                        let sleep = gap - replay_finish.elapsed().as_secs_f64();
+                        let sleep = gap * scale - replay_finish.elapsed().as_secs_f64();
+                        if sleep > 0.0 {
+                            thread::sleep(Duration::from_secs_f64(sleep));
+                        }
+                    }
+                }
+                Pacing::LlmGapsFixed(ms) => {
+                    if let (Some(source_finish), Some(replay_finish)) =
+                        (previous_source_finish, previous_replay_finish)
+                    {
+                        let gap = (action.timestamp_sec - source_finish).max(0.0);
+                        insert(&mut result, "source_llm_gap_sec", rounded(gap));
+                        let sleep = if gap > 0.0 { ms / 1000.0 } else { 0.0 }
+                            - replay_finish.elapsed().as_secs_f64();
                         if sleep > 0.0 {
                             thread::sleep(Duration::from_secs_f64(sleep));
                         }
                     }
                 }
                 Pacing::Unpaced => {}
+            }
+            if let (Some(recorded), Some(start)) = (recorded_cwd, action.source_cwd.as_deref()) {
+                insert(&mut result, "source_cwd", recorded);
+                insert(&mut result, "replay_cwd", start);
             }
             let action_started = Instant::now();
             let realtime_before_ns = realtime_ns();
@@ -6853,7 +7928,13 @@ pub fn replay_trajectory(
                 }
                 outcome
             } else if action.tool == "write_stdin" {
-                write_stdin(action, options.timeout_sec, &expected, &mut sessions)?
+                write_stdin(
+                    action,
+                    options.timeout_sec,
+                    options.pacing == Pacing::Unpaced,
+                    &expected,
+                    &mut sessions,
+                )?
             } else if action.tool == "claude_task_stop" {
                 let task_id = claude_task_id(action)?;
                 let mut session = sessions.remove(task_id).ok_or_else(|| {
@@ -6887,6 +7968,8 @@ pub fn replay_trajectory(
                             Value::Array(vec![Value::String(parameter.to_owned())]),
                         ),
                     ])
+                } else if let Some(outcome) = missing_recorded_search_root(action) {
+                    outcome
                 } else {
                     match claude_grep_with_policy(
                         action,
@@ -6918,15 +8001,35 @@ pub fn replay_trajectory(
                     Err(error) => failed_file_operation(error),
                 }
             } else if action.tool == "claude_glob" {
-                match claude_glob(action, &options.cwd, &path_policy) {
-                    Ok(outcome) => outcome,
-                    Err(error) => failed_file_operation(error),
+                if let Some(outcome) = missing_recorded_search_root(action) {
+                    outcome
+                } else {
+                    match claude_glob(action, &options.cwd, &path_policy) {
+                        Ok(outcome) => outcome,
+                        Err(error) => failed_file_operation(error),
+                    }
                 }
             } else if matches!(
                 action.tool.as_str(),
                 "claude_write" | "claude_edit" | "claude_read"
             ) {
-                match claude_file_action(action, &options.cwd, &path_policy, &sessions) {
+                // A relative file_path resolves from Claude Code's shell directory.
+                let cwd = action
+                    .source_cwd
+                    .as_deref()
+                    .map_or(&*options.cwd, Path::new);
+                match claude_file_action(action, cwd, &path_policy, &sessions) {
+                    Ok(outcome) => outcome,
+                    Err(error) => failed_file_operation(error),
+                }
+            } else if matches!(action.tool.as_str(), "pi_read" | "pi_write" | "pi_edit") {
+                let outcome = match action.tool.as_str() {
+                    "pi_read" => pi_read(action, &options.cwd, &path_policy),
+                    "pi_write" => pi_write(action, &options.cwd, &path_policy),
+                    "pi_edit" => pi_edit(action, &options.cwd, &path_policy),
+                    _ => unreachable!("caller checks Pi file action"),
+                };
+                match outcome {
                     Ok(outcome) => outcome,
                     Err(error) => failed_file_operation(error),
                 }
@@ -6936,6 +8039,9 @@ pub fn replay_trajectory(
                     action.tool
                 )));
             };
+            if claude_main {
+                claude_shell.finished(action, &expected, &outcome);
+            }
             result.append(&mut outcome);
             insert(
                 &mut result,
@@ -7122,8 +8228,7 @@ pub fn replay_trajectory(
                 .actions
                 .iter()
                 .filter(|action| action.index > aborted)
-                .filter(|action| is_supported_tool(&action.tool))
-                .filter(|action| source_outcome(action).status != "skipped_not_executed")
+                .filter(|action| is_source_executed_supported_action(action))
                 .count()
         })
         .unwrap_or(0);
@@ -7182,6 +8287,7 @@ pub fn replay_trajectory(
         "source_outcome_comparison_unavailable_action_indexes": outcome_unavailable,
         "source_outcome_comparison_unavailable_count": outcome_unavailable_count,
         "actions_completed_before_recorded_poll": results.iter().filter(|result| result.get("completion_timing_drift").and_then(Value::as_str) == Some("completed_before_recorded_poll")).count(),
+        "actions_waited_for_recorded_exit": results.iter().filter(|result| result.get("completion_timing_drift").and_then(Value::as_str) == Some("waited_for_recorded_exit")).count(),
         "sessions_terminated_at_end": terminated_session_ids,
         "source_interval_sec": rounded(source_end - first_timestamp),
         "wall_time_sec": rounded(replay_started.elapsed().as_secs_f64()),
@@ -7189,6 +8295,18 @@ pub fn replay_trajectory(
     if reproduced_without_execution > 0 {
         summary["tool_actions_reproduced_without_execution"] =
             Value::from(reproduced_without_execution);
+    }
+    // Claude Code calls replay started where its own shell was, not where the
+    // recording says; such a call can match by status in the wrong directory.
+    let replay_cwd_differs = results
+        .iter()
+        .filter(|result| result.contains_key("replay_cwd"))
+        .count();
+    if replay_cwd_differs > 0 {
+        summary["actions_replay_cwd_differs_from_source"] = Value::from(replay_cwd_differs);
+    }
+    if let Some(shell) = claude_shell.report(&default_cwd) {
+        summary["claude_shell"] = shell;
     }
     Ok(json!({
         "schema_version": REPLAY_SCHEMA_VERSION,
@@ -7200,7 +8318,7 @@ pub fn replay_trajectory(
         "agent": trajectory.agent,
         "task_name": trajectory.task_name(),
         "source_trial": trajectory.trial_name(),
-        "pacing": options.pacing.as_str(),
+        "pacing": options.pacing.display_string(),
         "action_timeout_sec": options.timeout_sec,
         "path_policy": {
             "workspace_root": path_policy.workspace_root,
@@ -7230,15 +8348,19 @@ struct CliOptions {
     pacing: Pacing,
     timeout_sec: Option<f64>,
     action_output_dir: Option<PathBuf>,
+    step_range: StepRange,
+    claude_shell_from: Option<PathBuf>,
 }
 
 fn print_cli_help(public_program: &str) {
     println!(
         "usage: {public_program} [-h] --output OUTPUT [--cwd CWD]\n\
          \x20      [--patch-root PATCH_ROOT]\n\
-         \x20      [--pacing {{recorded,unpaced,llm-gaps}}]\n\
+         \x20      [--pacing {{recorded,unpaced,llm-gaps,llm-gaps=SCALE,llm-gaps-fixed=MS}}]\n\
          \x20      [--timeout-sec TIMEOUT_SEC]\n\
          \x20      [--action-output-dir ACTION_OUTPUT_DIR]\n\
+         \x20      [--from-step FROM_STEP] [--through-step THROUGH_STEP]\n\
+         \x20      [--claude-shell-from REPORT]\n\
          \x20      trajectory"
     );
     println!();
@@ -7253,11 +8375,20 @@ fn print_cli_help(public_program: &str) {
     println!("  --cwd CWD             Replay working directory.");
     println!("  --patch-root PATCH_ROOT");
     println!("                        Additional writable path root permitted for recorded apply_patch actions.");
-    println!("  --pacing {{recorded,unpaced,llm-gaps}}");
+    println!("  --pacing {{recorded,unpaced,llm-gaps,llm-gaps=SCALE,llm-gaps-fixed=MS}}");
+    println!("                        llm-gaps=SCALE multiplies each recorded LLM gap by SCALE; llm-gaps-fixed=MS waits MS milliseconds in place of each one.");
     println!("  --timeout-sec TIMEOUT_SEC");
     println!("                        Per-command/session completion timeout.");
     println!("  --action-output-dir ACTION_OUTPUT_DIR");
     println!("                        Optional directory for full source-equivalent action output artifacts.");
+    println!("  --from-step FROM_STEP");
+    println!("                        Replay only tool calls from this ATIF step_id onward.");
+    println!("  --through-step THROUGH_STEP");
+    println!(
+        "                        Replay only tool calls up to and including this ATIF step_id."
+    );
+    println!("  --claude-shell-from REPORT");
+    println!("                        Start Claude Code's shell where the replay that wrote REPORT, of the earlier steps, left it.");
 }
 
 fn cli_error(public_program: &str, message: impl fmt::Display) -> i32 {
@@ -7302,6 +8433,8 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<CliOptions>, String> {
     let mut pacing = Pacing::Recorded;
     let mut timeout_sec = None;
     let mut action_output_dir = None;
+    let mut step_range = StepRange::default();
+    let mut claude_shell_from = None;
     let mut positional_only = false;
     let mut index = 0;
     while index < arguments.len() {
@@ -7343,9 +8476,10 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<CliOptions>, String> {
                     let value = value
                         .to_str()
                         .ok_or_else(|| "argument --pacing contains non-Unicode text".to_owned())?;
-                    pacing = Pacing::parse(value).map_err(|_| {
+                    pacing = Pacing::parse(value).ok_or_else(|| {
                         format!(
-                            "argument --pacing: invalid choice: {value:?} (choose from 'recorded', 'unpaced', 'llm-gaps')"
+                            "argument --pacing: invalid choice: {value:?} (choose from {PACING_CHOICES}){}",
+                            crate::pacing::former_name_note(value)
                         )
                     })?;
                 }
@@ -7361,6 +8495,18 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<CliOptions>, String> {
                         arguments,
                         &mut index,
                         "--action-output-dir",
+                        inline,
+                    )?));
+                }
+                "--from-step" | "--through-step" => {
+                    let value = option_value(arguments, &mut index, &name, inline)?;
+                    step_range.set(&name, &value.to_string_lossy())?;
+                }
+                "--claude-shell-from" => {
+                    claude_shell_from = Some(PathBuf::from(option_value(
+                        arguments,
+                        &mut index,
+                        "--claude-shell-from",
                         inline,
                     )?));
                 }
@@ -7396,6 +8542,8 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<CliOptions>, String> {
         pacing,
         timeout_sec,
         action_output_dir,
+        step_range: step_range.validate()?,
+        claude_shell_from,
     }))
 }
 
@@ -7412,8 +8560,14 @@ fn run_cli(options: CliOptions) -> Result<i32, ReplayError> {
     );
     replay_options.action_output_dir = options.action_output_dir;
     replay_options.patch_roots = options.patch_roots;
-    let trajectory = read_trajectory(&options.trajectory)?;
-    let report = replay_trajectory(&trajectory, &replay_options)?;
+    replay_options.claude_shell_from = options.claude_shell_from;
+    let mut trajectory = read_trajectory(&options.trajectory)?;
+    let selected = select_step_range(&trajectory, options.step_range)?;
+    trajectory.actions = trajectory.actions.drain(selected).collect();
+    let mut report = replay_trajectory(&trajectory, &replay_options)?;
+    if options.step_range.is_bounded() {
+        report["step_range"] = json!(options.step_range);
+    }
     if let Some(parent) = options.output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -7440,6 +8594,11 @@ fn run_cli(options: CliOptions) -> Result<i32, ReplayError> {
             .as_u64()
             .unwrap_or(0),
     );
+    if let Some(count) = summary["actions_replay_cwd_differs_from_source"].as_u64() {
+        println!(
+            "Claude Code calls not started in their recorded directory: {count} (see replay_cwd)"
+        );
+    }
     println!(
         "Wall time: {:.9} sec",
         summary["wall_time_sec"].as_f64().unwrap_or(0.0)
@@ -7534,6 +8693,290 @@ mod tests {
 
     fn path_policy(cwd: &Path) -> ReplayPathPolicy {
         ReplayPathPolicy::from_roots(cwd, &[]).unwrap()
+    }
+
+    fn write_pi_trajectory(root: &Path, steps: Value) -> PathBuf {
+        let directory = root.join("pi-task__trial-id").join("agent");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("trajectory.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "schema_version": "ATIF-v1.8",
+                "session_id": "pi-session",
+                "agent": {"name": PI_AGENT_NAME, "version": "0.84.2"},
+                "steps": steps,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    fn pi_result(call_id: &str, content: Value, is_error: bool, timestamp_ms: u64) -> Value {
+        json!({
+            "source_call_id": call_id,
+            "content": content,
+            "extra": {"isError": is_error, "timestamp": timestamp_ms},
+        })
+    }
+
+    #[test]
+    fn pi_replays_tools_and_binds_results_by_call_id() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_pi_trajectory(
+            temporary.path(),
+            json!([
+                {
+                    "step_id": 1,
+                    "timestamp": 1.0,
+                    "tool_calls": [{"tool_call_id":"write","function_name":"write","arguments":{"path":"state.txt","content":"alpha\r\nbeta\r\n"}}],
+                    "observation":{"results":[pi_result("write", json!("written"), false, 1100)]},
+                },
+                {
+                    "step_id": 2,
+                    "timestamp": 2.0,
+                    "tool_calls": [{"tool_call_id":"edit","function_name":"edit","arguments":{"path":"state.txt","edits":[{"oldText":"alpha","newText":"ALPHA"}]}}],
+                    "observation":{"results":[pi_result("edit", json!("edited"), false, 2100)]},
+                },
+                {
+                    "step_id": 3,
+                    "timestamp": 3.0,
+                    "tool_calls": [
+                        {"tool_call_id":"read","function_name":"read","arguments":{"path":"state.txt","limit":1}},
+                        {"tool_call_id":"bash","function_name":"bash","arguments":{"command":"exit 7","timeout":10}}
+                    ],
+                    "observation":{"results":[
+                        pi_result("bash", json!("Command exited with code 7"), true, 3200),
+                        pi_result("read", json!([{"type":"text","text":"ALPHA"}]), false, 3100)
+                    ]},
+                },
+                {
+                    "step_id": 4,
+                    "timestamp": 4.0,
+                    "tool_calls": [{"tool_call_id":"rejected","function_name":"edit","arguments":{}}],
+                    "observation":{"results":[pi_result("rejected", json!("Validation failed for tool \"edit\": edits is required"), true, 4100)]},
+                },
+                {
+                    "step_id": 5,
+                    "timestamp": 5.0,
+                    "tool_calls": [{"tool_call_id":"unfinished","function_name":"bash","arguments":{"command":"touch must-not-exist"}}],
+                    "observation": null,
+                }
+            ]),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(
+            trajectory
+                .actions
+                .iter()
+                .map(|action| action.tool.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "pi_write",
+                "pi_edit",
+                "pi_read",
+                "exec_command",
+                "pi_edit",
+                "exec_command"
+            ]
+        );
+        assert_eq!(source_outcome(&trajectory.actions[2]).status, "ok");
+        assert_eq!(source_outcome(&trajectory.actions[3]).returncode, Some(7));
+        assert_eq!(
+            trajectory.actions[2].parallel_group_id,
+            trajectory.actions[3].parallel_group_id
+        );
+        assert!(trajectory.actions[2].parallel_group_id.is_some());
+        assert_eq!(
+            source_outcome(&trajectory.actions[4]).status,
+            "skipped_not_executed"
+        );
+
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let report = replay_trajectory(&trajectory, &replay_options(&workspace)).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("state.txt")).unwrap(),
+            "ALPHA\r\nbeta\r\n"
+        );
+        assert!(!workspace.join("must-not-exist").exists());
+        assert_eq!(report["actions"][3]["returncode"], 7);
+        assert_eq!(report["actions"][4]["status"], "skipped_not_executed");
+        assert_eq!(report["actions"][5]["status"], "source_outcome_unavailable");
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+    }
+
+    #[test]
+    fn pi_file_errors_are_atomic_and_paths_stay_in_workspace() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("state.txt"), "one\ntwo\n").unwrap();
+        let action = AtifAction {
+            index: 1,
+            step_id: json!(1),
+            timestamp_sec: 0.0,
+            source_trajectory_id: "root".to_owned(),
+            source_item_id: None,
+            tool: "pi_edit".to_owned(),
+            source_tool: "edit".to_owned(),
+            code_mode: false,
+            parallel_group_id: None,
+            source_agent_original_format: Some(PI_AGENT_NAME.to_owned()),
+            source_cwd: None,
+            source_sidechain: false,
+            arguments: serde_json::from_value(json!({"path":"state.txt","edits":[
+                {"oldText":"one","newText":"ONE"},
+                {"oldText":"missing","newText":"value"}
+            ]}))
+            .unwrap(),
+            observation: Value::Null,
+            observation_text: String::new(),
+        };
+        assert!(pi_edit(&action, &workspace, &path_policy(&workspace)).is_err());
+        assert_eq!(
+            fs::read_to_string(workspace.join("state.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+
+        // Pi 0.84.2 counts occurrences with JS split(), which is non-overlapping.
+        fs::write(workspace.join("state.txt"), "aaa").unwrap();
+        let mut overlap = action.clone();
+        overlap.arguments = serde_json::from_value(
+            json!({"path":"state.txt","edits":[{"oldText":"aa","newText":"X"}]}),
+        )
+        .unwrap();
+        pi_edit(&overlap, &workspace, &path_policy(&workspace)).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("state.txt")).unwrap(),
+            "Xa"
+        );
+
+        let mut malformed_read = action.clone();
+        malformed_read.tool = "pi_read".to_owned();
+        malformed_read.source_tool = "read".to_owned();
+        malformed_read.arguments.clear();
+        let error = pi_read(&malformed_read, &workspace, &path_policy(&workspace)).unwrap_err();
+        assert_eq!(error.to_string(), "ATIF action 1 has no string path");
+
+        let outside = temporary.path().join("outside.txt");
+        let mut escape = action;
+        escape.tool = "pi_write".to_owned();
+        escape.source_tool = "write".to_owned();
+        escape.arguments = serde_json::from_value(json!({"path":outside,"content":"bad"})).unwrap();
+        assert!(pi_write(&escape, &workspace, &path_policy(&workspace)).is_err());
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn pi_unavailable_actions_are_not_counted_after_timeout() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_pi_trajectory(
+            temporary.path(),
+            json!([
+                {
+                    "step_id": 1,
+                    "timestamp": 1.0,
+                    "tool_calls": [{
+                        "tool_call_id":"timeout",
+                        "function_name":"bash",
+                        "arguments":{"command":"sleep 1","timeout":0.01}
+                    }],
+                    "observation":{"results":[
+                        pi_result("timeout", json!("Command timed out after 10ms"), true, 1010)
+                    ]},
+                },
+                {
+                    "step_id": 2,
+                    "timestamp": 2.0,
+                    "tool_calls": [{
+                        "tool_call_id":"unfinished",
+                        "function_name":"bash",
+                        "arguments":{"command":"touch must-not-exist"}
+                    }],
+                    "observation": null,
+                }
+            ]),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let report = replay_trajectory(&trajectory, &replay_options(&workspace)).unwrap();
+        assert_eq!(report["summary"]["actions_timed_out"], 1);
+        assert_eq!(report["summary"]["actions_skipped_after_timeout"], 0);
+        assert!(!workspace.join("must-not-exist").exists());
+    }
+
+    #[test]
+    fn pi_accepts_partial_steps_multimodal_results_and_rejected_timeout() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_pi_trajectory(
+            temporary.path(),
+            json!([
+                {
+                    "step_id": 1,
+                    "timestamp": 1.0,
+                    "tool_calls": [
+                        {"tool_call_id":"done","function_name":"bash","arguments":{"command":"true"}},
+                        {"tool_call_id":"missing","function_name":"bash","arguments":{"command":"false"}}
+                    ],
+                    "observation":{"results":[pi_result("done", json!("ok"), false, 1100)]},
+                },
+                {
+                    "step_id": 2,
+                    "timestamp": 2.0,
+                    "tool_calls": [{"tool_call_id":"image","function_name":"read","arguments":{"path":"image.png"}}],
+                    "observation":{"results":[pi_result("image", json!([{"type":"image","mime_type":"image/png","data":"AA=="}]), false, 2100)]},
+                },
+                {
+                    "step_id": 3,
+                    "timestamp": 3.0,
+                    "tool_calls": [{"tool_call_id":"rejected-timeout","function_name":"bash","arguments":{"command":"true","timeout":0}}],
+                    "observation":{"results":[pi_result("rejected-timeout", json!("Validation failed for tool \"bash\": timeout must be positive"), true, 3100)]},
+                }
+            ]),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(
+            trajectory.actions[0].parallel_group_id,
+            trajectory.actions[1].parallel_group_id
+        );
+        assert!(trajectory.actions[1].observation.is_null());
+        assert!(trajectory.actions[2].observation["content"].is_array());
+
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let report = replay_trajectory(&trajectory, &replay_options(&workspace)).unwrap();
+        assert_eq!(report["actions"][1]["status"], "source_outcome_unavailable");
+        assert_eq!(report["actions"][3]["status"], "skipped_not_executed");
+    }
+
+    #[test]
+    fn flattened_pi_action_with_no_result_is_reported_unavailable() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_pi_trajectory(
+            temporary.path(),
+            json!([{
+                "step_id": 1,
+                "timestamp": 1.0,
+                "tool_calls": [{
+                    "tool_call_id":"unfinished",
+                    "function_name":"bash",
+                    "arguments":{"command":"touch must-not-exist"}
+                }],
+                "observation": null,
+            }]),
+        );
+        let mut trajectory = read_trajectory(&path).unwrap();
+        trajectory.source_agent_original_format = Some("codex".to_owned());
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let report = replay_trajectory(&trajectory, &replay_options(&workspace)).unwrap();
+
+        assert_eq!(report["actions"][0]["status"], "source_outcome_unavailable");
+        assert!(!workspace.join("must-not-exist").exists());
     }
 
     fn add_nested_invocations(path: &Path, invocations: Vec<Value>) {
@@ -7727,6 +9170,134 @@ mod tests {
     }
 
     #[test]
+    fn trajectory_results_all_settled_bind_by_index_and_replay_without_otel() {
+        let temporary = tempfile::tempdir().unwrap();
+        let input = "const results = await Promise.allSettled([tools.exec_command({cmd:'printf first'}), tools.exec_command({cmd:'exit 7'}), tools.web__run({open:[]})]); for(let i=0;i<results.length;i++) text({i,...results[i]});";
+        let path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec",
+                json!({"input": input}),
+                printed_blocks(&[
+                    json!({"i":2,"status":"fulfilled","value":"retained web output"}),
+                    json!({"i":1,"status":"fulfilled","value":{"exit_code":7,"output":""}}),
+                    json!({"i":0,"status":"fulfilled","value":{"exit_code":0,"output":"first"}}),
+                ]),
+            )],
+            codex_exec_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(trajectory.actions.len(), 3);
+        assert_eq!(trajectory.actions[0].observation_text, "first");
+        assert_eq!(source_outcome(&trajectory.actions[1]).returncode, Some(7));
+        assert_eq!(
+            source_outcome(&trajectory.actions[2]).status,
+            "ignored_metadata"
+        );
+        assert!(trajectory.actions.iter().all(|a| a
+            .parallel_group_id
+            .as_deref()
+            .unwrap()
+            .contains("promise_all_settled")));
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(
+            report["summary"]["source_outcome_comparison_unavailable_count"],
+            0
+        );
+        assert_eq!(
+            report["actions"][0]["parallel_execution"],
+            "sequentialized_for_per_command_cpu"
+        );
+    }
+
+    #[test]
+    fn trajectory_results_python_repr_and_outer_call_binding_preserve_all_commands() {
+        let temporary = tempfile::tempdir().unwrap();
+        let input = "text(await tools.exec_command({cmd:'false'})); text(await tools.exec_command({cmd:'true'}));";
+        let content = r#"[{'type': 'input_text', 'text': 'Script completed\nOutput:\n'}, {'type': 'input_text', 'text': '{"exit_code":1,"output":"first\\n\\\"quote\\\""}'}, {'type': 'input_text', 'text': '{"exit_code":0,"output":"second"}'}]"#;
+        let path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec",
+                json!({"input":input}),
+                json!({"results":[
+                    {"source_call_id":"other-call","content":"unrelated"},
+                    {"source_call_id":"call-0","content": content}
+                ]}),
+            )],
+            codex_exec_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(trajectory.actions.len(), 2);
+        assert_eq!(source_outcome(&trajectory.actions[0]).returncode, Some(1));
+        assert_eq!(trajectory.actions[0].observation_text, "first\n\"quote\"");
+        assert_eq!(trajectory.actions[1].observation_text, "second");
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(
+            report["summary"]["source_outcome_comparison_unavailable_count"],
+            0
+        );
+    }
+
+    #[test]
+    fn trajectory_results_bind_print_positions_with_catalog_and_web_text() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut mixed = printed_blocks(&[json!({"exit_code":0,"output":"first"})]);
+        mixed["content"].as_array_mut().unwrap().push(json!({
+            "type":"input_text", "text":"Database File Format (https://www.sqlite.org/fileformat.html)\nPlain web response"
+        }));
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                (
+                    "exec",
+                    json!({"input": "const r = await tools.exec_command({cmd:'printf catalog'}); text(r); text(ALL_TOOLS.filter(x=>/terminal|python|file/i.test(x.name+\" \"+x.description)).map(x=>({name:x.name,description:x.description.slice(0,110)})).slice(0,60));"}),
+                    printed_blocks(&[
+                        json!({"exit_code":0,"output":"catalog"}),
+                        json!([{"name":"exec_command","description":"Execute a command"}]),
+                    ]),
+                ),
+                (
+                    "exec",
+                    json!({"input": "text(await tools.exec_command({cmd:'printf first'})); text(await tools.web__run({open:[]}));"}),
+                    mixed,
+                ),
+                (
+                    "exec",
+                    json!({"input": "text({exit_code:127,output:'diagnostic only'}); text(await tools.exec_command({cmd:'true'})); text('diagnostic');"}),
+                    printed_blocks(&[
+                        json!({"exit_code":127,"output":"diagnostic only"}),
+                        json!({"exit_code":0,"output":""}),
+                        json!("diagnostic"),
+                    ]),
+                ),
+            ],
+            codex_exec_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(trajectory.actions.len(), 4);
+        for index in [0, 1, 3] {
+            assert_eq!(
+                source_outcome(&trajectory.actions[index]).returncode,
+                Some(0)
+            );
+        }
+        assert_eq!(trajectory.actions[1].observation_text, "first");
+        assert_eq!(
+            source_outcome(&trajectory.actions[2]).status,
+            "ignored_metadata"
+        );
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(
+            report["summary"]["source_outcome_comparison_unavailable_count"],
+            0
+        );
+    }
+
+    #[test]
     fn trajectory_results_reject_unaccounted_missing_and_duplicate_direct_prints() {
         let duplicate = "const r=await tools.exec_command({cmd:'true'}); text(r); text(r);";
         for (input, results) in [
@@ -7881,6 +9452,132 @@ mod tests {
         ] {
             assert!(code_mode_result_payloads(&json!({"content":content})).is_err());
         }
+    }
+
+    #[test]
+    fn trajectory_results_interactive_replay_and_promise_all_need_no_otel() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                (
+                    "exec",
+                    json!({"input":"text(await tools.exec_command({cmd:'read value; printf %s \"$value\" > session.txt',yield_time_ms:1}));"}),
+                    printed_blocks(&[json!({"session_id":44,"output":""})]),
+                ),
+                (
+                    "exec",
+                    json!({"input":"const r = await tools.write_stdin({session_id:44,chars:'done\\n'}); text(r);"}),
+                    printed_blocks(&[json!({"exit_code":0,"output":""})]),
+                ),
+                (
+                    "exec",
+                    json!({"input":"const results = await Promise.all([tools.exec_command({cmd:'true'}),tools.exec_command({cmd:'false'})]); results.forEach((r,i)=>{text(JSON.stringify({i,...r}));});"}),
+                    printed_blocks(&[
+                        json!({"i":0,"exit_code":0,"output":""}),
+                        json!({"i":1,"exit_code":1,"output":""}),
+                    ]),
+                ),
+            ],
+            codex_exec_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        assert_eq!(
+            fs::read_to_string(temporary.path().join("session.txt")).unwrap(),
+            "done"
+        );
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(
+            report["summary"]["source_outcome_comparison_unavailable_count"],
+            0
+        );
+    }
+
+    #[test]
+    fn code_mode_uses_authoritative_invocations_and_reports_stable_counts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec",
+                json!({"input": "const commands = getCommands(); for (const cmd of commands) await tools.exec_command({cmd});"}),
+                json!({"content": "Script completed"}),
+            )],
+            codex_exec_agent(),
+        );
+        add_nested_invocations(
+            &path,
+            vec![json!([
+                {
+                    "index": 0, "tool": "exec_command", "arguments": {"cmd": "true"},
+                    "source_item_id": "item-1", "outcome": {"status": "ok", "returncode": 0, "session_id": null}
+                },
+                {
+                    "index": 1, "tool": "exec_command", "arguments": {"cmd": "false"},
+                    "source_item_id": "item-2", "outcome": {"status": "failed", "returncode": 1, "session_id": null}
+                }
+            ])],
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(
+            trajectory.actions[0].source_item_id.as_deref(),
+            Some("item-1")
+        );
+        assert_eq!(trajectory.actions[1].arguments["cmd"], "false");
+        assert_eq!(source_outcome(&trajectory.actions[0]).status, "ok");
+        assert_eq!(source_outcome(&trajectory.actions[1]).status, "failed");
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        assert_eq!(report["actions"][0]["source_item_id"], "item-1");
+        let summary = &report["summary"];
+        assert_eq!(summary["tool_actions_recorded"], 2);
+        assert_eq!(summary["tool_actions_replayed"], 2);
+        assert_eq!(summary["tool_action_status_comparable"], 2);
+        assert_eq!(summary["tool_action_status_equal"], 2);
+        assert_eq!(summary["tool_action_status_different"], 0);
+        assert_eq!(summary["tool_action_status_unavailable"], 0);
+        assert_eq!(summary["tool_action_outcome_comparable"], 2);
+        assert_eq!(summary["tool_action_outcome_equal"], 2);
+        assert_eq!(summary["tool_action_outcome_different"], 0);
+        assert_eq!(summary["tool_action_outcome_unavailable"], 0);
+        assert_eq!(
+            summary["tool_actions_replayed"].as_u64().unwrap(),
+            summary["tool_action_status_comparable"].as_u64().unwrap()
+                + summary["tool_action_status_unavailable"].as_u64().unwrap()
+        );
+        assert_eq!(
+            summary["tool_action_status_comparable"].as_u64().unwrap(),
+            summary["tool_action_status_equal"].as_u64().unwrap()
+                + summary["tool_action_status_different"].as_u64().unwrap()
+        );
+
+        let missing = write_trajectory(
+            &temporary.path().join("missing"),
+            vec![(
+                "exec",
+                json!({"input": "const a = await tools.exec_command({cmd: 'true'}); text(a.output);"}),
+                json!({"content": "Script completed"}),
+            )],
+            codex_exec_agent(),
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&missing).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+        assert_eq!(report["summary"]["tool_action_status_comparable"], 0);
+        assert_eq!(report["summary"]["tool_action_status_unavailable"], 1);
+        assert_eq!(report["summary"]["tool_action_outcome_comparable"], 0);
+        assert_eq!(report["summary"]["tool_action_outcome_unavailable"], 1);
+
+        let mut malformed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        malformed["steps"][0]["tool_calls"][0]["extra"]["riptide_nested_invocations"][1]["tool"] =
+            json!("apply_patch");
+        fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(read_trajectory(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("canonical arguments"));
     }
 
     #[test]
@@ -8165,6 +9862,48 @@ mod tests {
     }
 
     #[test]
+    fn code_mode_missing_workdir_is_not_proven_source_validation_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![("exec", json!({"input": ""}), Value::Null)],
+            codex_exec_agent(),
+        );
+        add_nested_invocations(
+            &path,
+            vec![json!([{
+                "index": 0,
+                "tool": "exec_command",
+                "arguments": {"cmd": "true", "workdir": "/definitely-not-a-directory"},
+                "source_item_id": "invalid-workdir",
+                "outcome": {"status": "failed", "returncode": null, "session_id": null}
+            }])],
+        );
+
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+        let action = &report["actions"][0];
+        assert_eq!(action["status"], "failed");
+        assert_eq!(action["command_executed"], false);
+        assert_eq!(action["launch_failed"], true);
+        assert!(action.get("source_input_validation_reproduced").is_none());
+        assert!(action.get("input_validation_kind").is_none());
+        assert_eq!(report["summary"]["actions_executed"], 0);
+        assert_eq!(report["summary"]["tool_actions_recorded"], 1);
+        assert_eq!(report["summary"]["tool_actions_replayed"], 0);
+        assert!(report["summary"]
+            .get("tool_actions_reproduced_without_execution")
+            .is_none());
+        assert_eq!(report["summary"]["tool_action_outcome_equal"], 0);
+        assert_eq!(report["summary"]["actions_launch_failed"], 1);
+        assert_eq!(action["status_matches_source"], Value::Null);
+        assert_eq!(action["outcome_matches_source"], Value::Null);
+    }
+
+    #[test]
     fn executed_source_failure_remains_comparable_and_cli_successful() {
         let temporary = tempfile::tempdir().unwrap();
         let path = write_trajectory(
@@ -8346,6 +10085,8 @@ mod tests {
                 pacing: Pacing::Unpaced,
                 timeout_sec: None,
                 action_output_dir: None,
+                step_range: StepRange::default(),
+                claude_shell_from: None,
             })
             .unwrap(),
             1
@@ -8438,6 +10179,104 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_replays_bash_write_and_edit_without_weakening_generic_validation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                (
+                    "Write",
+                    json!({"file_path": "state.txt", "content": "seed"}),
+                    Value::Null,
+                ),
+                (
+                    "Edit",
+                    json!({"file_path": "state.txt", "old_string": "seed", "new_string": "ready", "replace_all": false}),
+                    Value::Null,
+                ),
+                (
+                    "Bash",
+                    json!({"command": "test \"$(cat state.txt)\" = ready"}),
+                    Value::Null,
+                ),
+                ("Read", json!({"file_path": "state.txt"}), Value::Null),
+            ],
+            claude_code_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(
+            trajectory
+                .actions
+                .iter()
+                .map(|action| action.tool.as_str())
+                .collect::<Vec<_>>(),
+            ["claude_write", "claude_edit", "exec_command", "claude_read"]
+        );
+        assert_eq!(
+            trajectory.actions[2].arguments["cmd"],
+            "test \"$(cat state.txt)\" = ready"
+        );
+        assert_eq!(trajectory.actions[3].source_tool, "Read");
+        assert!(validate_supported_actions(&trajectory).is_ok());
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let report = replay_trajectory(&trajectory, &replay_options(&workspace)).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("state.txt")).unwrap(),
+            "ready"
+        );
+        assert_eq!(report["summary"]["actions_executed"], 4);
+        assert_eq!(report["actions"][3]["status"], "ok");
+        assert_eq!(report["actions"][3]["lines_read"], 1);
+
+        let generic = write_trajectory(
+            &temporary.path().join("generic"),
+            vec![(
+                "Write",
+                json!({"file_path": "state.txt", "content": "seed"}),
+                Value::Null,
+            )],
+            default_agent(),
+        );
+        assert!(
+            validate_supported_actions(&read_trajectory(&generic).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported executable tool calls: Write")
+        );
+    }
+
+    #[test]
+    fn claude_code_ignores_planning_and_question_metadata() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                ("TodoWrite", json!({"todos": []}), Value::Null),
+                ("AskUserQuestion", json!({"questions": []}), Value::Null),
+                (
+                    "Bash",
+                    json!({"command": "printf replayed > state.txt"}),
+                    Value::Null,
+                ),
+            ],
+            claude_code_agent(),
+        );
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let trajectory = read_trajectory(&path).unwrap();
+        assert!(validate_supported_actions(&trajectory).is_ok());
+        let report = replay_trajectory(&trajectory, &replay_options(&workspace)).unwrap();
+        assert_eq!(report["summary"]["metadata_actions_ignored"], 2);
+        assert_eq!(report["actions"][0]["status"], "ignored_metadata");
+        assert_eq!(report["actions"][1]["status"], "ignored_metadata");
+        assert_eq!(
+            fs::read_to_string(workspace.join("state.txt")).unwrap(),
+            "replayed"
+        );
+    }
+
+    #[test]
     fn claude_read_honors_window_and_rejects_symlink_escape() {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path().join("workspace");
@@ -8454,6 +10293,8 @@ mod tests {
             code_mode: false,
             parallel_group_id: None,
             source_agent_original_format: Some(CLAUDE_CODE_AGENT_NAME.to_owned()),
+            source_cwd: None,
+            source_sidechain: false,
             arguments: Map::from_iter([
                 (
                     "file_path".to_owned(),
@@ -8500,6 +10341,8 @@ mod tests {
             code_mode: false,
             parallel_group_id: None,
             source_agent_original_format: Some(CLAUDE_CODE_AGENT_NAME.to_owned()),
+            source_cwd: None,
+            source_sidechain: false,
             arguments: Map::from_iter([(
                 "file_path".to_owned(),
                 Value::String("document.pdf".to_owned()),
@@ -8537,6 +10380,8 @@ mod tests {
             code_mode: false,
             parallel_group_id: None,
             source_agent_original_format: Some(CLAUDE_CODE_AGENT_NAME.to_owned()),
+            source_cwd: None,
+            source_sidechain: false,
             arguments: Map::from_iter([(
                 "pattern".to_owned(),
                 Value::String("**/*.{rs,py}".to_owned()),
@@ -8640,6 +10485,119 @@ mod tests {
     }
 
     #[test]
+    fn claude_grep_replays_ripgrep_modes_within_workspace() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("one.rs"), "fn needle() {}\nfn needle() {}\n").unwrap();
+        fs::write(workspace.join("two.txt"), "needle\n").unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                (
+                    "Grep",
+                    json!({"path": "one.rs", "pattern": "needle", "output_mode": "content"}),
+                    Value::Null,
+                ),
+                (
+                    "Grep",
+                    json!({"pattern": "needle", "output_mode": "count", "type": "rust"}),
+                    Value::Null,
+                ),
+                (
+                    "Grep",
+                    json!({"pattern": "needle", "path": ".", "glob": "*.rs", "output_mode": "content", "offset": 1, "head_limit": 1}),
+                    Value::Null,
+                ),
+                (
+                    "Grep",
+                    json!({"pattern": "needle\\(\\) \\{\\}\\nfn needle", "path": "one.rs", "output_mode": "content", "multiline": true}),
+                    Value::Null,
+                ),
+            ],
+            claude_code_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(
+            trajectory
+                .actions
+                .iter()
+                .map(|action| action.tool.as_str())
+                .collect::<Vec<_>>(),
+            ["claude_grep", "claude_grep", "claude_grep", "claude_grep"]
+        );
+        let report = replay_trajectory(&trajectory, &replay_options(&workspace)).unwrap();
+        assert_eq!(report["actions"][0]["status"], "ok");
+        assert_eq!(report["actions"][0]["matches"], 2);
+        assert_eq!(report["actions"][1]["status"], "ok");
+        assert_eq!(report["actions"][1]["matches"], 1);
+        assert_eq!(report["actions"][2]["matches"], 1);
+        assert_eq!(report["actions"][3]["matches"], 1);
+        let failed = write_trajectory(
+            &temporary.path().join("failed"),
+            vec![(
+                "Grep",
+                json!({"pattern": "needle", "-rn": true}),
+                json!("<tool_use_error>InputValidationError: Grep failed due to the following issue:\nAn unexpected parameter `-rn` was provided</tool_use_error>\n\n[error] tool reported failure"),
+            )],
+            claude_code_agent(),
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&failed).unwrap(),
+            &replay_options(&workspace),
+        )
+        .unwrap();
+        assert_eq!(report["actions"][0]["command_executed"], false);
+        assert_eq!(
+            report["actions"][0]["source_input_validation_reproduced"],
+            true
+        );
+        assert_eq!(
+            report["actions"][0]["unsupported_arguments"],
+            json!(["-rn"])
+        );
+        assert_eq!(report["summary"]["actions_executed"], 0);
+        assert_eq!(report["summary"]["tool_actions_recorded"], 1);
+        assert_eq!(report["summary"]["tool_actions_replayed"], 1);
+        assert_eq!(
+            report["summary"]["tool_actions_reproduced_without_execution"],
+            1
+        );
+        assert_eq!(report["summary"]["tool_action_outcome_equal"], 1);
+
+        let unproven = write_trajectory(
+            &temporary.path().join("unproven"),
+            vec![(
+                "Grep",
+                json!({"pattern": "needle"}),
+                json!("[error] tool reported failure"),
+            )],
+            claude_code_agent(),
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&unproven).unwrap(),
+            &replay_options(&workspace),
+        )
+        .unwrap();
+        assert!(report["actions"][0].get("command_executed").is_none());
+        assert!(report["actions"][0]
+            .get("source_input_validation_reproduced")
+            .is_none());
+        assert_eq!(report["summary"]["tool_actions_replayed"], 1);
+        assert_eq!(report["summary"]["tool_action_outcome_different"], 1);
+        let escape = AtifAction {
+            arguments: Map::from_iter([
+                ("path".to_owned(), Value::String("../outside".to_owned())),
+                ("pattern".to_owned(), Value::String("x".to_owned())),
+            ]),
+            ..trajectory.actions[0].clone()
+        };
+        assert!(
+            claude_grep_with_policy(&escape, &workspace, &path_policy(&workspace), None).is_err()
+        );
+    }
+
+    #[test]
     fn claude_code_pairs_result_ids_and_fails_closed_for_unsafe_tools() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = temporary.path().join("task-name__trial-id").join("agent");
@@ -8733,6 +10691,27 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_uses_recorded_bash_timeout() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "Bash",
+                json!({"command": "sleep 1", "timeout": 10}),
+                Value::Null,
+            )],
+            claude_code_agent(),
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+        assert_eq!(report["actions"][0]["status"], "timed_out");
+        assert_eq!(report["actions"][0]["source_status"], "ok");
+    }
+
+    #[test]
     fn claude_code_honors_top_level_result_is_error() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = temporary.path().join("task-name__trial-id").join("agent");
@@ -8747,6 +10726,660 @@ mod tests {
         })).unwrap()).unwrap();
         let trajectory = read_trajectory(&path).unwrap();
         assert_eq!(source_outcome(&trajectory.actions[0]).status, "failed");
+    }
+
+    fn claude_step(
+        step_id: usize,
+        cwd: &Path,
+        tool: &str,
+        arguments: Value,
+        result: Value,
+    ) -> Value {
+        let call_id = format!("call-{step_id}");
+        let mut result = result;
+        result["source_call_id"] = json!(call_id);
+        json!({
+            "step_id": step_id,
+            "timestamp": step_id as f64,
+            "extra": {"cwd": cwd},
+            "tool_calls": [{"tool_call_id": call_id, "function_name": tool, "arguments": arguments}],
+            "observation": {"results": [result]},
+        })
+    }
+
+    fn claude_bash_step(step_id: usize, cwd: &Path, command: &str, result: Value) -> Value {
+        claude_step(step_id, cwd, "Bash", json!({"command": command}), result)
+    }
+
+    fn write_claude_steps(root: &Path, steps: Vec<Value>) -> PathBuf {
+        let directory = root.join("task-name__trial-id").join("agent");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("trajectory.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "schema_version": "ATIF-v1.5",
+                "session_id": "session",
+                "agent": claude_code_agent(),
+                "steps": steps,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn claude_code_bash_and_glob_start_in_recorded_step_cwd() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path();
+        let src = workspace.join("pkg").join("src");
+        let ok = || json!({"content": "", "extra": {"tool_result_is_error": false}});
+        let failed = json!({"content": "Exit code 1", "extra": {"tool_result_is_error": true}});
+        let path = write_claude_steps(
+            workspace,
+            vec![
+                claude_bash_step(
+                    1,
+                    workspace,
+                    "mkdir -p pkg/src && touch pkg/src/tool && cd pkg/src",
+                    ok(),
+                ),
+                claude_bash_step(2, &src, "test -f pkg/src/tool", failed),
+                claude_bash_step(3, &src, "test -f tool", ok()),
+                claude_step(
+                    4,
+                    &src,
+                    "Glob",
+                    json!({"pattern": "tool"}),
+                    json!({"content": "tool"}),
+                ),
+                claude_step(
+                    5,
+                    &src,
+                    "Glob",
+                    json!({"pattern": "tool", "path": "."}),
+                    json!({"content": "tool"}),
+                ),
+                claude_step(
+                    6,
+                    &src,
+                    "Grep",
+                    json!({"pattern": "needle", "path": "."}),
+                    json!({"content": "No files found"}),
+                ),
+            ],
+        );
+        let report =
+            replay_trajectory(&read_trajectory(&path).unwrap(), &replay_options(workspace))
+                .unwrap();
+        for index in 0..6 {
+            assert_eq!(
+                report["actions"][index]["outcome_matches_source"], true,
+                "{index}"
+            );
+        }
+        let src = json!(src.canonicalize().unwrap().to_string_lossy());
+        for index in 3..6 {
+            assert_eq!(report["actions"][index]["path"], src, "{index}");
+        }
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+    }
+
+    #[test]
+    fn claude_code_grep_invalid_pattern_replays_the_recorded_claude_reply() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path();
+        fs::write(workspace.join("haystack"), "word\\{\ngamma\n").unwrap();
+        // Shaped like the recorded patterns: an unopened group, and a bare `{`
+        // after an escaped backslash, which Python's `re` would accept.
+        let (parentheses, brace, none) = ("alpha)beta|gamma)delta", r"word\\{", "No matches found");
+        let exported = json!({
+            "content": format!("{none}\n\n[metadata] {{\"numLines\": 0}}"),
+            "extra": {"tool_result_metadata": {"raw_tool_result": {"content": none}}},
+        });
+        // [arguments, recorded result, replayed status, outcome matches, reported as empty]
+        let cases = json!([
+            // Before 2.1.208, Claude Code replied with an empty search in each mode.
+            [{"pattern": parentheses, "output_mode": "content"}, {"content": none}, "ok", true, true],
+            [{"pattern": brace}, {"content": "No files found"}, "ok", true, true],
+            [{"pattern": brace, "output_mode": "count"},
+             {"content": format!("{none}\n\nFound 0 total occurrences across 0 files.")}, "ok", true, true],
+            [{"pattern": parentheses, "output_mode": "content"}, exported, "ok", true, true],
+            // 2.1.208 and later reply with a tool error.
+            [{"pattern": brace}, {"content": "Search failed", "extra": {"tool_result_is_error": true}},
+             "failed", true, false],
+            // Another reply, a missing path, a bad glob or a pattern too big even for
+            // ripgrep still fails.
+            [{"pattern": brace}, {"content": "haystack"}, "failed", false, false],
+            [{"pattern": brace, "path": "missing"}, {"content": "No files found"}, "failed", false, false],
+            [{"pattern": brace, "path": "haystack", "glob": "a{b"}, {"content": "No files found"},
+             "failed", false, false],
+            [{"pattern": r"\w{5000}"}, {"content": "No files found"}, "failed", false, false],
+            // ripgrep runs these: `(?:alpha)beta|(gamma)`, and a pattern within its size limit.
+            [{"pattern": "alpha)beta|(gamma", "path": "haystack"}, {"content": "haystack"}, "ok", true, false],
+            [{"pattern": r"\w{1000}"}, {"content": "No files found"}, "ok", true, false],
+        ]);
+        let cases = cases.as_array().unwrap();
+        let steps = cases
+            .iter()
+            .enumerate()
+            .map(|(index, case)| {
+                claude_step(
+                    index + 1,
+                    workspace,
+                    "Grep",
+                    case[0].clone(),
+                    case[1].clone(),
+                )
+            })
+            .collect();
+        let path = write_claude_steps(workspace, steps);
+        let report =
+            replay_trajectory(&read_trajectory(&path).unwrap(), &replay_options(workspace))
+                .unwrap();
+        for (index, case) in cases.iter().enumerate() {
+            let action = &report["actions"][index];
+            assert_eq!(action["status"], case[2], "{index}");
+            assert_eq!(action["outcome_matches_source"], case[3], "{index}");
+            let empty = action["invalid_pattern_reported_as_no_matches"] == true;
+            assert_eq!(empty, case[4] == true, "{index}");
+            if empty {
+                assert_eq!(
+                    [&action["returncode"], &action["matches"]],
+                    [1, 0],
+                    "{index}"
+                );
+            }
+        }
+        assert_eq!(report["actions"][0]["total_matches"], Value::Null);
+        assert_eq!(report["actions"][2]["total_matches"], 0);
+        assert_eq!(report["actions"][9]["matches"], 1);
+    }
+
+    #[test]
+    fn claude_code_grep_invalid_pattern_does_not_walk_the_search_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path();
+        // ripgrep rejects the pattern before it walks the tree, so a directory
+        // the walk cannot enter does not matter. (Root can enter it anyway.)
+        let locked = workspace.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let path = write_claude_steps(
+            workspace,
+            vec![claude_step(
+                1,
+                workspace,
+                "Grep",
+                json!({"pattern": "unclosed(", "path": ".", "output_mode": "content"}),
+                json!({"content": "No matches found"}),
+            )],
+        );
+        let report =
+            replay_trajectory(&read_trajectory(&path).unwrap(), &replay_options(workspace));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let action = &report.unwrap()["actions"][0];
+        assert_eq!(action["status"], "ok");
+        assert_eq!(action["invalid_pattern_reported_as_no_matches"], true);
+        assert_eq!(action["outcome_matches_source"], true);
+    }
+
+    #[test]
+    fn claude_code_missing_recorded_cwd_is_a_launch_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let missing = temporary.path().join("missing");
+        let path = write_claude_steps(
+            temporary.path(),
+            vec![
+                claude_bash_step(
+                    1,
+                    &missing,
+                    "true",
+                    json!({"content": "", "extra": {"tool_result_is_error": false}}),
+                ),
+                claude_step(
+                    2,
+                    &missing,
+                    "Grep",
+                    json!({"pattern": "needle"}),
+                    json!({"content": ""}),
+                ),
+                claude_step(
+                    3,
+                    &missing,
+                    "Glob",
+                    json!({"pattern": "*"}),
+                    json!({"content": ""}),
+                ),
+                claude_step(
+                    4,
+                    &missing,
+                    "Grep",
+                    json!({"pattern": "needle", "path": "."}),
+                    json!({"content": ""}),
+                ),
+            ],
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+        for index in 0..4 {
+            let action = &report["actions"][index];
+            assert_eq!(action["launch_failed"], true, "{index}");
+            assert_eq!(action["command_executed"], false, "{index}");
+            assert_eq!(action["outcome_matches_source"], Value::Null, "{index}");
+        }
+    }
+
+    #[test]
+    fn claude_code_rejects_relative_recorded_cwd() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut step = claude_bash_step(1, Path::new("/"), "true", json!({"content": ""}));
+        step["extra"]["cwd"] = json!("relative/dir");
+        let path = write_claude_steps(temporary.path(), vec![step]);
+        let error = read_trajectory(&path).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("extra.cwd is not an absolute path"));
+    }
+
+    #[test]
+    fn claude_code_bash_starts_where_the_previous_call_left_the_shell() {
+        // A call issued while the previous call was still running records the
+        // directory from before that call's `cd`, but Claude Code ran it afterwards.
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().canonicalize().unwrap();
+        let sub = workspace.join("sub");
+        let gone = workspace.join("gone");
+        let ok = || json!({"content": "", "extra": {"tool_result_is_error": false}});
+        let failed = json!({"content": "Exit code 1", "extra": {"tool_result_is_error": true}});
+        let path = write_claude_steps(
+            &workspace,
+            vec![
+                claude_bash_step(
+                    1,
+                    &workspace,
+                    "mkdir -p sub/inner gone && touch sub/marker && cd sub",
+                    ok(),
+                ),
+                claude_bash_step(2, &workspace, "test -f marker", ok()),
+                claude_step(
+                    3,
+                    &workspace,
+                    "Glob",
+                    json!({"pattern": "marker"}),
+                    json!({"content": "marker"}),
+                ),
+                // A failed command leaves the shell where it was.
+                claude_bash_step(4, &sub, "cd inner && false", failed),
+                claude_bash_step(5, &sub, "test -f marker", ok()),
+                // A command that removes the directory it started in.
+                claude_bash_step(6, &gone, "cd .. && rmdir gone", ok()),
+                claude_bash_step(7, &gone, "test -f sub/marker", ok()),
+            ],
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(&workspace),
+        )
+        .unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        let sub = json!(sub.to_string_lossy());
+        let workspace = json!(workspace.to_string_lossy());
+        assert_eq!(report["actions"][0]["replay_end_cwd"], sub);
+        assert_eq!(report["actions"][1]["source_cwd"], workspace);
+        assert_eq!(report["actions"][1]["replay_cwd"], sub);
+        assert_eq!(report["actions"][2]["path"], sub);
+        assert_eq!(report["actions"][4].get("replay_cwd"), None);
+        assert_eq!(report["actions"][6]["replay_cwd"], workspace);
+        // Actions 1, 2 and 6 matched by status but started off their snapshot.
+        assert_eq!(
+            report["summary"]["actions_replay_cwd_differs_from_source"],
+            3
+        );
+    }
+
+    #[test]
+    fn claude_code_subagent_cd_does_not_move_the_main_shell() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().canonicalize().unwrap();
+        let cwd = json!(workspace);
+        let ok = || json!({"content": "", "extra": {"tool_result_is_error": false}});
+        let mut child = claude_bash_step(2, &workspace, "mkdir -p sub && cd sub", ok());
+        child["source"] = json!("agent");
+        child["extra"]["is_sidechain"] = json!(true);
+        let path = write_claude_steps(
+            &workspace,
+            vec![
+                json!({"source": "agent", "timestamp": 1, "extra": {"cwd": cwd}, "tool_calls": [{"tool_call_id": "agent", "function_name": "Agent", "arguments": {"description": "inspect", "prompt": "find the code", "subagent_type": "Explore"}}], "observation": {"results": [{"source_call_id": "agent", "extra": {"tool_result_metadata": {"tool_use_result": {"status": "completed", "prompt": "find the code", "agentType": "Explore", "content": [{"type": "text", "text": "found it"}]}}}}]}}),
+                json!({"source": "user", "message": "find the code", "extra": {"is_sidechain": true}}),
+                child,
+                json!({"source": "agent", "message": "found it", "extra": {"is_sidechain": true}}),
+                claude_bash_step(3, &workspace, "test -d sub", ok()),
+            ],
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(&workspace),
+        )
+        .unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(report["actions"][2].get("replay_cwd"), None);
+        assert_eq!(
+            report["summary"].get("actions_replay_cwd_differs_from_source"),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_code_embedded_subagent_cd_does_not_move_the_main_shell() {
+        // Embedded subagent trajectories need not mark their steps as sidechain
+        // steps, and their calls interleave with the parent's by timestamp.
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().canonicalize().unwrap();
+        let sub = workspace.join("sub");
+        let bash = |id: &str, timestamp: f64, cwd: &Path, command: &str, reference: Value| {
+            json!({
+                "step_id": timestamp as u64,
+                "timestamp": timestamp,
+                "extra": {"cwd": cwd},
+                "tool_calls": [{"tool_call_id": id, "function_name": "Bash", "arguments": {"command": command}}],
+                "observation": {"results": [{
+                    "source_call_id": id,
+                    "content": "",
+                    "subagent_trajectory_ref": reference,
+                    "extra": {"tool_result_is_error": false}
+                }]}
+            })
+        };
+        let root = json!({
+            "schema_version": "ATIF-v1.7",
+            "trajectory_id": "root",
+            "agent": claude_code_agent(),
+            "steps": [
+                bash("spawn", 1.0, &workspace, "mkdir -p sub/inner && cd sub", json!([{"trajectory_id": "child"}])),
+                bash("after", 3.0, &sub, "test -d inner", json!([])),
+            ],
+            "subagent_trajectories": [{
+                "schema_version": "ATIF-v1.7",
+                "trajectory_id": "child",
+                "agent": claude_code_agent(),
+                "steps": [bash("child", 2.0, &sub, "cd inner", json!([]))],
+            }],
+        });
+        let path = workspace.join("trajectory.json");
+        fs::write(&path, serde_json::to_vec(&root).unwrap()).unwrap();
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(&workspace),
+        )
+        .unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(report["actions"][2].get("replay_cwd"), None);
+    }
+
+    #[test]
+    fn claude_code_reads_shell_resets_only_from_bash_stderr() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().canonicalize().unwrap();
+        let sub = workspace.join("sub");
+        let notice = format!("Shell cwd was reset to {}", workspace.display());
+        let printed = "Shell cwd was reset to /tmp";
+        let ok = |stdout: &str, stderr: &str| json!({"content": "", "extra": {"tool_result_is_error": false, "tool_result_metadata": {"tool_use_result": {"stdout": stdout, "stderr": stderr}}}});
+        let path = write_claude_steps(
+            &workspace,
+            vec![
+                claude_bash_step(
+                    1,
+                    &workspace,
+                    "mkdir -p sub && touch sub/marker && cd sub",
+                    ok("", ""),
+                ),
+                // The phrase on stdout, and in a Grep result, is no reset.
+                claude_bash_step(2, &workspace, &format!("echo '{printed}'"), ok(printed, "")),
+                claude_step(
+                    3,
+                    &workspace,
+                    "Grep",
+                    json!({"pattern": "absent", "path": "."}),
+                    json!({"content": format!("x\n[stderr]\n{printed}")}),
+                ),
+                claude_bash_step(4, &workspace, "test -f marker", ok("", "")),
+                claude_bash_step(5, &workspace, "cd /", ok("", &format!("\n{notice}"))),
+                claude_bash_step(6, &workspace, "test -f sub/marker", ok("", "")),
+                // Harbor's text form, without structured metadata.
+                claude_bash_step(
+                    7,
+                    &sub,
+                    "cd /",
+                    json!({
+                        "content": format!("{notice}\n\n[stderr]\nwarning\n[warn] x\n{notice}\n[metadata] {{}}"),
+                        "extra": {"tool_result_is_error": false},
+                    }),
+                ),
+                claude_bash_step(8, &sub, "test -f sub/marker", ok("", "")),
+            ],
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(&workspace),
+        )
+        .unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(
+            report["actions"][3]["replay_cwd"],
+            json!(sub.to_string_lossy())
+        );
+        assert_eq!(
+            report["actions"][7]["replay_cwd"],
+            json!(workspace.to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn claude_code_file_tools_and_unsnapshotted_calls_follow_the_shell() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().canonicalize().unwrap();
+        let sub = workspace.join("sub");
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let ok = || json!({"content": "", "extra": {"tool_result_is_error": false}});
+        let write = |step_id, name: &str| {
+            claude_step(
+                step_id,
+                &workspace,
+                "Write",
+                json!({"file_path": name, "content": "x"}),
+                json!({"content": format!("File created successfully at: {name}")}),
+            )
+        };
+        let mut steps = vec![
+            claude_bash_step(
+                1,
+                &workspace,
+                "mkdir -p sub && echo hi > sub/marker && cd sub",
+                ok(),
+            ),
+            claude_step(
+                2,
+                &workspace,
+                "Read",
+                json!({"file_path": "marker"}),
+                json!({"content": "     1\thi"}),
+            ),
+            write(3, "new.txt"),
+            claude_bash_step(4, &sub, "cd ..", ok()),
+            claude_bash_step(5, &workspace, "cd sub", ok()),
+            write(6, "unsnapshotted.txt"),
+            // A relative path in a directory outside the workspace is granted from
+            // the recorded snapshot.
+            claude_bash_step(
+                7,
+                &sub,
+                &format!("echo hi > {}/marker", outside.display()),
+                ok(),
+            ),
+            claude_step(
+                8,
+                &outside,
+                "Read",
+                json!({"file_path": "marker"}),
+                json!({"content": "     1\thi"}),
+            ),
+        ];
+        // Steps 5 and 6 have no snapshot: they follow the shell from step 4.
+        for step in &mut steps[4..6] {
+            step["extra"].as_object_mut().unwrap().remove("cwd");
+        }
+        let path = write_claude_steps(&workspace, steps);
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(&workspace),
+        )
+        .unwrap();
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert!(sub.join("new.txt").is_file());
+        assert!(sub.join("unsnapshotted.txt").is_file());
+        assert_eq!(report["actions"][5]["source_cwd"], Value::Null);
+        assert_eq!(
+            report["actions"][5]["replay_cwd"],
+            json!(sub.to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn claude_code_shell_continues_from_an_earlier_replay_report() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().canonicalize().unwrap();
+        let sub = workspace.join("sub");
+        let ok = || json!({"content": "", "extra": {"tool_result_is_error": false}});
+        let path = write_claude_steps(
+            &workspace,
+            vec![
+                claude_bash_step(
+                    1,
+                    &workspace,
+                    "mkdir -p sub && touch sub/marker && cd sub",
+                    ok(),
+                ),
+                claude_bash_step(2, &workspace, "test -f marker", ok()),
+            ],
+        );
+        let steps = |range: &str, step: &str| {
+            let mut trajectory = read_trajectory(&path).unwrap();
+            let mut step_range = StepRange::default();
+            step_range.set(range, step).unwrap();
+            let selected = select_step_range(&trajectory, step_range).unwrap();
+            trajectory.actions = trajectory.actions.drain(selected).collect();
+            trajectory
+        };
+        let prefix =
+            replay_trajectory(&steps("--through-step", "1"), &replay_options(&workspace)).unwrap();
+        assert_eq!(
+            prefix["summary"]["claude_shell"],
+            json!({"cwd": sub.to_string_lossy(), "snapshot": workspace.to_string_lossy()})
+        );
+        let mut options = replay_options(&workspace);
+        let mut continue_from = |report: &[u8]| {
+            let file = temporary.path().join("report.json");
+            fs::write(&file, report).unwrap();
+            options.claude_shell_from = Some(file);
+            replay_trajectory(&steps("--from-step", "2"), &options)
+        };
+        let continued = continue_from(&serde_json::to_vec(&prefix).unwrap()).unwrap();
+        assert_eq!(continued["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(
+            continued["actions"][0]["replay_cwd"],
+            json!(sub.to_string_lossy())
+        );
+        // Another report, such as pipeline_report.json, or another session's
+        // replay is rejected; a replay without summary.claude_shell starts fresh.
+        let error = continue_from(br#"{"replay_report": "prefix.json"}"#).unwrap_err();
+        assert!(error.to_string().contains("not an ATIF replay report"));
+        let mut other = prefix.clone();
+        other["source_session_id"] = json!("other");
+        let error = continue_from(&serde_json::to_vec(&other).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("another session"));
+        let relative = json!({"schema_version": REPLAY_SCHEMA_VERSION, "source_session_id": "session", "summary": {"claude_shell": {"cwd": "sub"}}});
+        let error = continue_from(&serde_json::to_vec(&relative).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("not an absolute path"));
+        let unmoved = json!({"schema_version": REPLAY_SCHEMA_VERSION, "source_session_id": "session", "summary": {}});
+        let fresh = continue_from(&serde_json::to_vec(&unmoved).unwrap()).unwrap();
+        assert_eq!(fresh["summary"]["source_outcome_mismatch_count"], 1);
+    }
+
+    #[test]
+    fn claude_code_interpreted_exit_matches_only_that_exit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path();
+        fs::write(workspace.join("haystack"), "hay\n").unwrap();
+        let interpreted = |reading: &str| {
+            json!({"content": "(Bash completed with no output)", "extra": {
+                "tool_result_is_error": false,
+                "tool_result_metadata": {"tool_use_result": {"returnCodeInterpretation": reading}}
+            }})
+        };
+        let no_match = || interpreted("No matches found");
+        let path = write_claude_steps(
+            workspace,
+            vec![
+                claude_bash_step(1, workspace, "grep needle haystack", no_match()),
+                claude_bash_step(2, workspace, "grep hay haystack", no_match()),
+                claude_bash_step(3, workspace, "grep needle missing", no_match()),
+                claude_bash_step(4, workspace, "exit 3", interpreted("Unrecognized reading")),
+            ],
+        );
+        let report =
+            replay_trajectory(&read_trajectory(&path).unwrap(), &replay_options(workspace))
+                .unwrap();
+        let no_match = &report["actions"][0];
+        assert_eq!(no_match["source_status"], "failed");
+        assert_eq!(no_match["source_returncode"], 1);
+        assert_eq!(
+            no_match["source_returncode_interpretation"],
+            "No matches found"
+        );
+        assert_eq!(no_match["returncode"], 1);
+        assert_eq!(no_match["outcome_matches_source"], true);
+        assert_eq!(report["actions"][1]["status"], "ok");
+        assert_eq!(report["actions"][1]["outcome_matches_source"], false);
+        assert_eq!(report["actions"][2]["returncode"], 2);
+        assert_eq!(report["actions"][2]["outcome_matches_source"], false);
+        assert_eq!(report["actions"][3]["source_returncode"], Value::Null);
+        assert_eq!(report["actions"][3]["outcome_matches_source"], true);
+    }
+
+    #[test]
+    fn claude_code_replays_structured_background_bash() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("task-name__trial-id").join("agent");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("trajectory.json");
+        fs::write(&path, serde_json::to_vec(&json!({
+            "schema_version": "ATIF-v1.7", "agent": claude_code_agent(), "steps": [
+                {"timestamp": 0, "tool_calls": [{"tool_call_id": "background", "function_name": "Bash", "arguments": {"command": "printf ready > ready.txt; sleep 2", "run_in_background": true}}], "observation": {"results": [{"source_call_id": "background", "extra": {"tool_result_metadata": {"tool_use_result": {"backgroundTaskId": "task-1"}, "raw_tool_result": {"is_error": false}}}}]}},
+                {"timestamp": 1, "tool_calls": [{"tool_call_id": "foreground", "function_name": "Bash", "arguments": {"command": "sleep 0.1; test -f ready.txt"}}], "observation": {"results": [{"source_call_id": "foreground", "extra": {"tool_result_is_error": false}}]}}
+            ]
+        })).unwrap()).unwrap();
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(temporary.path().join("ready.txt")).unwrap(),
+            "ready"
+        );
+        assert_eq!(report["actions"][0]["status"], "running");
+        assert_eq!(report["actions"][0]["session_id"], "task-1");
+        assert_eq!(
+            report["summary"]["sessions_terminated_at_end"],
+            json!(["task-1"])
+        );
     }
 
     #[test]
@@ -8819,6 +11452,7 @@ mod tests {
         let mut unrelated = command.spawn().unwrap();
         let mut tracker = ProcessTreeTracker {
             processes: BTreeMap::new(),
+            exited: BTreeSet::new(),
             leader_reaped: true,
         };
         let result = signal_contained_processes(&unrelated, false, &mut tracker, libc::SIGKILL);
@@ -8852,6 +11486,8 @@ mod tests {
             tracker,
             log_path: temporary.path().join("log"),
             terminal: None,
+            started: Instant::now(),
+            source_start_sec: 0.0,
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         while !temporary.path().join("escaped.pid").exists() && Instant::now() < deadline {
@@ -8871,7 +11507,497 @@ mod tests {
         }
         assert!(session.tracker.leader_reaped);
         terminate_session(&mut session).unwrap();
-        assert!(pidfd_has_exited(&session.tracker.processes[&escaped].pidfd).unwrap());
+        // The tracker releases a pidfd only after observing that process exit.
+        assert!(session
+            .tracker
+            .processes
+            .get(&escaped)
+            .map_or(true, |tracked| pidfd_has_exited(&tracked.pidfd).unwrap()));
+    }
+
+    struct KillPidOnDrop(i32);
+
+    impl Drop for KillPidOnDrop {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[test]
+    fn descendant_of_a_parent_that_exits_after_the_proc_snapshot_is_contained() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "setsid sh -c 'echo $$ > escaped.tmp; mv escaped.tmp escaped.pid; exec sleep 30' & read -r line",
+            ])
+            .current_dir(temporary.path())
+            .stdin(Stdio::piped());
+        configure_new_session(&mut command);
+        let mut child = command.spawn().unwrap();
+        let root = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !temporary.path().join("escaped.pid").exists() && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let escaped: i32 = fs::read_to_string(temporary.path().join("escaped.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _escaped = KillPidOnDrop(escaped);
+        let escaped_pidfd = open_pidfd(read_proc_identity(escaped).unwrap().unwrap())
+            .unwrap()
+            .unwrap();
+
+        // The snapshot still lists the escaped process under the live leader.
+        let table = read_proc_table().unwrap();
+        assert_eq!(table[&escaped].parent_pid, root);
+        assert_ne!(table[&escaped].process_group, root);
+        let mut tracker = ProcessTreeTracker {
+            processes: BTreeMap::new(),
+            exited: BTreeSet::new(),
+            leader_reaped: false,
+        };
+        tracker.insert_identity(table[&root]).unwrap();
+
+        // The leader exits after the snapshot and before discovery. By the next
+        // scan the escaped process is reparented, so this pass must find it.
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pidfd_has_exited(&tracker.processes[&root].pidfd).unwrap()
+            && Instant::now() < deadline
+        {
+            thread::sleep(POLL_INTERVAL);
+        }
+        tracker.discover_from_table(&table, None).unwrap();
+        assert!(
+            tracker.processes.contains_key(&escaped),
+            "a child listed under a parent that exited after the snapshot was lost"
+        );
+        assert!(
+            !tracker.processes.contains_key(&root),
+            "the exited leader's pidfd stayed open"
+        );
+
+        terminate_tracked_processes(&mut child, None, &mut tracker).unwrap();
+        assert!(
+            pidfd_has_exited(&escaped_pidfd).unwrap(),
+            "cleanup finished while the escaped descendant was alive"
+        );
+    }
+
+    #[test]
+    fn session_poll_under_a_tight_open_file_limit_releases_exited_pidfds_first() {
+        // Keeping the exited batch's pidfds, or holding them while opening the
+        // new batch's, needs more descriptors than the child's limit of 64.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "--test-threads=1",
+                "atif_replay::tests::tight_open_file_limit_session_poll_helper",
+            ])
+            .env("TASKTRACE_TEST_HELPER", "1");
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 64,
+                    rlim_max: 64,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by session_poll_under_a_tight_open_file_limit_releases_exited_pidfds_first"]
+    fn tight_open_file_limit_session_poll_helper() {
+        if std::env::var_os("TASKTRACE_TEST_HELPER").is_none() {
+            return;
+        }
+        // Batch A lives until capture. Half of batch B is in the leader's group
+        // and half in its own session, so both discovery passes open pidfds.
+        // Builtin markers add no processes to the counts.
+        const BATCH: usize = 44;
+        let temporary = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!(
+                    "pids=; i=0; while [ $i -lt {BATCH} ]; do sleep 30 & pids=\"$pids $!\"; i=$((i+1)); done; \
+                     : > a; read -r line; kill $pids; wait; \
+                     i=0; while [ $i -lt {} ]; do sleep 30 & setsid sleep 30 & i=$((i+1)); done; \
+                     : > b; read -r line",
+                    BATCH / 2
+                ),
+            ])
+            .current_dir(temporary.path())
+            .stdin(Stdio::piped());
+        configure_new_session(&mut command);
+        let mut child = command.spawn().unwrap();
+        let leader = child.id() as i32;
+        let wait_for = |marker: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !temporary.path().join(marker).exists() && Instant::now() < deadline {
+                thread::sleep(POLL_INTERVAL);
+            }
+            assert!(
+                temporary.path().join(marker).exists(),
+                "{marker} never appeared"
+            );
+        };
+        wait_for("a");
+        let mut tracker = ProcessTreeTracker::capture(leader).unwrap();
+        let captured = tracker.processes.len();
+        child.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
+        wait_for("b");
+        let result = tracker.poll_child(&mut child);
+        let tracked = tracker.processes.len();
+        // Clean up without the tracker, whose descriptors may be exhausted.
+        drop(tracker);
+        let batch: Vec<i32> = read_proc_table()
+            .unwrap()
+            .values()
+            .filter(|identity| identity.parent_pid == leader)
+            .map(|identity| identity.pid)
+            .collect();
+        unsafe {
+            for pid in &batch {
+                libc::kill(*pid, libc::SIGKILL);
+            }
+            libc::kill(-leader, libc::SIGKILL);
+        }
+        child.wait().unwrap();
+        assert_eq!(captured, BATCH + 1);
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(batch.len(), BATCH);
+        assert_eq!(tracked, BATCH + 1);
+    }
+
+    #[test]
+    fn reaped_session_leader_still_naming_its_session_is_not_a_pidfd_error() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 30 & echo $! > member.pid"])
+            .current_dir(temporary.path())
+            .stdin(Stdio::null());
+        configure_new_session(&mut command);
+        let mut leader = command.spawn().unwrap();
+        let identity = read_proc_identity(leader.id() as i32).unwrap().unwrap();
+        leader.wait().unwrap();
+        let member: i32 = fs::read_to_string(temporary.path().join("member.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _member = KillPidOnDrop(member);
+        assert_eq!(
+            read_proc_identity(member).unwrap().unwrap().process_group,
+            identity.pid
+        );
+
+        // The reaped leader's PID still names the live member's session and
+        // group, so the kernel reports EINVAL rather than ESRCH.
+        let raw =
+            unsafe { libc::syscall(libc::SYS_pidfd_open as libc::c_long, identity.pid, 0u32) };
+        let errno = io::Error::last_os_error().raw_os_error();
+        assert_eq!(raw, -1);
+        assert!(
+            matches!(errno, Some(libc::EINVAL | libc::ESRCH)),
+            "{errno:?}"
+        );
+        assert!(open_pidfd(identity).unwrap().is_none());
+    }
+
+    #[test]
+    fn replayed_commands_keep_the_original_open_file_limit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let trajectory_path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec_command",
+                json!({"cmd": "ulimit -n > nofile"}),
+                json!({"content": "Process exited with code 0"}),
+            )],
+            default_agent(),
+        );
+        let trajectory = read_trajectory(&trajectory_path).unwrap();
+        replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        let mut controller = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut controller) },
+            0
+        );
+        assert_eq!(controller.rlim_cur, controller.rlim_max);
+        let observed: libc::rlim_t = fs::read_to_string(temporary.path().join("nofile"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(observed, REPLAYED_COMMAND_NOFILE.get().unwrap().rlim_cur);
+    }
+
+    #[test]
+    fn claude_code_replays_timed_background_bash_at_recorded_output_path() {
+        let temporary = tempfile::Builder::new()
+            .prefix("claude-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let task_output = temporary.path().join("tasks").join("timed-1.output");
+        let path = temporary.path().join("trajectory.json");
+        fs::write(&path, serde_json::to_vec(&json!({
+            "schema_version": "ATIF-v1.7", "agent": claude_code_agent(), "steps": [
+                {"timestamp": 0, "tool_calls": [{"tool_call_id": "background", "function_name": "Bash", "arguments": {"command": "printf ready; sleep 2", "timeout": 500, "yield_time_ms": 1}}], "observation": {"results": [{"source_call_id": "background", "content": format!("Command running in background with ID: timed-1. Output is being written to: {}", task_output.display()), "extra": {"tool_result_metadata": {"tool_use_result": {"backgroundTaskId": "timed-1"}, "raw_tool_result": {"is_error": false}}}}]}},
+                {"timestamp": 1, "tool_calls": [{"tool_call_id": "foreground", "function_name": "Bash", "arguments": {"command": format!("sleep 0.6; test \"$(cat {})\" = ready", task_output.display())}}], "observation": {"results": [{"source_call_id": "foreground", "extra": {"tool_result_is_error": false}}]}},
+                {"timestamp": 2, "tool_calls": [{"tool_call_id": "output", "function_name": "TaskOutput", "arguments": {"task_id": "timed-1"}}], "observation": {"results": [{"source_call_id": "output", "extra": {"tool_result_metadata": {"tool_use_result": {"task": {"task_id": "timed-1", "status": "failed", "exitCode": 124}}, "raw_tool_result": {"is_error": false}}}}]}}
+            ]
+        })).unwrap()).unwrap();
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+        assert_eq!(report["actions"][0]["status"], "running");
+        assert_eq!(report["actions"][1]["status"], "ok");
+        assert_eq!(report["actions"][2]["status"], "failed");
+        assert_eq!(report["actions"][2]["returncode"], 124);
+        assert!(task_output.is_symlink());
+        assert_eq!(report["summary"]["tool_action_status_equal"], 3);
+    }
+
+    #[test]
+    fn claude_auto_background_and_legacy_task_file_read_share_the_managed_log() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("trajectory.json");
+        fs::write(&path, serde_json::to_vec(&json!({
+            "schema_version": "ATIF-v1.7", "agent": claude_code_agent(), "steps": [
+                {"timestamp": 0, "tool_calls": [{"tool_call_id": "background", "function_name": "Bash", "arguments": {"command": "printf ready; sleep 2"}}], "observation": {"results": [{"source_call_id": "background", "extra": {"tool_result_metadata": {"tool_use_result": {"backgroundTaskId": "auto.1"}, "raw_tool_result": {"is_error": false}}}}]}},
+                {"timestamp": 1, "tool_calls": [{"tool_call_id": "read", "function_name": "Read", "arguments": {"file_path": "/tmp/claude/tasks/auto.1.output"}}], "observation": {"results": [{"source_call_id": "read", "content": "ready", "extra": {"tool_result_is_error": false}}]}}
+            ]
+        })).unwrap()).unwrap();
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(source_outcome(&trajectory.actions[0]).status, "running");
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        assert_eq!(report["actions"][0]["status"], "running");
+        assert_eq!(report["actions"][1]["status"], "ok");
+        assert!(report["actions"][1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("session-auto.1.log"));
+        assert_eq!(report["summary"]["tool_action_status_equal"], 2);
+        assert_eq!(report["summary"]["tool_action_status_unavailable"], 0);
+        let mut unknown = trajectory.actions[1].clone();
+        unknown.arguments["file_path"] = json!("/tmp/claude/tasks/missing.output");
+        assert!(claude_file_action(
+            &unknown,
+            temporary.path(),
+            &ReplayPathPolicy::for_trajectory(temporary.path(), &[], &trajectory).unwrap(),
+            &HashMap::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unknown background task"));
+    }
+
+    #[test]
+    fn claude_code_replays_bash_task_lifecycle() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("task-name__trial-id").join("agent");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("trajectory.json");
+        fs::write(&path, serde_json::to_vec(&json!({
+            "schema_version": "ATIF-v1.7", "agent": claude_code_agent(), "steps": [
+                {"timestamp": 0, "tool_calls": [{"tool_call_id": "background", "function_name": "Bash", "arguments": {"command": "sleep 2", "run_in_background": true}}], "observation": {"results": [{"source_call_id": "background", "extra": {"tool_result_metadata": {"tool_use_result": {"backgroundTaskId": "task-1"}, "raw_tool_result": {"is_error": false}}}}]}},
+                {"timestamp": 1, "tool_calls": [{"tool_call_id": "output", "function_name": "TaskOutput", "arguments": {"task_id": "task-1", "block": true, "timeout": 5}}], "observation": {"results": [{"source_call_id": "output", "extra": {"tool_result_metadata": {"tool_use_result": {"retrieval_status": "timeout", "task": {"task_id": "task-1", "status": "running", "exitCode": null}}}}}]}},
+                {"timestamp": 2, "tool_calls": [{"tool_call_id": "stop", "function_name": "TaskStop", "arguments": {"task_id": "task-1"}}], "observation": {"results": [{"source_call_id": "stop", "extra": {"tool_result_metadata": {"tool_use_result": {"task_id": "task-1"}, "raw_tool_result": {"is_error": false}}}}]}}
+            ]
+        })).unwrap()).unwrap();
+        let report = replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+        assert_eq!(report["actions"][1]["source_status"], "running");
+        assert_eq!(report["actions"][1]["status"], "running");
+        assert_eq!(report["actions"][1]["outcome_matches_source"], true);
+        assert_eq!(report["actions"][2]["status"], "ok");
+        assert_eq!(report["actions"][2]["session_id"], "task-1");
+        assert_eq!(report["summary"]["sessions_terminated_at_end"], json!([]));
+    }
+
+    #[test]
+    fn claude_code_rejects_unknown_task_lifecycle_and_malformed_monitor() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary
+            .path()
+            .join("unknown")
+            .join("task-name__trial-id")
+            .join("agent");
+        fs::create_dir_all(&directory).unwrap();
+        let unknown = directory.join("trajectory.json");
+        fs::write(&unknown, serde_json::to_vec(&json!({
+            "schema_version": "ATIF-v1.7", "agent": claude_code_agent(), "steps": [
+                {"timestamp": 0, "tool_calls": [{"tool_call_id": "background", "function_name": "Bash", "arguments": {"command": "sleep 1", "run_in_background": true}}], "observation": {"results": [{"source_call_id": "background", "extra": {"tool_result_metadata": {"tool_use_result": {"backgroundTaskId": "task-1"}, "raw_tool_result": {"is_error": false}}}}]}},
+                {"timestamp": 1, "tool_calls": [{"tool_call_id": "stop", "function_name": "TaskStop", "arguments": {"task_id": "missing"}}], "observation": {"results": [{"source_call_id": "stop", "extra": {"tool_result_metadata": {"tool_use_result": {"task_id": "missing"}, "raw_tool_result": {"is_error": false}}}}]}}
+            ]
+        })).unwrap()).unwrap();
+        assert!(replay_trajectory(
+            &read_trajectory(&unknown).unwrap(),
+            &replay_options(temporary.path())
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unknown background task"));
+        let monitor = write_trajectory(
+            &temporary.path().join("monitor"),
+            vec![("Monitor", json!({"command": "touch changed"}), Value::Null)],
+            claude_code_agent(),
+        );
+        assert!(read_trajectory(&monitor).is_err());
+    }
+
+    #[test]
+    fn claude_code_accepts_only_provenance_complete_agent_and_monitor_metadata() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("task-name__trial-id").join("agent");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("trajectory.json");
+        let document = json!({
+            "schema_version": "ATIF-v1.7", "agent": claude_code_agent(), "steps": [
+                {"source": "agent", "timestamp": 0, "tool_calls": [{"tool_call_id": "agent", "function_name": "Agent", "arguments": {"description": "inspect", "prompt": "find the code", "subagent_type": "Explore"}}], "observation": {"results": [{"source_call_id": "agent", "extra": {"tool_result_metadata": {"tool_use_result": {"status": "completed", "prompt": "find the code", "agentType": "Explore", "content": [{"type": "text", "text": "found it"}]}}}}]}},
+                {"source": "user", "message": "find the code", "extra": {"is_sidechain": true}},
+                {"source": "agent", "message": "working", "timestamp": 0.1, "extra": {"is_sidechain": true}, "tool_calls": [{"tool_call_id": "child", "function_name": "Bash", "arguments": {"command": "true"}}], "observation": {"results": [{"source_call_id": "child", "extra": {"tool_result_is_error": false}}]}},
+                {"source": "agent", "message": "found it", "extra": {"is_sidechain": true}},
+                {"source": "agent", "timestamp": 1, "tool_calls": [{"tool_call_id": "background", "function_name": "Bash", "arguments": {"command": "sleep 1", "run_in_background": true}}], "observation": {"results": [{"source_call_id": "background", "extra": {"tool_result_metadata": {"tool_use_result": {"backgroundTaskId": "task-1"}, "raw_tool_result": {"is_error": false}}}}]}},
+                {"source": "agent", "timestamp": 2, "tool_calls": [{"tool_call_id": "monitor", "function_name": "Monitor", "arguments": {"command": "tail -f /tmp/claude-0/-testbed/run/tasks/task-1.output | grep -E --line-buffered 'done'", "description": "wait", "persistent": false, "timeout_ms": 5000}}], "observation": {"results": [{"source_call_id": "monitor", "extra": {"tool_result_metadata": {"tool_use_result": {"taskId": "monitor-1", "timeoutMs": 5000, "persistent": false}}}}]}},
+                {"source": "agent", "timestamp": 3, "tool_calls": [{"tool_call_id": "output", "function_name": "TaskOutput", "arguments": {"task_id": "monitor-1"}}], "observation": {"results": [{"source_call_id": "output", "extra": {"tool_result_metadata": {"tool_use_result": {"task_id": "monitor-1"}}}}]}},
+                {"source": "agent", "timestamp": 4, "tool_calls": [{"tool_call_id": "stop", "function_name": "TaskStop", "arguments": {"task_id": "monitor-1"}}], "observation": {"results": [{"source_call_id": "stop", "extra": {"tool_result_metadata": {"tool_use_result": {"task_id": "monitor-1"}}}}]}}
+            ]
+        });
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let trajectory = read_trajectory(&path).unwrap();
+        validate_supported_actions(&trajectory).unwrap();
+        assert!(trajectory
+            .actions
+            .iter()
+            .any(|action| action.tool == "Agent" && is_metadata_action(action)));
+        assert!(trajectory
+            .actions
+            .iter()
+            .any(|action| action.tool == "Monitor" && is_metadata_action(action)));
+        assert_eq!(
+            trajectory
+                .actions
+                .iter()
+                .filter(|action| action.tool == "claude_orchestration" && is_metadata_action(action))
+                .count(),
+            2
+        );
+
+        let mut wait_monitor = document.clone();
+        wait_monitor["steps"][5]["tool_calls"][0]["arguments"]["command"] = json!(
+            "until ! pgrep -f \"cargo test\" > /dev/null 2>&1; do sleep 5; done; echo \"finished\"; tail -25 /tmp/claude-0/-testbed/run/tasks/task-1.output"
+        );
+        fs::write(&path, serde_json::to_vec(&wait_monitor).unwrap()).unwrap();
+        validate_supported_actions(&read_trajectory(&path).unwrap()).unwrap();
+
+        let mut unknown_background = document.clone();
+        unknown_background["steps"][7]["tool_calls"][0]["arguments"]["task_id"] =
+            json!("unknown-bash");
+        unknown_background["steps"][7]["observation"]["results"][0]["extra"]
+            ["tool_result_metadata"]["tool_use_result"]["task_id"] = json!("unknown-bash");
+        fs::write(&path, serde_json::to_vec(&unknown_background).unwrap()).unwrap();
+        assert!(replay_trajectory(
+            &read_trajectory(&path).unwrap(),
+            &replay_options(temporary.path())
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unknown background task"));
+
+        let reject = |value: &Value, message: &str| {
+            fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+            assert!(read_trajectory(&path)
+                .unwrap_err()
+                .to_string()
+                .contains(message));
+        };
+        for command in [
+            "touch /testbed/changed",
+            "tail -f /tmp/claude-0/-testbed/$(touch)/tasks/task-1.output | grep -E --line-buffered 'done'",
+            "tail -f /tmp/claude-0/-testbed/run/tasks/task-1.output | grep -E --line-buffered \"$(touch /testbed/changed)\"",
+            "tail -f /tmp/claude-0/-testbed/run/tasks/task-1.output | grep -E --line-buffered 'donné'",
+        ] {
+            let mut invalid = document.clone();
+            invalid["steps"][5]["tool_calls"][0]["arguments"]["command"] = json!(command);
+            reject(&invalid, "Monitor command");
+        }
+        for (key, value) in [("description", json!("")), ("timeout_ms", json!(true))] {
+            let mut invalid = document.clone();
+            invalid["steps"][5]["tool_calls"][0]["arguments"][key] = value;
+            reject(&invalid, "Monitor");
+        }
+        let mut invalid = document.clone();
+        invalid["steps"][0]["observation"]["results"][0]["is_error"] = json!(true);
+        invalid["steps"][0]["observation"]["results"][0]["extra"]["tool_result_metadata"]
+            ["raw_tool_result"] = json!({"is_error": false});
+        reject(&invalid, "conflicting error flags");
+
+        let mut invalid = document.clone();
+        invalid["steps"][0]["observation"]["results"][0]["is_error"] = json!("false");
+        reject(&invalid, "non-boolean error flag");
+
+        let mut invalid = document.clone();
+        invalid["steps"][3]["message"] = json!("not terminal");
+        reject(&invalid, "sidechain is incomplete");
+
+        let mut invalid = document.clone();
+        let duplicate_agent = json!({"tool_call_id": "agent-2", "function_name": "Agent", "arguments": {"description": "inspect", "prompt": "find the code", "subagent_type": "Explore"}});
+        invalid["steps"][0]["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate_agent);
+        let duplicate_result = invalid["steps"][0]["observation"]["results"][0].clone();
+        let mut duplicate_result = duplicate_result;
+        duplicate_result["source_call_id"] = json!("agent-2");
+        invalid["steps"][0]["observation"]["results"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate_result);
+        reject(&invalid, "sidechain is incomplete");
+
+        let mut invalid = document.clone();
+        invalid["steps"][5]["tool_calls"][0]["tool_call_id"] = json!("agent");
+        invalid["steps"][5]["observation"]["results"][0]["source_call_id"] = json!("agent");
+        reject(&invalid, "reuses a tool_call_id");
+
+        let mut invalid = document;
+        let duplicate_background = invalid["steps"][4].clone();
+        invalid["steps"]
+            .as_array_mut()
+            .unwrap()
+            .insert(5, duplicate_background);
+        reject(&invalid, "reuses backgroundTaskId");
     }
 
     #[test]
@@ -8890,6 +12016,8 @@ mod tests {
             code_mode: false,
             parallel_group_id: None,
             source_agent_original_format: None,
+            source_cwd: None,
+            source_sidechain: false,
             arguments: Map::from_iter([
                 (
                     "file_path".to_owned(),
@@ -8914,6 +12042,68 @@ mod tests {
             ..escaping
         };
         assert!(claude_edit(&ambiguous, &workspace, &path_policy(&workspace)).is_err());
+    }
+
+    fn check_edit_replace_all_case(flag: Option<Value>, source: &str, expected: Option<&str>) {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("state.txt"), source).unwrap();
+        let mut arguments = json!({
+            "file_path": "state.txt", "old_string": "seed", "new_string": "ready"
+        });
+        if let Some(value) = flag {
+            arguments["replace_all"] = value;
+        }
+        let path = write_trajectory(
+            &temporary.path().join("source"),
+            vec![("Edit", arguments.clone(), Value::Null)],
+            claude_code_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        let result = claude_edit(&trajectory.actions[0], &workspace, &path_policy(&workspace));
+        match expected {
+            Some(content) => {
+                assert!(result.is_ok(), "arguments={arguments:?}: {result:?}");
+                assert_eq!(
+                    fs::read_to_string(workspace.join("state.txt")).unwrap(),
+                    content
+                );
+            }
+            None => {
+                assert!(result.is_err(), "arguments={arguments:?}: {result:?}");
+                assert_eq!(
+                    fs::read_to_string(workspace.join("state.txt")).unwrap(),
+                    source
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_edit_omitted_replace_all_defaults_false() {
+        check_edit_replace_all_case(None, "seed", Some("ready"));
+    }
+
+    #[test]
+    fn claude_edit_explicit_booleans_preserve_behavior() {
+        check_edit_replace_all_case(Some(json!(false)), "seed", Some("ready"));
+        check_edit_replace_all_case(Some(json!(false)), "seed seed", None);
+        check_edit_replace_all_case(Some(json!(true)), "seed seed", Some("ready ready"));
+        check_edit_replace_all_case(Some(json!(true)), "absent", None);
+    }
+
+    #[test]
+    fn claude_edit_omitted_flag_keeps_match_guards() {
+        check_edit_replace_all_case(None, "seed seed", None);
+        check_edit_replace_all_case(None, "absent", None);
+    }
+
+    #[test]
+    fn claude_edit_rejects_explicit_nonboolean_without_mutation() {
+        for value in [json!(null), json!("false"), json!(0), json!([]), json!({})] {
+            check_edit_replace_all_case(Some(value), "seed", None);
+        }
     }
 
     #[test]
@@ -8965,6 +12155,67 @@ mod tests {
             external.display()
         );
         assert!(apply_patch_payload_with_policy(&unrecorded_patch, &workspace, &policy).is_err());
+    }
+
+    #[test]
+    fn binds_single_codex_exec_outer_outcome_and_does_not_cross_fill_multiple_actions() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec",
+                json!({"input": "const patch = '*** Begin Patch\\n*** End Patch';\nconst result = await tools.exec_command({cmd: 'true', yield_time_ms: 1}); text(result.output); await tools.apply_patch({patch: patch}); await tools.write_stdin({session_id: 7, chars: 'q'});"}),
+                json!({"content": "Process exited with code 0"}),
+            )],
+            codex_exec_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(
+            trajectory
+                .actions
+                .iter()
+                .map(|action| action.tool.as_str())
+                .collect::<Vec<_>>(),
+            ["exec_command", "apply_patch", "write_stdin"]
+        );
+        assert_eq!(trajectory.actions[0].arguments["cmd"], "true");
+        assert_eq!(
+            trajectory.actions[1].arguments["input"],
+            "*** Begin Patch\n*** End Patch"
+        );
+        assert_eq!(trajectory.actions[2].arguments["session_id"], 7);
+        assert_eq!(trajectory.actions[0].source_tool, "exec.exec_command");
+        assert!(trajectory
+            .actions
+            .iter()
+            .all(|action| action.observation.is_null()));
+        assert!(trajectory
+            .actions
+            .iter()
+            .all(|action| source_outcome(action).status == "unknown"));
+
+        let recorded = temporary.path().join("recorded.A1b2C3");
+        let template = temporary.path().join("recorded.XXXXXX");
+        let single = write_trajectory(
+            &temporary.path().join("single"),
+            vec![(
+                "exec",
+                json!({"input": format!("const r = await tools.exec_command({{cmd: 'mktemp -d {}'}}); text(r.output);", template.display())}),
+                json!({"status": "ok", "returncode": 0, "output": format!("{}\n", recorded.display())}),
+            )],
+            codex_exec_agent(),
+        );
+        let single = read_trajectory(&single).unwrap();
+        assert_eq!(
+            single.actions[0].observation_text,
+            format!("{}\n", recorded.display())
+        );
+        assert_eq!(source_outcome(&single.actions[0]).status, "ok");
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let report = replay_trajectory(&single, &replay_options(&workspace)).unwrap();
+        assert_eq!(report["actions"][0]["status"], "ok");
+        assert!(recorded.is_dir());
     }
 
     #[test]
@@ -9445,6 +12696,56 @@ mod tests {
     }
 
     #[test]
+    fn codex_exec_sequentializes_static_foreground_promise_all_and_labels_report() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec",
+                json!({"input": "const results = await Promise.all([tools.exec_command({cmd: 'printf first'}), tools.exec_command({cmd: 'printf second'})]); for (let i = 0; i < results.length; i++) { text(results[i].output); }"}),
+                Value::Null,
+            )],
+            codex_exec_agent(),
+        );
+        let mut payload: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        payload["steps"][0]["tool_calls"][0]["tool_call_id"] = json!("outer-call");
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let trajectory = read_trajectory(&path).unwrap();
+        assert_eq!(
+            trajectory
+                .actions
+                .iter()
+                .map(|action| action.arguments["cmd"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["printf first", "printf second"]
+        );
+        assert_eq!(
+            trajectory
+                .actions
+                .iter()
+                .map(|action| action.parallel_group_id.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("step-1-call-1:outer-call:promise_all:1"),
+                Some("step-1-call-1:outer-call:promise_all:1")
+            ]
+        );
+        assert!(trajectory
+            .actions
+            .iter()
+            .all(|action| action.observation.is_null()));
+        assert!(validate_supported_actions(&trajectory).is_ok());
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+        let actions = report["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert!(actions.iter().all(|action| {
+            action["parallel_group_id"] == "step-1-call-1:outer-call:promise_all:1"
+                && action["parallel_execution"] == "sequentialized_for_per_command_cpu"
+                && action["status"] == "ok"
+        }));
+    }
+
+    #[test]
     fn codex_authoritative_parallel_polls_require_distinct_sessions() {
         let temporary = tempfile::tempdir().unwrap();
         let path = write_trajectory(
@@ -9464,10 +12765,7 @@ mod tests {
         };
         add_nested_invocations(&path, vec![json!([poll(0, 41), poll(1, 42)])]);
         let trajectory = read_trajectory(&path).unwrap();
-        assert!(validate_supported_actions(&trajectory)
-            .unwrap_err()
-            .to_string()
-            .contains("not supported in release 26.10"));
+        assert!(validate_supported_actions(&trajectory).is_ok());
 
         add_nested_invocations(&path, vec![json!([poll(0, 41), poll(1, 41)])]);
         let error = read_trajectory(&path).unwrap_err().to_string();
@@ -9693,10 +12991,7 @@ mod tests {
         );
         let trajectory = read_trajectory(&path).unwrap();
         assert_eq!(trajectory.actions.len(), 4);
-        assert!(validate_supported_actions(&trajectory)
-            .unwrap_err()
-            .to_string()
-            .contains("not supported in release 26.10"));
+        assert!(validate_supported_actions(&trajectory).is_ok());
         assert_eq!(
             source_outcome(&trajectory.actions[0]).status,
             "ignored_metadata"
@@ -9739,12 +13034,7 @@ mod tests {
             default_agent(),
         );
 
-        assert!(
-            validate_supported_actions(&read_trajectory(&code_mode).unwrap())
-                .unwrap_err()
-                .to_string()
-                .contains("not supported in release 26.10")
-        );
+        assert!(validate_supported_actions(&read_trajectory(&code_mode).unwrap()).is_ok());
         assert!(validate_supported_actions(&read_trajectory(&generic).unwrap()).is_err());
     }
 
@@ -9765,6 +13055,57 @@ mod tests {
         assert_eq!(
             trajectory.actions[0].arguments["input"],
             "*** Begin Patch\n*** End Patch"
+        );
+    }
+
+    #[test]
+    fn codex_exec_one_to_one_outcomes_preserve_interactive_sessions() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                (
+                    "exec",
+                    json!({"input": r#"// @exec: {"yield_time_ms": 1}
+const r = await tools.exec_command({cmd: "read value; printf '%s' \"$value\" > interactive.txt", yield_time_ms: 1}); text(r.output);"#}),
+                    json!({"content": "Process running with session ID 44"}),
+                ),
+                (
+                    "exec",
+                    json!({"input": "const r = await tools.write_stdin({session_id: 44, chars: 'done\\n'}); text(r.output);"}),
+                    json!({"content": "Process exited with code 0"}),
+                ),
+            ],
+            codex_exec_agent(),
+        );
+        add_nested_invocations(
+            &path,
+            vec![
+                json!([{
+                    "index": 0, "tool": "exec_command",
+                    "arguments": {"cmd": "read value; printf '%s' \"$value\" > interactive.txt", "yield_time_ms": 1},
+                    "source_item_id": "interactive-1",
+                    "outcome": {"status": "running", "returncode": null, "session_id": "44"}
+                }]),
+                json!([{
+                    "index": 0, "tool": "write_stdin",
+                    "arguments": {"session_id": 44, "chars": "done\n"},
+                    "source_item_id": "interactive-2",
+                    "outcome": {"status": "ok", "returncode": 0, "session_id": "44"}
+                }]),
+            ],
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(temporary.path().join("interactive.txt")).unwrap(),
+            "done"
+        );
+        assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+        assert_eq!(
+            report["summary"]["source_outcome_comparison_unavailable_count"],
+            0
         );
     }
 
@@ -9917,6 +13258,29 @@ mod tests {
         assert!(report["actions"][1]
             .get("replay_start_realtime_uncertainty_ns")
             .is_none());
+    }
+
+    #[test]
+    fn successful_command_with_parse_failure_text_still_runs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "Bash",
+                json!({"command": "printf ran > result.txt"}),
+                Value::String("failed to parse function arguments".to_owned()),
+            )],
+            claude_code_agent(),
+        );
+        let trajectory = read_trajectory(&path).unwrap();
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(temporary.path().join("result.txt")).unwrap(),
+            "ran"
+        );
+        assert_eq!(report["actions"][0]["status"], "ok");
+        assert_eq!(report["summary"]["actions_source_argument_parse_failed"], 0);
     }
 
     #[test]
@@ -10083,7 +13447,7 @@ mod tests {
         );
         let trajectory = read_trajectory(&trajectory_path).unwrap();
         let mut options = replay_options(temporary.path());
-        options.timeout_sec = Some(0.5);
+        options.timeout_sec = Some(10.0);
         options.action_output_dir = Some(temporary.path().join("outputs"));
         let replay_result = replay_trajectory(&trajectory, &options);
 
@@ -10132,7 +13496,7 @@ mod tests {
             vec![
                 (
                     "exec_command",
-                    json!({"cmd": "sleep 5", "yield_time_ms": 1}),
+                    json!({"cmd": "sleep 30", "yield_time_ms": 1}),
                     json!({"content": "Process running with session ID 44"}),
                 ),
                 (
@@ -10150,7 +13514,7 @@ mod tests {
         );
         let trajectory = read_trajectory(&trajectory_path).unwrap();
         let mut options = replay_options(temporary.path());
-        options.timeout_sec = Some(2.0);
+        options.timeout_sec = Some(10.0);
         let report = replay_trajectory(&trajectory, &options).unwrap();
 
         assert_eq!(report["actions"][1]["status"], "running");
@@ -10268,13 +13632,161 @@ mod tests {
             default_agent(),
         );
         let mut options = replay_options(temporary.path());
-        options.timeout_sec = Some(2.0);
+        options.timeout_sec = Some(10.0);
         let report =
             replay_trajectory(&read_trajectory(&trajectory_path).unwrap(), &options).unwrap();
 
         assert_eq!(report["actions"][1]["status"], "running");
         assert_eq!(report["actions"][2]["status"], "ok");
         assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+    }
+
+    #[test]
+    fn codex_empty_poll_yield_uses_codex_bounds() {
+        let yield_sec =
+            |arguments: Value| codex_empty_poll_yield_sec(arguments.as_object().unwrap());
+        assert_eq!(yield_sec(json!({})), 5.0);
+        assert_eq!(yield_sec(json!({"yield_time_ms": 1000})), 5.0);
+        assert_eq!(yield_sec(json!({"yield_time_ms": 10_000})), 10.0);
+        assert_eq!(yield_sec(json!({"yield_time_ms": 600_000})), 300.0);
+    }
+
+    #[test]
+    fn empty_write_stdin_poll_waits_codex_minimum_not_recorded_yield() {
+        // Codex asked for 1 s but waited up to 5 s, so the 2 s command had
+        // exited by the time the poll returned.
+        let temporary = tempfile::tempdir().unwrap();
+        let trajectory_path = write_trajectory(
+            temporary.path(),
+            vec![
+                (
+                    "exec_command",
+                    json!({"cmd": "sleep 2", "yield_time_ms": 1}),
+                    json!({"content": "Process running with session ID 44"}),
+                ),
+                (
+                    "write_stdin",
+                    json!({"session_id": 44, "chars": "", "yield_time_ms": 1000}),
+                    json!({"content": "Process exited with code 0"}),
+                ),
+            ],
+            default_agent(),
+        );
+        let report = replay_trajectory(
+            &read_trajectory(&trajectory_path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+
+        let poll = &report["actions"][1];
+        assert_eq!(poll["status"], "ok");
+        assert_eq!(poll["outcome_matches_source"], true);
+        // Like Codex, the poll returns when the command exits, not at 5 s.
+        let poll_ns = poll["replay_end_monotonic_ns"].as_u64().unwrap()
+            - poll["replay_start_monotonic_ns"].as_u64().unwrap();
+        assert!(poll_ns < 4_500_000_000, "poll took {poll_ns} ns");
+    }
+
+    fn recorded_exit_trajectory(
+        root: &Path,
+        command: &str,
+        recorded_poll_wall_sec: f64,
+    ) -> PathBuf {
+        // The poll starts 1 s after the command and saw it exit after the given
+        // wall time. The last action shows whether replay went on.
+        write_trajectory(
+            root,
+            vec![
+                (
+                    "exec_command",
+                    json!({"cmd": command, "yield_time_ms": 1000}),
+                    json!({"content": "Process running with session ID 44"}),
+                ),
+                (
+                    "write_stdin",
+                    json!({"session_id": 44, "chars": "", "yield_time_ms": 1000}),
+                    json!({"content": format!("Wall time: {recorded_poll_wall_sec} seconds\nProcess exited with code 0")}),
+                ),
+                (
+                    "exec_command",
+                    json!({"cmd": "touch continued-after-poll"}),
+                    json!({"content": "Process exited with code 0"}),
+                ),
+            ],
+            default_agent(),
+        )
+    }
+
+    #[test]
+    fn unpaced_empty_poll_waits_for_the_exit_the_recording_saw() {
+        // Codex's 5 s ends at about 6 s, before the 6.5 s command exits.
+        let temporary = tempfile::tempdir().unwrap();
+        let trajectory_path = recorded_exit_trajectory(temporary.path(), "sleep 6.5", 6.0);
+        let report = replay_trajectory(
+            &read_trajectory(&trajectory_path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap();
+
+        let poll = &report["actions"][1];
+        assert_eq!(poll["status"], "ok");
+        assert_eq!(poll["outcome_matches_source"], true);
+        assert_eq!(poll["completion_timing_drift"], "waited_for_recorded_exit");
+        assert!(poll["wait_beyond_codex_sec"].as_f64().unwrap() > 0.0);
+        assert_eq!(report["summary"]["actions_waited_for_recorded_exit"], 1);
+    }
+
+    #[test]
+    fn recorded_exit_wait_is_unpaced_only_and_limited() {
+        // A 4 s recorded run gives unpaced replay until 8 s; other pacing waits 5 s.
+        let temporary = tempfile::tempdir().unwrap();
+        let trajectory =
+            read_trajectory(&recorded_exit_trajectory(temporary.path(), "sleep 30", 3.0)).unwrap();
+        for (pacing, wait_sec) in [
+            (Pacing::Unpaced, 7.0),
+            (Pacing::Recorded, 5.0),
+            (Pacing::LlmGaps(1.0), 5.0),
+        ] {
+            let mut options = replay_options(temporary.path());
+            options.pacing = pacing;
+            let report = replay_trajectory(&trajectory, &options).unwrap();
+
+            let poll = &report["actions"][1];
+            assert_eq!(poll["status"], "running", "{pacing:?}");
+            assert_eq!(poll["outcome_matches_source"], false, "{pacing:?}");
+            let waited = poll["wall_time_sec"].as_f64().unwrap();
+            assert!(
+                (waited - wait_sec).abs() < 0.5,
+                "{pacing:?} waited {waited} s"
+            );
+            assert_eq!(
+                poll.get("wait_beyond_codex_sec").is_some(),
+                pacing == Pacing::Unpaced
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_inside_the_exit_wait_reports_running_and_replay_continues() {
+        // The 6 s timeout falls after Codex's 5 s, before the exit wait ends at about 7 s.
+        let temporary = tempfile::tempdir().unwrap();
+        let trajectory =
+            read_trajectory(&recorded_exit_trajectory(temporary.path(), "sleep 30", 3.0)).unwrap();
+        let mut options = replay_options(temporary.path());
+        options.timeout_sec = Some(6.0);
+        let report = replay_trajectory(&trajectory, &options).unwrap();
+
+        let poll = &report["actions"][1];
+        assert_eq!(poll["status"], "running");
+        assert_eq!(poll["completion_timing_drift"], "waited_for_recorded_exit");
+        let waited = poll["wall_time_sec"].as_f64().unwrap();
+        assert!((waited - 6.0).abs() < 0.5, "waited {waited} s");
+        assert_eq!(report["summary"]["actions_timed_out"], 0);
+        assert_eq!(
+            report["summary"]["aborted_after_timeout_action_index"],
+            Value::Null
+        );
+        assert!(temporary.path().join("continued-after-poll").is_file());
     }
 
     #[test]
@@ -10412,6 +13924,87 @@ mod tests {
             report["actions"][0]["command"],
             format!("mktemp -d {}", template.display())
         );
+    }
+
+    #[test]
+    fn normalized_codex_mktemp_uses_authoritative_output() {
+        let temporary = tempfile::tempdir().unwrap();
+        let recorded = temporary.path().join("recorded.A1b2C3");
+        let template = temporary.path().join("recorded.XXXXXX");
+        let command = format!("mktemp -d {}", template.display());
+        let trajectory_path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec",
+                json!({"input": format!(
+                    "const r = await tools.exec_command({{cmd: {:?}}}); text(r.output);",
+                    command
+                )}),
+                json!({"content": "Script completed"}),
+            )],
+            codex_exec_agent(),
+        );
+        add_nested_invocations(
+            &trajectory_path,
+            vec![json!([{
+                "index": 0,
+                "tool": "exec_command",
+                "arguments": {"cmd": command},
+                "source_item_id": "mktemp-item",
+                "outcome": {
+                    "status": "ok",
+                    "returncode": 0,
+                    "session_id": null,
+                    "output": format!("{}\n", recorded.display())
+                }
+            }])],
+        );
+
+        let trajectory = read_trajectory(&trajectory_path).unwrap();
+        assert_eq!(
+            trajectory.actions[0].observation_text,
+            format!("{}\n", recorded.display())
+        );
+        let report = replay_trajectory(&trajectory, &replay_options(temporary.path())).unwrap();
+
+        assert!(recorded.is_dir());
+        assert_eq!(report["actions"][0]["status"], "ok");
+        assert_eq!(report["summary"]["tool_actions_replayed"], 1);
+    }
+
+    #[test]
+    fn normalized_codex_mktemp_without_authoritative_output_fails_clearly() {
+        let temporary = tempfile::tempdir().unwrap();
+        let template = temporary.path().join("recorded.XXXXXX");
+        let command = format!("mktemp -d {}", template.display());
+        let trajectory_path = write_trajectory(
+            temporary.path(),
+            vec![(
+                "exec",
+                json!({"input": "await tools.exec_command({cmd: 'mktemp'});"}),
+                json!({"content": "Script completed"}),
+            )],
+            codex_exec_agent(),
+        );
+        add_nested_invocations(
+            &trajectory_path,
+            vec![json!([{
+                "index": 0,
+                "tool": "exec_command",
+                "arguments": {"cmd": command},
+                "source_item_id": "mktemp-item",
+                "outcome": {"status": "ok", "returncode": 0, "session_id": null}
+            }])],
+        );
+
+        let error = replay_trajectory(
+            &read_trajectory(&trajectory_path).unwrap(),
+            &replay_options(temporary.path()),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("successful mktemp has no unique recorded /tmp result"));
     }
 
     #[test]
@@ -10769,7 +14362,42 @@ while True:
             parsed.patch_roots,
             [PathBuf::from("one"), PathBuf::from("two")]
         );
-        assert_eq!(parsed.pacing, Pacing::LlmGaps);
+        assert_eq!(parsed.pacing, Pacing::LlmGaps(1.0));
+    }
+
+    #[test]
+    fn pacing_accepts_scaled_and_fixed_llm_gaps_in_one_spelling() {
+        for (value, normalized) in [
+            ("llm-gaps", "llm-gaps"),
+            ("llm-gaps=1", "llm-gaps"),
+            ("llm-gaps=2.50", "llm-gaps=2.5"),
+            ("llm-gaps-fixed=250", "llm-gaps-fixed=250"),
+            ("llm-gaps-fixed=0.1", "llm-gaps-fixed=0.1"),
+            ("llm-gaps=1000", "llm-gaps=1000"),
+            ("llm-gaps-fixed=86400000", "llm-gaps-fixed=86400000"),
+        ] {
+            assert_eq!(
+                normalized_pacing(value).as_deref(),
+                Some(normalized),
+                "{value}"
+            );
+        }
+        for value in [
+            "llm-gaps=0",
+            "llm-gaps=-1",
+            "llm-gaps=inf",
+            "llm-gaps=NaN",
+            "llm-gaps-fixed",
+            "llm-gaps-fixed=",
+            "llm-gaps-fixed=1e400",
+            "llm-gaps=1001",
+            "llm-gaps-fixed=1e30",
+            "as-fast-as-possible",
+        ] {
+            assert_eq!(normalized_pacing(value), None, "{value}");
+        }
+        assert!(PACING_CHOICES.contains(&format!("SCALE <= {MAX_LLM_GAP_SCALE})")));
+        assert!(PACING_CHOICES.contains(&format!("MS <= {MAX_LLM_GAP_FIXED_MS})")));
     }
 
     #[test]
@@ -10814,5 +14442,177 @@ while True:
         let outcome = source_outcome(&trajectory.actions[0]);
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.returncode, None);
+    }
+
+    fn exited(command: &str) -> (&'static str, Value, Value) {
+        (
+            "exec_command",
+            json!({"cmd": command}),
+            json!({"content": "Process exited with code 0"}),
+        )
+    }
+
+    fn range(from_step: Option<u64>, through_step: Option<u64>) -> StepRange {
+        StepRange {
+            from_step: from_step.and_then(NonZeroU64::new),
+            through_step: through_step.and_then(NonZeroU64::new),
+        }
+    }
+
+    #[test]
+    fn step_range_replays_only_the_selected_steps() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                exited("printf a >> log.txt"),
+                exited("printf b >> log.txt"),
+                exited("printf c >> log.txt"),
+            ],
+            default_agent(),
+        );
+        let source = read_trajectory(&path).unwrap();
+        let options = replay_options(temporary.path());
+        let replay = |from_step, through_step| {
+            let mut selected = source.clone();
+            let actions = select_step_range(&source, range(from_step, through_step)).unwrap();
+            selected.actions = selected.actions.drain(actions).collect();
+            let report = replay_trajectory(&selected, &options).unwrap();
+            assert_eq!(report["summary"]["source_outcome_mismatch_count"], 0);
+            (
+                report,
+                fs::read_to_string(temporary.path().join("log.txt")).unwrap(),
+            )
+        };
+        assert_eq!(replay(None, Some(1)).1, "a");
+        let (report, log) = replay(Some(2), Some(2));
+        assert_eq!(log, "ab");
+        assert_eq!(report["actions"][0]["action_index"], 2);
+        assert_eq!(report["summary"]["tool_actions_recorded"], 1);
+        assert_eq!(replay(Some(3), None).1, "abc");
+    }
+
+    #[test]
+    fn step_range_rejects_a_session_started_before_the_range() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![
+                (
+                    "exec_command",
+                    json!({"cmd": "cat > out.txt", "yield_time_ms": 1}),
+                    json!({"content": "Process running with session ID 44"}),
+                ),
+                exited("true"),
+                (
+                    "write_stdin",
+                    json!({"session_id": 44, "chars": "done\n"}),
+                    json!({"content": "Process exited with code 0"}),
+                ),
+            ],
+            default_agent(),
+        );
+        let source = read_trajectory(&path).unwrap();
+        let error = select_step_range(&source, range(Some(2), None))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("step 3 (action 3)"), "{error}");
+        assert!(error.contains("background session \"44\""), "{error}");
+        assert!(select_step_range(&source, range(Some(1), None)).is_ok());
+        assert!(select_step_range(&source, range(None, Some(2))).is_ok());
+    }
+
+    #[test]
+    fn step_range_allows_a_session_id_reused_inside_the_range() {
+        let temporary = tempfile::tempdir().unwrap();
+        let running = || {
+            (
+                "exec_command",
+                json!({"cmd": "cat > /dev/null", "yield_time_ms": 1}),
+                json!({"content": "Process running with session ID 44"}),
+            )
+        };
+        let finish = || {
+            (
+                "write_stdin",
+                json!({"session_id": 44, "chars": "\u{4}"}),
+                json!({"content": "Process exited with code 0"}),
+            )
+        };
+        let path = write_trajectory(
+            temporary.path(),
+            vec![running(), finish(), running(), finish()],
+            default_agent(),
+        );
+        let source = read_trajectory(&path).unwrap();
+        assert_eq!(
+            select_step_range(&source, range(Some(3), None)).unwrap(),
+            2..4
+        );
+    }
+
+    #[test]
+    fn step_range_rejects_ranges_it_cannot_select() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = write_trajectory(
+            temporary.path(),
+            vec![exited("true"), exited("true")],
+            default_agent(),
+        );
+        let mut source = read_trajectory(&path).unwrap();
+        assert_eq!(
+            select_step_range(&source, range(Some(5), None))
+                .unwrap_err()
+                .to_string(),
+            "steps 5 through the end contain no replayable tool calls"
+        );
+        source.actions[1].step_id = json!(1);
+        source.actions[1].source_trajectory_id = "subagent".to_owned();
+        let error = select_step_range(&source, range(Some(1), None))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("increasing ATIF step_id"), "{error}");
+        source.actions[1].step_id = json!("two");
+        let error = select_step_range(&source, range(Some(1), None))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("positive integer ATIF step_id"), "{error}");
+    }
+
+    #[test]
+    fn cli_parses_step_range_options() {
+        let parse = |values: &[&str]| {
+            parse_cli(
+                &values
+                    .iter()
+                    .map(|value| OsString::from(*value))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let options = parse(&[
+            "trajectory.json",
+            "--output",
+            "report.json",
+            "--from-step",
+            "3",
+            "--through-step=7",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.step_range, range(Some(3), Some(7)));
+        assert!(parse(&["t.json", "--output", "r.json", "--from-step", "0"])
+            .unwrap_err()
+            .contains("invalid value for --from-step"));
+        assert!(parse(&[
+            "t.json",
+            "--output",
+            "r.json",
+            "--from-step",
+            "4",
+            "--through-step",
+            "3"
+        ])
+        .unwrap_err()
+        .contains("from step 4 is after through step 3"));
     }
 }

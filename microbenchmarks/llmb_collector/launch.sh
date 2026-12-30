@@ -17,6 +17,29 @@ set -euo pipefail
 export WORKLOAD_TYPE=microbenchmark
 export WORKLOAD=llmb_collector
 
+# Kubernetes (nvcre): on the launch host, submit this script and the collector source snapshot
+# as a one-node WorkloadRun. Inside that pod (LLMB_NVCRE_POD=1) the snapshot is unpacked into a
+# pod-local LLMB_REPO and uvx is installed with pip; the rest of the script runs unchanged.
+# The metadata lists no image (Slurm runs on the host), so the pod uses LLMB_COLLECTOR_IMAGE, which
+# only needs python3 and pip.
+CLUSTER_TYPE=${CLUSTER_TYPE:-slurm}
+if [[ $CLUSTER_TYPE == "kubernetes" && -z ${LLMB_NVCRE_POD:-} ]]; then
+    LLMB_REPO=${LLMB_REPO:?LLMB_REPO is set by llmb-run}
+    exec python3 "$LLMB_REPO/microbenchmarks/common/nvcre_submit.py" exec \
+        --name-prefix llmb-collector --image "${LLMB_COLLECTOR_IMAGE:-nvcr.io/nvidia/nemo:26.08.01}" \
+        --gpus-per-node "${GPUS_PER_NODE:?}" --script "${BASH_SOURCE[0]}" \
+        --config-tar "source_snapshot=$LLMB_REPO/microbenchmarks/llmb_collector/source_snapshot"
+fi
+if [[ -n ${LLMB_NVCRE_POD:-} ]]; then
+    export LLMB_INSTALL=/tmp/llmb
+    export LLMB_REPO=/tmp/llmb/llmb_repo
+    mkdir -p "$LLMB_REPO/microbenchmarks/llmb_collector"
+    base64 -d /config/source_snapshot | tar xz -C "$LLMB_REPO/microbenchmarks/llmb_collector"
+    python3 -m pip install --quiet uv
+    LLMB_BIN=$(dirname "$(command -v uvx)")
+    export LLMB_BIN
+fi
+
 export LLMB_INSTALL=${LLMB_INSTALL:?Please set LLMB_INSTALL to the LLMB installation directory}
 export LLMB_REPO=${LLMB_REPO:-$LLMB_INSTALL/llmb_repo}
 export LLMB_EXPERIMENT_DIR=${LLMB_EXPERIMENT_DIR:?LLMB_EXPERIMENT_DIR must be set by llmb-run}
@@ -62,3 +85,7 @@ echo "uv cache: $UV_CACHE_DIR"
     --output "$OUTPUT"
 
 echo "llmb-collector report: $OUTPUT"
+# The pod's filesystem is discarded after the run; llmb-run keeps the pod log.
+if [[ -n ${LLMB_NVCRE_POD:-} ]]; then
+    cat "$OUTPUT"
+fi

@@ -130,27 +130,88 @@ fn native_deepswe_replay_preserves_outcomes_and_skips_unexecuted_actions() {
 }
 
 #[test]
-fn native_codex_exec_fixtures_are_rejected_before_execution() {
-    for name in [
-        "swebenchpro-codex__fixture",
-        "swebenchpro-malformed-call__fixture",
-    ] {
-        let temp = TempDir::new().expect("create temporary E2E root");
-        let workspace = temp.path().join("workspace");
-        let report_path = temp.path().join("replay-report.json");
-        let action_outputs = temp.path().join("action-outputs");
-        let output = run_atif(
-            &fixture(name),
-            &workspace,
-            &report_path,
-            Some(&action_outputs),
-        );
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("not supported in release 26.10"));
-        assert!(!report_path.exists());
-        assert!(!action_outputs.exists());
-        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
-    }
+fn native_codex_replay_handles_session_patch_metadata_and_artifacts() {
+    let temp = TempDir::new().expect("create temporary E2E root");
+    let workspace = temp.path().join("workspace");
+    let report_path = temp.path().join("replay-report.json");
+    let action_outputs = temp.path().join("action-outputs");
+
+    let output = run_atif(
+        &fixture("swebenchpro-codex__fixture"),
+        &workspace,
+        &report_path,
+        Some(&action_outputs),
+    );
+    assert_success(&output);
+
+    let report = read_report(&report_path);
+    assert_eq!(report["schema_version"].as_str(), Some(REPORT_SCHEMA));
+    assert_eq!(report["source_schema_version"].as_str(), Some("ATIF-v1.5"));
+    assert_eq!(summary_u64(&report, "actions_executed"), 4);
+    assert_eq!(summary_u64(&report, "metadata_actions_ignored"), 1);
+    assert_eq!(summary_u64(&report, "actions_failed"), 1);
+    assert_eq!(summary_u64(&report, "source_outcome_mismatch_count"), 0);
+    assert_eq!(
+        report["summary"]["sessions_terminated_at_end"],
+        Value::Array(Vec::new())
+    );
+
+    assert_eq!(
+        fs::read_to_string(workspace.join("bash-dialect.txt")).expect("read Bash dialect marker"),
+        "bash-dialect\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("patched.txt")).expect("read patched file"),
+        "representative patch\n"
+    );
+    assert_eq!(
+        fs::read_to_string(action_outputs.join("action-0001.stdout.txt"))
+            .expect("read retained stdout"),
+        "codex-stdout\n"
+    );
+    assert_eq!(
+        fs::read_to_string(action_outputs.join("action-0001.stderr.txt"))
+            .expect("read retained stderr"),
+        "codex-stderr\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("session_logs/session-44.log"))
+            .expect("read retained interactive session log"),
+        "session-start\nsession-end\n"
+    );
+}
+
+#[test]
+fn native_malformed_call_is_not_executed_and_replay_continues() {
+    let temp = TempDir::new().expect("create temporary E2E root");
+    let workspace = temp.path().join("workspace");
+    let report_path = temp.path().join("replay-report.json");
+
+    let output = run_atif(
+        &fixture("swebenchpro-malformed-call__fixture"),
+        &workspace,
+        &report_path,
+        None,
+    );
+    assert_success(&output);
+
+    let report = read_report(&report_path);
+    assert_eq!(report["schema_version"].as_str(), Some(REPORT_SCHEMA));
+    assert_eq!(
+        summary_u64(&report, "actions_source_argument_parse_failed"),
+        1
+    );
+    assert_eq!(summary_u64(&report, "source_outcome_mismatch_count"), 0);
+    assert_eq!(report["actions"][0]["command"], Value::Null);
+    assert_eq!(
+        report["actions"][0]["command_executed"].as_bool(),
+        Some(false)
+    );
+    assert!(!workspace.join("malformed.txt").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.join("valid.txt")).expect("read continued action marker"),
+        "continued"
+    );
 }
 
 fn process_exists(pid: i32) -> bool {

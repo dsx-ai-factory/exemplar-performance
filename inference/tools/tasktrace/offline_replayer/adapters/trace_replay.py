@@ -243,6 +243,9 @@ def replay_trace(
         "pacing": pacing,
         "loop_sync_dir": str(loop_sync_dir) if loop_sync_dir is not None else None,
         "action_timeout_sec": effective_timeout,
+        # The oracle runs actions in the inherited environment, so it reports no source environment.
+        "bash_env": None,
+        "environment_source": None,
         "clock_reference": monotonic_clock_reference(),
         "actions": results,
         "summary": {

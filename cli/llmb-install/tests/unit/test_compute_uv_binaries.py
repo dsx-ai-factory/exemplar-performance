@@ -4,16 +4,64 @@
 """Tests for per-architecture uv binary installation."""
 
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 from unittest.mock import patch
 
-from llmb_install.downloads.compute_uv import ActiveUv, setup_compute_uv_binaries
+import pytest
+
+from llmb_install.downloads.compute_uv import ActiveUv, setup_compute_managed_python, setup_compute_uv_binaries
 
 
 def _write_binary(path: Path, content: str) -> None:
     path.write_text(content)
     path.chmod(0o755)
+
+
+@pytest.fixture
+def python_install(monkeypatch):
+    for var in ("UV_NO_MANAGED_PYTHON", "UV_PYTHON_PREFERENCE"):
+        monkeypatch.delenv(var, raising=False)
+    with patch("llmb_install.downloads.compute_uv.subprocess.run") as run:
+        yield run
+
+
+@pytest.mark.parametrize(("host", "compute"), [("x86_64", "x86_64"), ("x86_64", "aarch64"), ("aarch64", "x86_64")])
+def test_stages_managed_python_with_host_uv(tmp_path, monkeypatch, python_install, host, compute, capsys):
+    monkeypatch.setattr("llmb_install.downloads.compute_uv.platform.machine", lambda: host)
+    setup_compute_managed_python(str(tmp_path), compute)
+
+    python_install.assert_called_once()
+    args, kwargs = python_install.call_args
+    assert args[0] == [
+        str(tmp_path / "bin" / host / "uv"),
+        "python",
+        "install",
+        "--no-bin",
+        *[f"cpython-3.12-linux-{arch}-gnu" for arch in dict.fromkeys((host, compute))],
+    ]
+    assert "env" not in kwargs
+    arches = host if host == compute else f"{host}, {compute}"
+    assert capsys.readouterr().out == f"Installing managed Python 3.12 for {arches}...\n"
+
+
+@pytest.mark.parametrize(
+    ("var", "value"),
+    [("UV_NO_MANAGED_PYTHON", "1"), ("UV_PYTHON_PREFERENCE", "system"), ("UV_PYTHON_PREFERENCE", "only-system")],
+)
+def test_skips_managed_python_with_system_preference(tmp_path, monkeypatch, python_install, var, value, capsys):
+    monkeypatch.setenv(var, value)
+    setup_compute_managed_python(str(tmp_path), "aarch64")
+    python_install.assert_not_called()
+    assert capsys.readouterr().out == "Skipping managed Python -- system Python requested\n"
+
+
+def test_reports_managed_python_install_failure(tmp_path, python_install):
+    python_install.side_effect = subprocess.CalledProcessError(1, "uv")
+
+    with pytest.raises(RuntimeError, match="Allow uv Python downloads"):
+        setup_compute_managed_python(str(tmp_path), "aarch64")
 
 
 def _prepare_install_dirs(tmp_path: Path) -> None:
@@ -59,7 +107,7 @@ def test_copies_active_host_uv_when_version_matches(tmp_path, monkeypatch):
     mock_download.assert_not_called()
 
 
-def test_downloads_compute_arch_when_arch_differs(tmp_path, monkeypatch):
+def test_downloads_compute_arch_when_arch_differs(tmp_path, monkeypatch, capsys):
     """Compute arch mismatch downloads the GNU tarball for the selected compute arch."""
     monkeypatch.delenv("LLMB_UV_VERSION", raising=False)
     _prepare_install_dirs(tmp_path)
@@ -83,6 +131,8 @@ def test_downloads_compute_arch_when_arch_differs(tmp_path, monkeypatch):
         patch("llmb_install.downloads.compute_uv.download_file", side_effect=fake_download),
     ):
         setup_compute_uv_binaries(str(tmp_path / "install"), "aarch64")
+
+    assert capsys.readouterr().out.startswith("\nConfiguring per-architecture uv and managed Python.\n")
 
     assert urls == ["https://github.com/astral-sh/uv/releases/download/0.9.28/uv-aarch64-unknown-linux-gnu.tar.gz"]
     assert (tmp_path / "install" / "bin" / "x86_64" / "uv").read_text() == "host uv"

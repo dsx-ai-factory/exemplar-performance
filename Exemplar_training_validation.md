@@ -15,7 +15,7 @@ There are two common usage patterns for this repo:
 
 ### About Exemplar
 
-- Exemplar performance is validated per chip, with test suites available for GB300, GB200, B300, B200, and H100 chips.
+- Exemplar performance is validated per chip, with test suites available for VR, GB300, GB200, B300, and B200 chips.
 - Benchmarking scripts ("Recipes") are released every ~2 months, evolving as common AI workload patterns evolve and new models ship. You can find Recipe versions as tags/releases in this repo.
 
 ## **Stages of Exemplar**
@@ -27,9 +27,11 @@ While the benchmarks can be run independently, we recommend looping in your NVID
 ### **Prepare a benchmark cluster**
 
 1. At this time, Exemplar tests require Slurm clusters. Instructions for system and cluster requirements can be found on the main [README](README.md) of this repo.
-2. You must use the latest version of the recipes available at the time you begin testing and continue to use that same version for the entirety of your exemplar certification process.
+2. You must use the latest version of the recipes available at the time you begin testing and continue to use that same version for the entirety of your Exemplar certification process.
 3. During install, you will be prompted for workload selection. If you select 'Exemplar Cloud', the full Exemplar test suite for your selected GPU type will be installed.
-4. Validate the system by running the [prescreen test](microbenchmarks/system_info/README.md).
+4. Validate the system by running the [preflight check](microbenchmarks/preflight/README.md).
+
+On a Spectrum-X Slurm cluster, select the NCCL microbenchmark during installation and run the [Spectrum-X profile](microbenchmarks/nccl/README.md#spectrum-x-nccl-profile) to check the network between nodes.
 
 ### **Run benchmark recipes via llmb-run**
 
@@ -43,7 +45,7 @@ If individual workloads fail, you can re-run them on their own — Exemplar requ
 
 ### **Verify results**
 
-1. Package your results for submission using `llmb-run archive`
+1. Package your results for submission using `llmb-run archive`.
 2. This creates a compressed `.tar.zst` file under `$LLMB_INSTALL/` containing all experiment logs and configuration metadata. Profiling data is excluded to keep the archive compact — share profiles separately if requested. See the [llmb-run README](cli/llmb-run/README.md) for options.
 3. Submit the archive to your NVIDIA account team for review.
 
@@ -62,20 +64,29 @@ If approved, your cloud is recognized as an [NVIDIA Exemplar Cloud](https://www.
 
 To start, contact your NVIDIA account team and reference this Exemplar Performance repo.
 
-## Exemplar Workload Recipes
+## Exemplar Training Recipes
 
 Scale: **512 GPUs** | Repeats: **1** | Profiling: **disabled**
+
+### VR
+
+| Model       | Size | Dtypes           |
+| :---------- | :--- | :--------------- |
+| DeepSeek-V3 | 671B | BF16, FP8, NVFP4 |
+| GPT (OSS)   | 120B | BF16, FP8        |
+| Nemotron 3  | 120B | BF16, FP8        |
+| Nemotron 3  | 550B | FP8              |
 
 ### GB300
 
 | Model       | Size | Dtypes           |
 | :---------- | :--- | :--------------- |
 | DeepSeek-V3 | 671B | BF16, FP8, NVFP4 |
-| Deepseek-V4 | 284B | FP8              |
-| GPT (OSS)   | 120B | BF16, FP8        |
+| DeepSeek-V4 | 284B | FP8              |
 | Llama 3.1   | 405B | FP8, NVFP4       |
 | Llama 3.1   | 70B  | FP8, NVFP4       |
 | Nemotron 3  | 120B | BF16, FP8        |
+| Nemotron 3  | 550B | FP8              |
 | Qwen3       | 235B | BF16, FP8, NVFP4 |
 
 ### GB200
@@ -83,11 +94,11 @@ Scale: **512 GPUs** | Repeats: **1** | Profiling: **disabled**
 | Model       | Size | Dtypes           |
 | :---------- | :--- | :--------------- |
 | DeepSeek-V3 | 671B | BF16, FP8, NVFP4 |
-| Deepseek-V4 | 284B | FP8              |
-| GPT (OSS)   | 120B | BF16, FP8        |
+| DeepSeek-V4 | 284B | FP8              |
 | Llama 3.1   | 405B | FP8, NVFP4       |
 | Llama 3.1   | 70B  | FP8, NVFP4       |
 | Nemotron 3  | 120B | BF16, FP8        |
+| Nemotron 3  | 550B | FP8              |
 | Qwen3       | 235B | BF16, FP8, NVFP4 |
 
 ### B300
@@ -95,11 +106,10 @@ Scale: **512 GPUs** | Repeats: **1** | Profiling: **disabled**
 | Model       | Size | Dtypes           |
 | :---------- | :--- | :--------------- |
 | DeepSeek-V3 | 671B | BF16, FP8, NVFP4 |
-| Deepseek-V4 | 284B | FP8              |
-| GPT (OSS)   | 120B | BF16             |
+| DeepSeek-V4 | 284B | FP8              |
 | Llama 3.1   | 405B | FP8, NVFP4       |
 | Llama 3.1   | 70B  | FP8, NVFP4       |
-| Nemotron 3  | 120B | BF16             |
+| Nemotron 3  | 120B | BF16, FP8        |
 | Qwen3       | 235B | BF16, FP8, NVFP4 |
 
 ### B200
@@ -107,17 +117,9 @@ Scale: **512 GPUs** | Repeats: **1** | Profiling: **disabled**
 | Model       | Size | Dtypes           |
 | :---------- | :--- | :--------------- |
 | DeepSeek-V3 | 671B | BF16, FP8, NVFP4 |
-| Deepseek-V4 | 284B | FP8              |
-| GPT (OSS)   | 120B | BF16             |
+| DeepSeek-V4 | 284B | FP8              |
 | Llama 3.1   | 405B | FP8, NVFP4       |
 | Llama 3.1   | 70B  | FP8, NVFP4       |
 | Nemotron 3  | 120B | BF16             |
+| Nemotron 3  | 550B | FP8              |
 | Qwen3       | 235B | BF16, FP8, NVFP4 |
-
-### H100
-
-| Model     | Size | Dtypes    |
-| :-------- | :--- | :-------- |
-| GPT (OSS) | 120B | BF16      |
-| Llama 3.1 | 70B  | BF16, FP8 |
-| Qwen3     | 235B | BF16      |

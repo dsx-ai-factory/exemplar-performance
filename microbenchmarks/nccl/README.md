@@ -1,39 +1,41 @@
 # Overview
 
-This recipe provides a method and script to produce performance results for the NCCL benchmarks. The SLURM sbatch script launches a collection of benchmarking jobs to evaluate an Infiniband network.
+Use this recipe to measure NCCL bandwidth and latency. It uses InfiniBand by default. On Slurm, you can select the [Spectrum-X profile](#spectrum-x-nccl-profile) instead.
 
 ## Platform support
 
 - **Slurm:** use the `llmb-run` instructions below to run the automated tests.
-- **Kubernetes:** No Kubernetes support is provided yet.
+- **Kubernetes (nvcre):** each job runs one test from `config/testset.toml`, chosen with `NCCL_TEST`. The Spectrum-X profile requires Slurm. See [Kubernetes](#kubernetes-nvcre).
 
 ## System Requirements
 
-- SLURM workload manager
+- Slurm workload manager, or a Kubernetes cluster with the nvcre operator
 - NVIDIA GPUs: GB300, GB200, B300, B200, or H100
-- InfiniBand (IB) networking with Quantum2 switches and CX7 NICs
+- InfiniBand (IB) networking, or a configured Spectrum-X fabric on Slurm
 - CUDA toolkit
 
 # Performance Measurement and Analysis
 
 Performance for NCCL is measured by bandwidth and latency. **Open the `.txt` files** directly in the latest `LOG_*` directory to view your results. Each `.txt` file contains the complete benchmark output for one NCCL test (sizes, algorithms, bandwidth, latency).
 
-**Note:** The `LOG_*` directory also contains folders with similar names — ignore these. They contain debug logs and per-rank output that aren't needed for performance analysis.
+**Note:** The `LOG_*` directory also contains debug and per-rank folders. Use the `.txt` files for performance analysis and retain the folders to verify fabric and device selection.
 
 Which files to open:
 
-Filenames use the test names from `config/testset.toml`. Each collective has a `_legacy` result; AllReduce, AllGather, and ReduceScatter also have `_symmetric`; AllGather and Alltoall also have `_ce`.
+Filenames use the test names from `config/testset.toml`. Each collective has a `_legacy` result; AllReduce, AllGather, and ReduceScatter also have `_symmetric`; AllGather and Alltoall also have `_ce`; AllGather and ReduceScatter also have `_gin`; Alltoall has `_gin_d3` and `_gin_d4` (GIN device API variants, `-D3` and `-D4`).
+
+Spectrum-X filenames use the `_baseline`, `_split`, and `_nonvlink` test names from `config/testset-spx.toml`, with separate results for each registration mode.
 
 ```text
 # AllReduce (legacy) results (open this .txt file)
-$LLMB_WORKLOAD/experiments/microbenchmark_nccl/
-  microbenchmark_nccl_<variant>_<user>_<SLURM_JOBID>/
+$LLMB_WORKLOAD/experiments/microbenchmark_nccl_nccl_fp8_gpus<NUM_GPUS>/<UNIX_TIMESTAMP>/
+  <SLURM_JOB_NAME>_container-nccl_<user>_<SLURM_JOBID>/
     LOG_<DATE>-<JOBID>_sweep_N<NUM_NODES>/
       1_1_LOG_all_reduce_legacy_env1_args1_job<JOBID>_iter1.txt
 
 # AllGather (legacy) results (open this .txt file)
-$LLMB_WORKLOAD/experiments/microbenchmark_nccl/
-  microbenchmark_nccl_<variant>_<user>_<SLURM_JOBID>/
+$LLMB_WORKLOAD/experiments/microbenchmark_nccl_nccl_fp8_gpus<NUM_GPUS>/<UNIX_TIMESTAMP>/
+  <SLURM_JOB_NAME>_container-nccl_<user>_<SLURM_JOBID>/
     LOG_<DATE>-<JOBID>_sweep_N<NUM_NODES>/
       1_2_LOG_all_gather_legacy_env1_args1_job<JOBID>_iter1.txt
 ```
@@ -100,8 +102,8 @@ Expected results folder structure:
 
 ```text
 $LLMB_WORKLOAD/experiments/
-└── microbenchmark_nccl/
-    └── microbenchmark_nccl_<variant>_<user>_<SLURM_JOBID>/
+└── microbenchmark_nccl_nccl_fp8_gpus<NUM_GPUS>/<UNIX_TIMESTAMP>/
+    └── <SLURM_JOB_NAME>_container-nccl_<user>_<SLURM_JOBID>/
         └── LOG_<DATE>-<JOBID>_sweep_N<NUM_NODES>/
             ├── 1_1_LOG_all_reduce_legacy_env1_args1_job<JOBID>_iter1.txt        ← Open these .txt files
             ├── 1_2_LOG_all_gather_legacy_env1_args1_job<JOBID>_iter1.txt        ←
@@ -113,15 +115,19 @@ $LLMB_WORKLOAD/experiments/
             ├── 1_8_LOG_reduce_scatter_symmetric_env1_args1_job<JOBID>_iter1.txt ←
             ├── 1_9_LOG_all_gather_ce_env1_args1_job<JOBID>_iter1.txt            ←
             ├── 1_10_LOG_alltoall_ce_env1_args1_job<JOBID>_iter1.txt             ←
-            ├── 1_1_LOG_all_reduce_legacy_env1_args1_job<JOBID>/                 (ignore - debug logs)
-            ├── 1_1_LOG_all_reduce_legacy_env1_args1_job<JOBID>_iter1/           (ignore - per-rank logs)
+            ├── 1_11_LOG_all_gather_gin_env1_args1_job<JOBID>_iter1.txt          ←
+            ├── 1_12_LOG_reduce_scatter_gin_env1_args1_job<JOBID>_iter1.txt      ←
+            ├── 1_13_LOG_alltoall_gin_d3_env1_args1_job<JOBID>_iter1.txt         ←
+            ├── 1_14_LOG_alltoall_gin_d4_env1_args1_job<JOBID>_iter1.txt         ←
+            ├── 1_1_LOG_all_reduce_legacy_env1_args1_job<JOBID>/                 (debug logs)
+            ├── 1_1_LOG_all_reduce_legacy_env1_args1_job<JOBID>_iter1/           (per-rank logs)
             ├── *.yml files                                                (ignore - metadata)
             └── ... (similar folders/files for other tests)
 ```
 
 # Prerequisites
 
-Run `install.sh` first so required tools (including `uv`) are available before NCCL setup generates `launch.sh`.
+Run `install.sh` and select the NCCL microbenchmark workload.
 
 ## Set environment variable (optional)
 
@@ -132,11 +138,51 @@ Only needed if not using `llmb-run`, or if you want to run `llmb-run` from outsi
 export LLMB_INSTALL=<path to your installation directory> (e.g. /lustre/llmb/)
 ```
 
+## Spectrum-X NCCL profile
+
+Set `LLMB_NCCL_NETWORK=spx` during setup to select `config/systems-spx.toml` and `config/testset-spx.toml`. InfiniBand remains the default. Changing this variable at submission does not change an already generated launcher.
+
+The benchmark container needs NCCL 2.28 or later, the Spectrum-X NET plugin for the node's CPU architecture, MPI-enabled [nccl-tests](https://github.com/NVIDIA/nccl-tests), Python 3, and access to an RDMA device. The external ENV plugin is optional.
+
+### Select the profile
+
+On a Slurm cluster, export `LLMB_INSTALL` with the path to your installation directory, then regenerate the launcher. The example uses H100 and the default virtual environment; use your GPU type and the workload environment configured in `cluster_config.yaml`.
+
+```bash
+source "$LLMB_INSTALL/venvs/microbenchmark_nccl_venv/bin/activate"
+cd "$LLMB_INSTALL/llmb_repo/microbenchmarks/nccl"
+LLMB_NCCL_NETWORK=spx GPU_TYPE=h100 \
+  LLMB_WORKLOAD="$LLMB_INSTALL/workloads/microbenchmark_nccl" \
+  ./setup_nccl_launcher.sh
+```
+
+Use the [quick start](#quick-start-llmb-run) to submit a job across at least two nodes. To switch back to InfiniBand, rerun setup with `LLMB_NCCL_NETWORK=ib`.
+
+The profile defaults to `spcx` for `NCCL_NET`, `NCCL_NET_PLUGIN`, and `NCCL_ENV_PLUGIN`, with `NCCL_IB_TC=96` and `NCCL_IB_TIMEOUT=18`. If your cluster needs different values, pass them at submission with `--env KEY=value`. Use the same flag with `NCCL_IB_HCA` or `NCCL_SOCKET_IFNAME` to select interfaces, or with `RUN_CONF_IMAGE` to use a different container.
+
+### Coverage
+
+AllReduce, AllGather, ReduceScatter, Alltoall, and SendRecv check correctness across 128 KiB–16 GiB messages with both registration modes (`-R0` and `-R1`).
+
+| Variant        | Communicators                              | Rank placement |
+| -------------- | ------------------------------------------ | -------------- |
+| Baseline       | All ranks                                  | Block          |
+| Split (Modulo) | One GPU per node per group; MNNVL disabled | Block          |
+| NoNVLink       | All ranks; MNNVL/P2P/SHM/PXN disabled      | Cyclic         |
+
+Split tests report bandwidth per group. SendRecv reports the minimum iteration time across ranks; the other tests report the average. See the [Spectrum-X test configuration](config/testset-spx.toml) for the full benchmark parameters.
+
+### Verify the results
+
+The dependency check runs on one node and verifies that the container can load the NET plugin and open an RDMA device. A pass does not verify MPI startup, NCCL compatibility with the plugin, which devices NCCL selects, or connectivity between nodes.
+
+After the run, check the result `.txt` files for correctness errors. Use the per-rank logs to confirm NCCL used the Spectrum-X NET plugin and the expected RoCE devices. When comparing runs, match the test variant, registration mode, and message size, and record the network topology and software versions.
+
 # Run NCCL Benchmarks
 
 ## Quick Start (llmb-run)
 
-`llmb-run` uses your SLURM settings from install to submit jobs.
+`llmb-run` submits the launcher generated during setup. Set `--scale` to the total number of GPUs. Use at least two nodes to measure network performance between nodes.
 
 ```bash
 # Navigate to your installation directory
@@ -146,9 +192,29 @@ cd $LLMB_INSTALL
 llmb-run submit -w microbenchmark_nccl --scale <NUM_GPUS>
 
 # Examples
-llmb-run submit -w microbenchmark_nccl --scale 4
+llmb-run submit -w microbenchmark_nccl --scale 8
 llmb-run submit -w microbenchmark_nccl --scale 16
 ```
+
+## Kubernetes (nvcre)
+
+On a Kubernetes cluster, `llmb-run` runs the same `launch.sh` with `CLUSTER_TYPE=kubernetes`. `setup_nccl_launcher.sh` writes a Kubernetes branch into it (the whole script when the install host has no `sbatch`), which submits one test from `config/testset.toml` as an nvcre MPI WorkloadRun on `scale / GPUS_PER_NODE` nodes. A second MPI program in the same WorkloadRun fails in `MPI_Init`, so each test is its own job:
+
+```bash
+cd $LLMB_INSTALL
+llmb-run submit -w microbenchmark_nccl --scale 16 --env NCCL_TEST=all_reduce_legacy
+
+# Every test at several scales
+for t in all_reduce_legacy all_gather_legacy reduce_scatter_legacy alltoall_legacy sendrecv_legacy \
+         all_reduce_symmetric all_gather_symmetric reduce_scatter_symmetric all_gather_ce alltoall_ce \
+         all_gather_gin reduce_scatter_gin alltoall_gin_d3 alltoall_gin_d4; do
+  llmb-run submit -w microbenchmark_nccl --scale 8,16,32,64 --env NCCL_TEST=$t
+done
+```
+
+The scale must be a whole number of nodes. Results are in the launcher pod's log, saved to `pod_logs/` in the experiment directory when the job finishes.
+
+The `NCCL_*` settings of the GPU type's `config/systems.toml` entry (for example `NCCL_NET`, `NCCL_IB_SL`, `NCCL_NET_PLUGIN` and the `NCCL_DEBUG` level) are passed to every rank, as on Slurm. The rest of the entry does not apply: the `srun` options (including `--cpu-bind`) have no Kubernetes equivalent, and the MPI transport settings (`UCX_*`, `OMPI_MCA_*`) are left to nvcre, which sets them per platform. Cluster-specific NCCL/UCX settings are passed as explicit overrides and take precedence; see [Running microbenchmarks on Kubernetes](../common/README.md) for those and the other prerequisites.
 
 ## Disable UCC on older GPU drivers
 
@@ -158,9 +224,4 @@ MPI-linked NCCL tests (`*_perf_mpi`) initialize OpenMPI, which can load UCC's CU
 symbol lookup error: .../ucc/lib/ucc/libucc_sysinfo_cuda.so: undefined symbol: nvmlDeviceGetGpuFabricInfoV
 ```
 
-H100 jobs disable UCC by default (`UCX_TLS=^ucc`, `OMPI_MCA_coll=^ucc`, `OMPI_MCA_coll_ucc_enable=0`). On other GPUs, set `LLMB_DISABLE_UCC=1`:
-
-```bash
-cd $LLMB_INSTALL
-llmb-run submit -w microbenchmark_nccl --scale <NUM_GPUS> --env LLMB_DISABLE_UCC=1
-```
+H100 jobs disable UCC by default. On other GPUs, add `--env LLMB_DISABLE_UCC=1` to the submission command.

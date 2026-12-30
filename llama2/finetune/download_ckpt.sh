@@ -10,7 +10,7 @@ set -eu -o pipefail
 
 export WORKLOAD_TYPE=finetune
 export MODEL_NAME=llama2
-export FW_VERSION=26.08.01
+export FW_VERSION=26.10.01
 
 # Skip checkpoint download
 SKIP_CHECKPOINT_DOWNLOAD=${SKIP_CHECKPOINT_DOWNLOAD:-false}

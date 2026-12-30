@@ -106,7 +106,33 @@ The recipe uses these directories and variables:
 
 # Prepare Dataset
 
-No separate dataset preparation step is required by this benchmark recipe.
+This workload uses mock training data by default (`MLPERF_DATA=mock`). No dataset files are required for those runs. Real MLPerf datasets are not supported on Kubernetes yet; Kubernetes runs use mock data.
+
+To train on the same C4 mmap blend as the MLPerf optimized Llama 3.1 8B recipe, download the public MLCommons files with the helper script (shared with the GPT-OSS 20B MLPerf recipe). This needs about 100GB of disk and does not require GPUs.
+
+```bash
+cd $LLMB_INSTALL/llmb_repo/llama3.1/pretrain/mlperf
+./download_dataset.sh
+```
+
+Outside an existing Slurm job, `./download_dataset.sh` only submits the download as a Slurm batch job and returns immediately; it does not wait for the download. Wait for that job to finish successfully (for example with `squeue -j <job_id>` and `sacct -j <job_id>`) before submitting or launching training with `MLPERF_DATA=c4`. Check the log at `c4-download-<job_id>.out` (printed on submission; by default in `$LLMB_INSTALL/datasets/`, otherwise next to `C4_ROOT`) for the final `C4 dataset is ready` message. If the job fails, fix the cause and re-run the helper.
+
+The helper uses the MLCommons r2-downloader (same URIs as optimized `llama31_8b`) and writes:
+
+```text
+$LLMB_INSTALL/datasets/c4/
+  c4-train.en_6_text_document.bin
+  c4-train.en_6_text_document.idx
+  c4-validation-91205-samples.en_text_document.bin
+  c4-validation-91205-samples.en_text_document.idx
+  tokenizer/    # llama-3.1-8b tokenizer used to preprocess C4
+```
+
+Override the destination with `C4_ROOT=/path/to/preproc_data`. Re-run with `FORCE_DATASET_DOWNLOAD=true` to replace existing files.
+
+> **Warning:** `FORCE_DATASET_DOWNLOAD=true` replaces the entire `C4_ROOT` directory, including any unrelated files in it. The new dataset is downloaded and validated in a staging directory first, and the existing `C4_ROOT` is only moved aside (to `C4_ROOT.previous`) at the final publish step, then deleted once the new one is in place. If the download fails, the existing `C4_ROOT` is left unchanged. Do not point `C4_ROOT` at a shared directory, and do not force a download while another run is reading that directory.
+
+If you already have the optimized `DATADIR/8b` layout, skip the helper and set `C4_ROOT` to that directory. Then submit with `MLPERF_DATA=c4`. Override the tokenizer with `C4_TOKENIZER` if it is not at `$C4_ROOT/tokenizer`.
 
 # Run Training
 
@@ -124,6 +150,10 @@ llmb-run submit -w pretrain_llama3.1_mlperf -s 8b --dtype nvfp4 --scale 8
 
 # NVFP4 on 72 GPUs
 llmb-run submit -w pretrain_llama3.1_mlperf -s 8b --dtype nvfp4 --scale 72
+
+# Run on MLPerf C4 after ./download_dataset.sh
+llmb-run submit -w pretrain_llama3.1_mlperf -s 8b --dtype nvfp4 --scale 8 \
+  --env MLPERF_DATA=c4
 ```
 
 The supported precision and scale combinations are defined in `metadata.yaml`. FP8 uses the Transformer Engine current-scaling recipe internally.
@@ -155,6 +185,9 @@ You can also invoke the launch script directly:
 ```bash
 cd "$LLMB_INSTALL/llmb_repo/llama3.1/pretrain/mlperf"
 JOB_TOTAL_GPUS=<count> GPU_TYPE=<gpu_type> DTYPE=<precision> ./launch.sh
+
+# After ./download_dataset.sh
+MLPERF_DATA=c4 JOB_TOTAL_GPUS=8 GPU_TYPE=gb200 DTYPE=nvfp4 ./launch.sh
 ```
 
 Activate the environment created by the installer before running the script.
@@ -175,6 +208,11 @@ Activate the environment created by the installer before running the script.
 - `ADDITIONAL_SLURM_PARAMS` — additional Slurm settings passed to the launcher
 - `RUN_CONF_MOUNTS` — extra comma-separated container mounts
 - `ENABLE_VBOOST` — enable GPU vBoost; defaults to `false`
+- `MLPERF_DATA` — dataset mode; defaults to `mock`. Supported: `mock`, `c4`.
+  - `c4` uses the same mmap blend as optimized Llama 3.1 8B. Requires files from `./download_dataset.sh` or an existing `C4_ROOT`.
+- `C4_ROOT` — directory with C4 mmap files and `tokenizer/`. Defaults to `$LLMB_INSTALL/datasets/c4` when `MLPERF_DATA=c4`.
+- `C4_TOKENIZER` — HuggingFace tokenizer directory (default: `$C4_ROOT/tokenizer`).
+- `C4_INDEX_MAPPING_DIR` — dataset index cache (default: `$LLMB_INSTALL/.cache/c4_index_mapping`).
 
 # Output Locations
 
@@ -211,9 +249,12 @@ For direct launches, set `ENABLE_PROFILE=true`. By default, steps 995–1000 are
 
 Optional profiling settings:
 
-- `PROFILE_START_STEP` — first profiled step; defaults to `995`
-- `PROFILE_STOP_STEP` — final profiled step; defaults to `1000`
-- `ENABLE_GPU_METRICS` — collect GPU metrics; defaults to `false`
+- `PROFILE_START_STEP`: start profiling on this job step.
+  - Default: 995
+- `PROFILE_STOP_STEP`: stop profiling on this job step.
+  - Default: 1000
+- `ENABLE_GPU_METRICS`: collect GPU metrics during Nsight profiling.
+  - Default: false
 
 ```bash
 ENABLE_GPU_METRICS=true \

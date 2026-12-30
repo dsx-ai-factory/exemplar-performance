@@ -11,8 +11,8 @@ import shutil
 
 from tasktrace_capture.apptainer.config import RuntimeLayout
 from tasktrace_capture.runtimes._shared import (
-    DEFAULT_CLAUDE_CODE_VERSION,
     ensure_claude_code_cached_on_host,
+    requested_claude_code_version,
 )
 
 
@@ -30,11 +30,7 @@ def prepare_workspace(layout: RuntimeLayout, logger: logging.Logger) -> None:
 
     if os.environ.get("_TASKTRACE_CAPTURE_AGENT") != "claude-code":
         return
-    version = os.environ.get(
-        "_TASKTRACE_CAPTURE_CLAUDE_CODE_VERSION",
-        DEFAULT_CLAUDE_CODE_VERSION,
-    )
-    cached = ensure_claude_code_cached_on_host(version=version, logger=logger)
+    cached = ensure_claude_code_cached_on_host(version=requested_claude_code_version(), logger=logger)
     if cached and cached.is_file():
         destination = layout.home / ".local" / "bin" / "claude"
         shutil.copy2(cached, destination)

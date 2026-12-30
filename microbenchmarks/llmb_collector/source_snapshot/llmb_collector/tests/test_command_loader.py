@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for command registry loading."""
@@ -9,18 +9,17 @@ from unittest.mock import patch
 import pytest
 import yaml
 from llmb_collector.command_loader import (
-    REALM_CONTAINER,
-    REALM_NETWORK,
-    REALM_SYSTEM,
+    Realm,
     discover_entrypoint_config_roots,
     get_packaged_commands_config,
     load_command_registry,
     load_registry_from_directory,
 )
+from llmb_collector.models import CommandResult
 from llmb_collector.provider import get_provider
 
 
-def _write_domain(root: Path, realm: str, domain: str, commands: dict) -> None:
+def _write_domain(root: Path, realm: Realm, domain: str, commands: dict) -> None:
     realm_dir = root / realm
     realm_dir.mkdir(parents=True, exist_ok=True)
     (realm_dir / f"{domain}.yaml").write_text(
@@ -32,19 +31,19 @@ def _write_domain(root: Path, realm: str, domain: str, commands: dict) -> None:
 def _write_minimal_registry(root: Path) -> None:
     _write_domain(
         root,
-        REALM_SYSTEM,
+        Realm.SYSTEM,
         "cpu",
         {"lscpu": {"description": "CPU info", "argv": ["lscpu", "--json"]}},
     )
     _write_domain(
         root,
-        REALM_NETWORK,
+        Realm.NETWORK,
         "interfaces",
         {"ip": {"description": "Links", "argv": ["ip", "link"]}},
     )
     _write_domain(
         root,
-        REALM_CONTAINER,
+        Realm.CONTAINER,
         "runtime",
         {"container_python3_version": {"description": "Python", "argv": ["python3", "--version"]}},
     )
@@ -55,28 +54,75 @@ def test_load_registry_from_directory_discovers_realms_and_domains(tmp_path: Pat
 
     registry = load_registry_from_directory(tmp_path)
 
-    assert registry.commands["lscpu"].realm == REALM_SYSTEM
+    assert registry.commands["lscpu"].realm == Realm.SYSTEM
     assert registry.commands["lscpu"].domain == "cpu"
-    assert registry.domains_for_realm(REALM_SYSTEM) == {"cpu": ["lscpu"]}
-    assert registry.commands_for_realm(REALM_NETWORK) == {"ip": ["ip", "link"]}
+    assert registry.domains_for_realm(Realm.SYSTEM) == {"cpu": ["lscpu"]}
+    assert registry.commands_for_realm(Realm.NETWORK) == {"ip": ["ip", "link"]}
+
+
+def test_parser_key_defaults_to_none(tmp_path: Path):
+    _write_minimal_registry(tmp_path)
+
+    registry = load_registry_from_directory(tmp_path)
+
+    assert registry.commands["lscpu"].parser is None
+
+
+def test_parser_key_is_loaded(tmp_path: Path):
+    _write_minimal_registry(tmp_path)
+    _write_domain(
+        tmp_path,
+        Realm.SYSTEM,
+        "software",
+        {"sinfo_version": {"argv": ["sinfo", "--version"], "parser": "version"}},
+    )
+
+    registry = load_registry_from_directory(tmp_path)
+
+    assert registry.commands["sinfo_version"].parser == "version"
+
+
+@pytest.mark.parametrize("bad_parser", ["", "   ", 3, ["version"]])
+def test_parser_key_rejects_non_string_or_empty(tmp_path: Path, bad_parser):
+    _write_minimal_registry(tmp_path)
+    _write_domain(
+        tmp_path,
+        Realm.SYSTEM,
+        "software",
+        {"sinfo_version": {"argv": ["sinfo", "--version"], "parser": bad_parser}},
+    )
+
+    with pytest.raises(ValueError, match=r"sinfo_version\]\.parser: expected non-empty string"):
+        load_registry_from_directory(tmp_path)
+
+
+def test_bundled_commands_declare_parser_key():
+    root = Path(str(get_packaged_commands_config()))
+    missing = [
+        f"{path.relative_to(root)}: {command_id}"
+        for path in sorted(root.glob("*/*.yaml"))
+        for command_id, spec in yaml.safe_load(path.read_text())["commands"].items()
+        if "parser" not in spec
+    ]
+    assert missing == [], "bundled commands must set parser: (use null for none)"
 
 
 def test_duplicate_command_id_raises(tmp_path: Path):
     _write_domain(
         tmp_path,
-        REALM_SYSTEM,
+        Realm.SYSTEM,
         "cpu",
         {"same": {"description": "A", "argv": ["echo", "a"]}},
     )
     _write_domain(
         tmp_path,
-        REALM_NETWORK,
+        Realm.NETWORK,
         "interfaces",
         {"same": {"description": "B", "argv": ["echo", "b"]}},
     )
     _write_domain(
         tmp_path,
-        REALM_CONTAINER,
+        Realm.CONTAINER,
         "runtime",
         {"container_python3_version": {"description": "Python", "argv": ["python3", "--version"]}},
     )
@@ -89,7 +135,7 @@ def test_exact_duplicate_argv_is_reported(tmp_path: Path):
     _write_minimal_registry(tmp_path)
     _write_domain(
         tmp_path,
-        REALM_CONTAINER,
+        Realm.CONTAINER,
         "gpu",
         {"container_lscpu": {"description": "Same argv", "argv": ["lscpu", "--json"]}},
     )
@@ -103,7 +149,7 @@ def test_similar_argv_is_reported_for_reordered_args(tmp_path: Path):
     _write_minimal_registry(tmp_path)
     _write_domain(
         tmp_path,
-        REALM_NETWORK,
+        Realm.NETWORK,
         "storage_like",
         {
             "lsblk_a": {"description": "A", "argv": ["lsblk", "-O", "--json"]},
@@ -131,7 +177,7 @@ def test_packaged_commands_config_entrypoint_root_loads():
     registry = load_registry_from_directory(root)
 
     assert "lscpu" in registry.commands
-    assert "interfaces" in registry.domains_for_realm(REALM_NETWORK)
+    assert "interfaces" in registry.domains_for_realm(Realm.NETWORK)
 
 
 def test_discovers_llmb_entrypoint_config_roots(tmp_path: Path):
@@ -171,14 +217,8 @@ def test_discovers_config_root_from_runnable_provider():
 def test_runnable_provider_can_collect_from_another_app():
     provider = get_provider()
 
-    with patch("llmb_collector.collect._run_cmd") as mock_run:
-        mock_run.return_value = {
-            "cmdline": "test",
-            "returncode": 0,
-            "stdout": "out",
-            "stderr": "",
-            "exception": None,
-        }
+    with patch("llmb_collector.collect._run_command") as mock_run:
+        mock_run.return_value = CommandResult(cmdline="test", returncode=0, stdout="out")
         data = provider.collect(
             host=True,
             network=False,

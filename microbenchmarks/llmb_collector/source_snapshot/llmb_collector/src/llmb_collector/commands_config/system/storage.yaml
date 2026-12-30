@@ -16,6 +16,7 @@
 commands:
   lsblk:
     description: Block device topology and attributes.
+    parser: lsblk
     argv:
       - lsblk
       - -O

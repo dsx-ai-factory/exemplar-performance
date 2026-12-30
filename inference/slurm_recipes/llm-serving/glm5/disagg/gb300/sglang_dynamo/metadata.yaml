@@ -18,6 +18,8 @@ container:
     # Enroot 4.0.1 cannot import the multi-architecture index digest.
     - url: 'nginx@sha256:846993cfd1ec2f814d7f3cfdc8df7aa67ecfe6ab233fd990c82d34eea47beb8e'
       name: 'nginx-1.27.4'
+    - url: 'nvcr.io#nvidia/ai-dynamo/aiperf:0.12.0'
+      name: 'aiperf-0.12.0'
 
 downloads:
   huggingface:
@@ -33,7 +35,7 @@ downloads:
 repositories:
   srt_slurm:
     url: 'https://github.com/NVIDIA/srt-slurm.git'
-    commit: 'c180328b98c3793ca84a1e24a030f90545eb7d5d'
+    commit: 'acfb4dcc3bd48fd6a1e7b615e849e7954c0c3852'
 
 setup:
   venv_req: true

@@ -49,14 +49,15 @@ def test_launcher_settings_are_written_to_the_kubernetes_block(tmp_path):
 
 
 def test_install_time_secrets_and_flags_are_not_written(tmp_path):
-    kube = KubernetesConfig(namespace="ns", ngc_api_key="nvapi-SECRET", run_nvcrectl_init=True)
+    kube = KubernetesConfig(namespace="ns", ngc_api_key="<API_KEY>", run_nvcrectl_init=True, allow_unready_nvcre=True)
 
     config, path = _write(tmp_path, kube)
 
-    assert "nvapi-SECRET" not in path.read_text()
+    assert "<API_KEY>" not in path.read_text()
     assert "ngc_api_key" not in kube.model_dump()  # not saved to system config / install state either
-    assert kube.ngc_api_key == "nvapi-SECRET"  # but still available to create the pull secrets
+    assert kube.ngc_api_key == "<API_KEY>"  # but still available to create the pull secrets
     assert "run_nvcrectl_init" not in config["kubernetes"]
+    assert "allow_unready_nvcre" not in config["kubernetes"]
 
 
 def test_incremental_install_keeps_recorded_settings_that_the_new_run_leaves_unset(tmp_path):

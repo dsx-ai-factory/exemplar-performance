@@ -1,16 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Kubernetes preflight utilities for the 'kubernetes' install method.
-
-Best-effort checks that surface configuration problems early (before workloads
-are registered) without hard-failing the install: a cluster may be reachable
-only from a different host, or the CRD may be installed later.
-"""
+"""Kubernetes readiness checks and setup utilities."""
 
 import base64
 import json
-import os
 import shutil
 import subprocess
 from typing import List, Optional
@@ -25,27 +19,6 @@ WORKLOADRUN_CRD = "workloadruns.nvcre.nvidia.com"
 _KUBECTL_TIMEOUT_SECONDS = 15
 
 
-def resolve_kubeconfig(kubeconfig: Optional[str] = None) -> Optional[str]:
-    """Resolve a kubeconfig path from an explicit value or standard locations.
-
-    Precedence: explicit arg -> $KUBECONFIG (first existing entry) -> ~/.kube/config.
-    Returns the resolved path, or None if none exists.
-    """
-    if kubeconfig:
-        expanded = os.path.expanduser(kubeconfig)
-        return expanded if os.path.exists(expanded) else None
-
-    env_value = os.environ.get('KUBECONFIG')
-    if env_value:
-        for candidate in env_value.split(os.pathsep):
-            expanded = os.path.expanduser(candidate.strip())
-            if expanded and os.path.exists(expanded):
-                return expanded
-
-    default = os.path.expanduser('~/.kube/config')
-    return default if os.path.exists(default) else None
-
-
 def _kubectl(args: List[str], kubeconfig: Optional[str]) -> subprocess.CompletedProcess:
     cmd = ["kubectl"]
     if kubeconfig:
@@ -54,45 +27,43 @@ def _kubectl(args: List[str], kubeconfig: Optional[str]) -> subprocess.Completed
     return subprocess.run(cmd, capture_output=True, text=True, timeout=_KUBECTL_TIMEOUT_SECONDS)
 
 
-def check_kubernetes_prerequisites(kubeconfig: Optional[str] = None) -> bool:
-    """Warn about missing Kubernetes prerequisites for a WorkloadRun install.
-
-    Checks, in order: kubectl on PATH, a resolvable kubeconfig, cluster reachable,
-    and the WorkloadRun CRD present. Never raises — prints actionable warnings and
-    returns True only when every check passes.
-    """
-    print("\nChecking Kubernetes prerequisites.")
-    print("--------------------------------")
-
-    if shutil.which("kubectl") is None:
-        print("  ⚠️  'kubectl' not found on PATH. Install it before running workloads with `llmb-run`.")
-        return False
-    print("  ✓ kubectl found")
-
-    resolved = resolve_kubeconfig(kubeconfig)
-    if not resolved:
-        target = kubeconfig or "$KUBECONFIG / ~/.kube/config"
-        print(f"  ⚠️  No kubeconfig found ({target}). Configure cluster access before running workloads.")
-        return False
-    print(f"  ✓ kubeconfig: {resolved}")
-
+def _get_nvcre_resource(args: list[str], kubeconfig: str | None, resource: str) -> tuple[str, str | None]:
+    message = f"Could not reach or query the Kubernetes cluster (checking {resource})."
+    guidance = "Check your kubeconfig and cluster credentials, then re-run the installer."
     try:
-        crd = _kubectl(["get", "crd", WORKLOADRUN_CRD], resolved)
+        result = _kubectl(args, kubeconfig)
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"  ⚠️  Could not query the cluster ({e}). Skipping CRD check.")
-        return False
+        raise RuntimeError(f"{message}\n  kubectl: {e}\n{guidance}") from e
 
-    if crd.returncode != 0:
-        stderr = (crd.stderr or "").strip()
-        if "not found" in stderr.lower() or "NotFound" in stderr:
-            print(f"  ⚠️  CRD '{WORKLOADRUN_CRD}' is not installed on the cluster.")
-            print("      Install the nvcre operator/CRD before submitting WorkloadRuns.")
-        else:
-            print(f"  ⚠️  Cluster not reachable or access denied: {stderr or 'unknown error'}")
-        return False
+    if result.returncode == 0:
+        return result.stdout.strip(), None
+    stderr = result.stderr.strip()
+    status = stderr.lower()
+    if "(notfound)" in status:
+        return "", f"{resource} is missing."
+    if "(forbidden)" in status or "(unauthorized)" in status:
+        return "", f"Access denied when checking {resource}."
+    last_line = stderr.splitlines()[-1].strip() if stderr else ""
+    detail = f"\n  kubectl: {last_line}" if last_line else ""
+    raise RuntimeError(f"{message}{detail}\n{guidance}")
 
-    print(f"  ✓ CRD '{WORKLOADRUN_CRD}' present")
-    return True
+
+def check_kubernetes_prerequisites(kubeconfig: str | None = None) -> str | None:
+    """Return a readiness problem, or raise for a cluster query failure."""
+    if not shutil.which("kubectl"):
+        raise RuntimeError("'kubectl' is not on PATH. Install it and configure access to the target cluster.")
+
+    _, crd_problem = _get_nvcre_resource(["get", "crd", WORKLOADRUN_CRD], kubeconfig, f"CRD '{WORKLOADRUN_CRD}'")
+    ready, controller_problem = _get_nvcre_resource(
+        ["get", "deployment", "nvcre-manager", "-n", "nvcre", "-o", "jsonpath={.status.readyReplicas}"],
+        kubeconfig,
+        "NVCRE deployment 'nvcre/nvcre-manager'",
+    )
+    if problem := crd_problem or controller_problem:
+        return problem
+    if not ready or int(ready) < 1:
+        return "NVCRE deployment 'nvcre/nvcre-manager' has no ready replicas or is missing."
+    return None
 
 
 def _apply_secret(manifest: dict, kubeconfig: Optional[str]) -> subprocess.CompletedProcess:

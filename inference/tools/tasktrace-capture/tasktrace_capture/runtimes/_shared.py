@@ -18,12 +18,19 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # -- Barrier state ------------------------------------------------------------
 
@@ -89,6 +96,15 @@ async def wait_at_barrier(container_name: str, logger: logging.Logger | None = N
 
 # -- Env-var forwarding -------------------------------------------------------
 
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SENSITIVE_KEYWORDS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Return True if the env var key looks like it holds a secret."""
+    upper = key.upper()
+    return any(kw in upper for kw in _SENSITIVE_KEYWORDS)
+
 
 def forward_env_vars(env: dict[str, str]) -> dict[str, str]:
     """Merge os.environ values for keys listed in ``_TASKTRACE_CAPTURE_FORWARD_ENVS`` into env.
@@ -139,6 +155,95 @@ def apply_api_key_rotation(
     return out
 
 
+def positive_int_env(name: str, default: int) -> int:
+    """The positive integer in environment variable ``name``, or ``default`` when it is unset."""
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return value
+
+
+def agent_matches(agent: str | None, name: str) -> bool:
+    """True if Harbor agent ``agent`` is ``name`` or a ``name-*`` variant (``terminus-2`` of ``terminus``)."""
+    return bool(agent) and (agent == name or agent.startswith(f"{name}-"))
+
+
+SETUP_NETWORK_AGENTS = ("claude-code", "codex", "mini-swe-agent", "terminus")
+PACKAGE_MIRROR_HOSTS = (
+    "archive.ubuntu.com",
+    "security.ubuntu.com",
+    "ports.ubuntu.com",
+    "deb.debian.org",
+    "security.debian.org",
+    "dl-cdn.alpinelinux.org",
+)
+AGENT_SETUP_HOSTS = (
+    *PACKAGE_MIRROR_HOSTS,
+    # Some task images retain NodeSource as an apt source. Codex also installs
+    # Node through nvm when the image is not Alpine-based.
+    "deb.nodesource.com",
+    "nodejs.org",
+    # uv and Python packages used by mini-swe-agent and Terminus.
+    "astral.sh",
+    "releases.astral.sh",
+    "pypi.org",
+    "files.pythonhosted.org",
+    # Release artifacts used by uv and other supported agent installers.
+    "github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    # Claude Code's native installer and npm fallback.
+    "downloads.claude.ai",
+    "registry.npmjs.org",
+)
+
+
+def needs_setup_network(agent: str | None) -> bool:
+    """True if ``agent``'s Harbor installer needs :data:`AGENT_SETUP_HOSTS`."""
+    return any(agent_matches(agent, name) for name in SETUP_NETWORK_AGENTS)
+
+
+INFERENCE_BASE_URL_ENV_NAMES = (
+    "AGENT_API_BASE",
+    "INFERENCE_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_BASE",
+)
+
+
+def configured_inference_urls(environ: Mapping[str, str]) -> list[tuple[str, str]]:
+    """``(variable, URL)`` for each inference base URL variable that is set, most specific first."""
+    configured = ((name, (environ.get(name) or "").strip()) for name in INFERENCE_BASE_URL_ENV_NAMES)
+    return [(name, url) for name, url in configured if url]
+
+
+def parse_inference_url(name: str, url: str) -> tuple[str, int]:
+    """The lower-case host and port of inference base URL ``url``, read from variable ``name``."""
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{name} must be an absolute http:// or https:// URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{name} must not contain credentials")
+    if parsed.fragment:
+        raise ValueError(f"{name} must not contain a fragment")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{name} contains an invalid port") from exc
+    if parsed.hostname is None:
+        raise ValueError(f"{name} must contain a host")
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.hostname.lower(), port
+
+
 # -- Claude Code binary cache -------------------------------------------------
 #
 # Runtime-agnostic host-side download + cache of the claude-code binary so
@@ -153,6 +258,11 @@ def apply_api_key_rotation(
 CLAUDE_CODE_CACHE_DIR = Path(tempfile.gettempdir()) / "tasktrace_capture_claude_code_cache"
 CLAUDE_CODE_CACHE_LOCK = CLAUDE_CODE_CACHE_DIR.with_suffix(".lock")
 DEFAULT_CLAUDE_CODE_VERSION = "2.1.121"
+
+
+def requested_claude_code_version() -> str:
+    """The claude-code version to cache: ``--claude-code-version``, else the default."""
+    return os.environ.get("_TASKTRACE_CAPTURE_CLAUDE_CODE_VERSION", "").strip() or DEFAULT_CLAUDE_CODE_VERSION
 
 
 def cached_claude_code_version() -> str | None:
@@ -278,6 +388,49 @@ def is_claude_code_install_command(command: str) -> bool:
         and "claude --version" in command
         and ("claude.ai/install.sh" in command or "@anthropic-ai/claude-code" in command)
     )
+
+
+def node_tmp_dir() -> str:
+    """Node-local scratch space: the Slurm job's directory when there is one."""
+    return os.environ.get("SLURM_TMPDIR") or tempfile.gettempdir()
+
+
+def user_cache_dir(override_env: str, *parts: str) -> Path:
+    """``$override_env`` when set, else ``parts`` under ``$XDG_CACHE_HOME`` (default ``~/.cache``)."""
+    configured = os.environ.get(override_env, "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+    return base.joinpath(*parts)
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def download(url: str, destination: Path, *, expected_sha256: str | None = None) -> None:
+    """Download ``url`` to ``destination`` atomically; raises ``RuntimeError`` on failure."""
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "tasktrace-capture"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            with temporary.open("wb") as output:
+                shutil.copyfileobj(response, output, length=1024 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+        temporary.chmod(0o700)
+        if expected_sha256 is not None and sha256_file(temporary) != expected_sha256:
+            raise RuntimeError(f"downloaded file failed SHA-256 verification: {url}")
+        os.replace(temporary, destination)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"download failed ({exc.code}) for {url}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"download failed for {url}: {exc.reason}") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 # -- Agent-command detection --------------------------------------------------

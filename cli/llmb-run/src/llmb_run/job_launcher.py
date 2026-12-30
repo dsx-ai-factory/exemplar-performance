@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -31,6 +32,8 @@ from llmb_run.env_args import (
     apply_nemo_explicit_env_contract,
     apply_nemo_workload_args_contract,
     apply_sbatch_explicit_env_contract,
+    validate_env_key,
+    validate_shell_safe_env_value,
 )
 from llmb_run.job_history import record_job_submission
 from llmb_run.metadata_utils import RunConfig
@@ -492,7 +495,7 @@ class SbatchLauncher(JobLauncher):
             logger.info(format_task_output(task, prefix="SUBMITTED: ", suffix=f"jobid={job_id}"))
 
             # Create llmb-config.yaml file in the current directory
-            config_path = create_llmb_config(task, str(job_id), None, self.config, self.workloads)
+            config_path = create_llmb_config(task, str(job_id), None, self.config, self.workloads, submission_env=env)
 
             # TODO: This job directory is not correct.
             return SlurmJob(job_id=job_id, job_workdir=None, llmb_config_path=config_path)
@@ -584,6 +587,7 @@ class ConfiguredSbatchLauncher(JobLauncher):
         env["DTYPE"] = task.dtype
         env["JOB_TOTAL_GPUS"] = str(task.scale)
         env["GPU_TYPE"] = gpu_type
+        env["GPUS_PER_NODE"] = str(gpus_per_node)
         env["NVL_DOMAIN"] = str(nvl_domain)
         env["MBRIDGE_GPU_TYPE"] = self.get_mbridge_gpu_type(gpu_type)
 
@@ -650,7 +654,9 @@ class ConfiguredSbatchLauncher(JobLauncher):
             )
 
             # Create llmb-config.yaml file in the experiment directory
-            config_path = create_llmb_config(task, str(job_id), experiment_dir, self.config, self.workloads)
+            config_path = create_llmb_config(
+                task, str(job_id), experiment_dir, self.config, self.workloads, submission_env=env
+            )
 
             return SlurmJob(job_id=job_id, job_workdir=experiment_dir, llmb_config_path=config_path)
         except subprocess.CalledProcessError as e:
@@ -664,6 +670,38 @@ class ConfiguredSbatchLauncher(JobLauncher):
 class SrtSlurmLauncher(JobLauncher):
     """Submit an LLMB-owned SRT-Slurm recipe without a dispatcher allocation."""
 
+    @staticmethod
+    def _worker_env_overrides(task, recipe_env: str | None) -> list[str]:
+        """Forward only explicit, non-launcher environment overrides to SRT-Slurm."""
+        resolved = {
+            validate_env_key(key, source="worker environment"): str(value)
+            for key, value in (task.explicit_env_overrides or {}).items()
+            if value is not None and key != recipe_env
+        }
+        if not resolved:
+            return []
+        unsafe = set(resolved) & {
+            "PATH",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "VIRTUAL_ENV",
+            "CONDA_PREFIX",
+            "CONDA_DEFAULT_ENV",
+            "UV_PROJECT_ENVIRONMENT",
+        }
+        if unsafe:
+            raise ValueError(
+                "SRT-Slurm cannot safely forward host-sensitive environment overrides: " + ", ".join(sorted(unsafe))
+            )
+        # The CLI and bulk YAML contract rejects shell-special values. Enforce
+        # it here too for tasks constructed by callers outside those paths:
+        # SRT-Slurm templates braces in worker environments.
+        for key, value in resolved.items():
+            validate_shell_safe_env_value(key, value)
+        # SRT-Slurm's global environment is applied after role environment,
+        # and writing roles through --set can create incomplete base roles.
+        return [f"environment.{key}={json.dumps(value)}" for key, value in sorted(resolved.items())]
+
     def _run_config(self, task) -> dict:
         metadata = self.workloads[task.workload_key].get("metadata", {})
         config = metadata.get("run", {}).get("srt_slurm")
@@ -672,17 +710,31 @@ class SrtSlurmLauncher(JobLauncher):
         return config
 
     @staticmethod
-    def _artifact_aliases(metadata: dict, llmb_install: Path, llmb_workload: Path) -> tuple[dict, dict]:
-        """Resolve LLMB-provisioned model and container aliases for SRT-Slurm."""
+    def _artifact_aliases(
+        metadata: dict, llmb_install: Path, llmb_workload: Path, gpu_type: str | None = None
+    ) -> tuple[dict, dict]:
+        """Resolve LLMB-provisioned model and container aliases for SRT-Slurm.
+
+        A ``target: workload`` download lives in the workload directory; a ``target: shared`` one in
+        ``$LLMB_INSTALL/datasets``, where several workloads reuse one copy. Downloads whose ``when.gpu``
+        excludes this GPU type were not provisioned and are skipped.
+        """
         model_paths: dict[str, str] = {}
         repositories = metadata.get("downloads", {}).get("huggingface", {}).get("repos", []) or []
         for repository in repositories:
-            if not isinstance(repository, dict) or repository.get("target") != "workload":
+            if not isinstance(repository, dict):
+                continue
+            target = repository.get("target")
+            if target not in ("workload", "shared"):
+                continue
+            when = repository.get("when")
+            when_gpus = when.get("gpu") if isinstance(when, dict) else None
+            if gpu_type and isinstance(when_gpus, list) and gpu_type not in when_gpus:
                 continue
             alias = repository.get("name")
             if not isinstance(alias, str) or not alias:
                 raise ValueError("SRT-Slurm Hugging Face downloads must declare a non-empty 'name' alias.")
-            path = llmb_workload / alias
+            path = llmb_workload / alias if target == "workload" else llmb_install / "datasets" / alias
             if not path.exists():
                 raise ValueError(f"SRT-Slurm model alias '{alias}' does not exist: {path}")
             model_paths[alias] = str(path)
@@ -703,7 +755,7 @@ class SrtSlurmLauncher(JobLauncher):
             containers[alias] = str(path)
 
         if not model_paths:
-            raise ValueError("SRT-Slurm workload metadata declares no workload-local model aliases.")
+            raise ValueError("SRT-Slurm workload metadata declares no model aliases.")
         if not containers:
             raise ValueError("SRT-Slurm workload metadata declares no container aliases.")
         return model_paths, containers
@@ -729,7 +781,9 @@ class SrtSlurmLauncher(JobLauncher):
         else:
             gpus_per_node = self.get_gpus_per_node(self.get_gpu_type())
 
-        model_paths, containers = self._artifact_aliases(metadata, Path(self.config.llmb_install), llmb_workload)
+        model_paths, containers = self._artifact_aliases(
+            metadata, Path(self.config.llmb_install), llmb_workload, self.get_gpu_type()
+        )
         config_path = srt_root / "srtslurm.yaml"
         lock_path = srt_root / ".srtslurm.yaml.lock"
         with lock_path.open("a+", encoding="utf-8") as lock_file:
@@ -794,8 +848,8 @@ class SrtSlurmLauncher(JobLauncher):
         return resolved
 
     @staticmethod
-    def _recipe_gpu_count(recipe_path: Path, selector: str | None = None) -> int:
-        """Return the physical GPU count requested by an SRT-Slurm recipe."""
+    def _resolve_recipe_topology(recipe_path: Path, selector: str | None = None) -> tuple[dict, dict, int | None]:
+        """Load and resolve the topology and schema for a selected recipe."""
         try:
             document = yaml.safe_load(recipe_path.read_text())
         except (OSError, yaml.YAMLError) as e:
@@ -811,6 +865,15 @@ class SrtSlurmLauncher(JobLauncher):
         if not isinstance(resources, dict):
             raise ValueError(f"SRT-Slurm recipe has no valid 'resources' mapping: {recipe_path}")
         resources = dict(resources)
+        # Schema v2 declares each engine role's node count under `roles` instead of `*_nodes` resources.
+        roles = recipe.get("roles")
+        if roles is not None and not isinstance(roles, dict):
+            raise ValueError(f"SRT-Slurm recipe 'roles' must be a mapping: {recipe_path}")
+        roles = dict(roles or {})
+        for name, role in roles.items():
+            if not isinstance(role, dict):
+                raise ValueError(f"SRT-Slurm recipe role '{name}' must be a mapping: {recipe_path}")
+            roles[name] = dict(role)
 
         # SRT selectors are overlays on base. Account for any resource values
         # changed by the selected overlay before validating LLMB --scale.
@@ -825,15 +888,39 @@ class SrtSlurmLauncher(JobLauncher):
                 if not isinstance(overlay_resources, dict):
                     raise ValueError(f"SRT-Slurm recipe selector '{selector}.resources' must be a mapping.")
                 resources.update(overlay_resources)
+            overlay_roles = overlay.get("roles")
+            if overlay_roles is not None:
+                if not isinstance(overlay_roles, dict):
+                    raise ValueError(f"SRT-Slurm recipe selector '{selector}.roles' must be a mapping.")
+                for name, role in overlay_roles.items():
+                    if not isinstance(role, dict):
+                        raise ValueError(f"SRT-Slurm recipe selector '{selector}.roles.{name}' must be a mapping.")
+                    roles.setdefault(name, {}).update(role)
 
-        def positive_int(name: str) -> int:
-            value = resources.get(name)
+        schema = recipe.get("schema")
+        if selector and "schema" in overlay:
+            schema = overlay["schema"]
+        if schema is None:
+            schema = document.get("schema")
+        return resources, roles, schema
+
+    @staticmethod
+    def _recipe_gpu_count_from_topology(recipe_path: Path, resources: dict, roles: dict) -> int:
+        def positive_int(name: str, values: dict = resources, what: str = "") -> int:
+            value = values.get(name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"SRT-Slurm recipe resource '{name}' must be a positive integer in {recipe_path}.")
+                what = what or f"resource '{name}' must be a positive integer"
+                raise ValueError(f"SRT-Slurm recipe {what} in {recipe_path}.")
             return value
 
         gpus_per_node = positive_int("gpus_per_node")
-        if any(name in resources for name in ("prefill_nodes", "decode_nodes", "agg_nodes")):
+        if roles:
+            # A role's `gpus` is per worker; Slurm allocates its `nodes` whole.
+            nodes = sum(
+                positive_int("nodes", role, f"role '{name}' must declare a positive integer 'nodes'")
+                for name, role in roles.items()
+            )
+        elif any(name in resources for name in ("prefill_nodes", "decode_nodes", "agg_nodes")):
             nodes = sum(
                 positive_int(name) for name in ("prefill_nodes", "decode_nodes", "agg_nodes") if name in resources
             )
@@ -842,14 +929,16 @@ class SrtSlurmLauncher(JobLauncher):
         return nodes * gpus_per_node
 
     @classmethod
-    def _validate_recipe_scale(cls, recipe_path: Path, selector: str | None, scale: int) -> None:
-        recipe_gpu_count = cls._recipe_gpu_count(recipe_path, selector)
+    def _validate_recipe_scale(cls, recipe_path: Path, selector: str | None, scale: int) -> int | None:
+        resources, roles, schema = cls._resolve_recipe_topology(recipe_path, selector)
+        recipe_gpu_count = cls._recipe_gpu_count_from_topology(recipe_path, resources, roles)
         if scale != recipe_gpu_count:
             raise ValueError(
                 f"Selected SRT-Slurm recipe requests {recipe_gpu_count} GPUs, "
                 f"but LLMB --scale is {scale}. Submit this recipe with "
                 f"'--scale {recipe_gpu_count}'."
             )
+        return schema
 
     def launch(self, task):
         llmb_workload = Path(self.config.llmb_install) / "workloads" / task.workload_key
@@ -888,11 +977,13 @@ class SrtSlurmLauncher(JobLauncher):
                     raise ValueError("'run.srt_slurm.selector' contains unsupported characters.")
                 recipe_argument = f"{recipe_argument}:{selector}"
 
-            self._validate_recipe_scale(
+            recipe_schema = self._validate_recipe_scale(
                 recipe_path,
                 str(selector_value) if selector_value else None,
                 task.scale,
             )
+            if type(recipe_schema) is not int or recipe_schema != 2:
+                raise ValueError("SRT-Slurm recipes must declare schema: 2.")
 
             venv_path = workload_config.get("venv_path")
             if not venv_path:
@@ -939,6 +1030,37 @@ class SrtSlurmLauncher(JobLauncher):
             # different CPU architecture.
             env = sanitize_srt_submission_environment(env)
 
+            worker_overrides = self._worker_env_overrides(task, str(recipe_env) if recipe_env else None)
+            # SRT-Slurm applies --set to every variant before selecting one.
+            # Resolve the selected variant first when a zip variant is present,
+            # since a zip's list-valued environment cannot accept that override.
+            selected_path = None
+            if selector_value and worker_overrides:
+                document = yaml.safe_load(recipe_path.read_text())
+                if any(str(key).startswith('zip_override_') for key in document):
+                    resolved = subprocess.run(
+                        [str(srtctl), 'resolve-override', '-f', recipe_argument, '--stdout'],
+                        cwd=srt_root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if resolved.returncode != 0:
+                        raise ValueError(
+                            f"srtctl resolve-override failed: {resolved.stderr.strip() or 'no error output'}"
+                        )
+                    with tempfile.NamedTemporaryFile(
+                        mode='w', suffix='.yaml', prefix='srt-selected-', dir=experiment_dir, delete=False
+                    ) as selected_file:
+                        recipe_argument = selected_file.name
+                        selected_path = Path(selected_file.name)
+                        try:
+                            selected_file.write(resolved.stdout)
+                        except BaseException:
+                            selected_path.unlink(missing_ok=True)
+                            raise
+
             command = [
                 str(srtctl),
                 "apply",
@@ -949,15 +1071,25 @@ class SrtSlurmLauncher(JobLauncher):
                 "-y",
                 "--json",
             ]
-            logger.debug("Command: %s", command)
-            result = subprocess.run(
-                command,
-                cwd=srt_root,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            for override in worker_overrides:
+                command.extend(["--set", override])
+            diagnostic_command = list(command)
+            for index, argument in enumerate(diagnostic_command[:-1]):
+                if argument == "--set":
+                    diagnostic_command[index + 1] = "<redacted>"
+            logger.debug("Command: %s", diagnostic_command)
+            try:
+                result = subprocess.run(
+                    command,
+                    cwd=srt_root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                if selected_path is not None:
+                    selected_path.unlink(missing_ok=True)
             if result.returncode != 0:
                 error_detail = result.stderr.strip() or "no error output"
                 raise ValueError(f"srtctl apply exited with status {result.returncode}: {error_detail}")
@@ -974,7 +1106,9 @@ class SrtSlurmLauncher(JobLauncher):
                     f"SRT-Slurm returned an output directory outside the LLMB experiment: {resolved_output}"
                 ) from e
             output_dir = str(resolved_output)
-            config_path = create_llmb_config(task, str(job_id), output_dir, self.config, self.workloads)
+            config_path = create_llmb_config(
+                task, str(job_id), output_dir, self.config, self.workloads, submission_env=env
+            )
             if not config_path:
                 logger.warning(
                     "SRT-Slurm job %s was submitted, but LLMB config generation failed; "
@@ -1154,7 +1288,9 @@ class Nemo2Launcher(JobLauncher):
                     logger.info(f"JobID: {job_id}, Workdir: {local_dir}")
 
                     # Create llmb-config.yaml file in the experiment directory
-                    config_path = create_llmb_config(task, str(parsed_job_id), local_dir, self.config, self.workloads)
+                    config_path = create_llmb_config(
+                        task, str(parsed_job_id), local_dir, self.config, self.workloads, submission_env=env
+                    )
 
                     return SlurmJob(job_id=parsed_job_id, job_workdir=local_dir, llmb_config_path=config_path)
             else:
@@ -1202,25 +1338,60 @@ class NVCreLauncher(JobLauncher):
     the cluster config's ``kubernetes:`` block) instead of SLURM env vars.
     The launch.sh detects CLUSTER_TYPE and calls setup_experiment.py with
     --nvcre_* flags rather than --account/--partition.
+
+    Workloads whose Slurm launcher is a plain batch script (``sbatch`` or
+    ``configured_sbatch``, e.g. the microbenchmarks) submit their own
+    WorkloadRun from launch.sh. They get an experiment directory in
+    LLMB_EXPERIMENT_DIR, as under ConfiguredSbatchLauncher, and need no venv
+    when their metadata does not ask for one.
     """
+
+    SCRIPT_LAUNCHER_TYPES = ('sbatch', 'configured_sbatch')
 
     def launch(self, task) -> SlurmJob:
         workload_config = self.config.workload_config(task.workload_key)
         venv_path = workload_config.get('venv_path')
         venv_type = workload_config.get('venv_type')
+        metadata_launcher_type = (
+            self.workloads[task.workload_key].get('metadata', {}).get('run', {}).get('launcher_type')
+        )
+        script_launcher = metadata_launcher_type in self.SCRIPT_LAUNCHER_TYPES
 
-        if not venv_path:
+        if venv_path:
+            if not venv_type:
+                logger.error(f"venv_type not found in config for workload {task.workload_key}")
+                return SlurmJob(job_id=None, job_workdir=None)
+            # Same venv activation as Nemo2Launcher: setup_experiment.py runs on the
+            # launch node from the workload's venv (created by the standard install
+            # flow), so launch.sh's plain `python3` resolves inside it.
+            env = get_venv_environment(venv_path, venv_type)
+        elif script_launcher:
+            env = os.environ.copy()
+        else:
             logger.error(f"venv_path not found in config for workload {task.workload_key}")
             return SlurmJob(job_id=None, job_workdir=None)
 
-        if not venv_type:
-            logger.error(f"venv_type not found in config for workload {task.workload_key}")
-            return SlurmJob(job_id=None, job_workdir=None)
-
-        # Same venv activation as Nemo2Launcher: setup_experiment.py runs on the
-        # launch node from the workload's venv (created by the standard install
-        # flow), so launch.sh's plain `python3` resolves inside it.
-        env = get_venv_environment(venv_path, venv_type)
+        if script_launcher:
+            llmb_workload = f"{self.config.llmb_install}/workloads/{task.workload_key}"
+            try:
+                experiment_dir = create_experiment_directory(
+                    workload_dir=llmb_workload,
+                    workload_key=task.workload_key,
+                    model_size=task.model_size,
+                    dtype=task.dtype,
+                    scale=task.scale,
+                )
+            except RuntimeError as e:
+                logger.error(format_task_output(task, prefix="ERROR: ", suffix=str(e)))
+                return SlurmJob(job_id=None, job_workdir=None)
+            gpu_type = self.get_gpu_type()
+            gpus_per_node = self.get_gpus_per_node(gpu_type)
+            env['LLMB_REPO'] = self.config.llmb_repo
+            env['LLMB_WORKLOAD'] = llmb_workload
+            env['LLMB_RECIPE_ROOT'] = self.workloads[task.workload_key]['dir']
+            env['LLMB_EXPERIMENT_DIR'] = experiment_dir
+            env['GPUS_PER_NODE'] = str(gpus_per_node)
+            env['NVL_DOMAIN'] = str(self.get_nvl_domain(gpu_type, gpus_per_node))
 
         # Standard job env vars (same as other launchers)
         env['LLMB_INSTALL'] = self.config.llmb_install
@@ -1228,6 +1399,7 @@ class NVCreLauncher(JobLauncher):
         env['DTYPE'] = task.dtype
         env['JOB_TOTAL_GPUS'] = str(task.scale)
         env['GPU_TYPE'] = self.get_gpu_type()
+        env['MBRIDGE_GPU_TYPE'] = self.get_mbridge_gpu_type(self.get_gpu_type())
 
         # launch.sh reads these to apply the profiling and reduced-size proxy overrides, as on Slurm.
         if task.profile:
@@ -1301,10 +1473,6 @@ class NVCreLauncher(JobLauncher):
         local_dir = None
         parse_error = None
 
-        from datetime import datetime as _datetime
-
-        _submit_time = _datetime.now().isoformat(timespec='seconds')
-
         with console.status(spinner_text, spinner="bouncingBall"):
             result = subprocess.run([f'./{launch_script}'], env=env, cwd=workload_dir, capture_output=True, text=True)
             job_id, local_dir, parse_error = parse_nemo2_output(result.stdout)
@@ -1325,6 +1493,9 @@ class NVCreLauncher(JobLauncher):
             console.print(f"\n[bold red]Parse Error:[/bold red] {parse_error}")
             logger.error(format_task_output(task, prefix="ERROR: ", suffix=f"output parsing failed: {parse_error}"))
             return SlurmJob(job_id=None, job_workdir=None)
+
+        submitted_at = datetime.now(timezone.utc)
+        submit_time = submitted_at.isoformat().replace('+00:00', 'Z')
 
         # nvcre jobs do not have a numeric Slurm job ID — the NeMo-Run
         # app handle is a string like "nvcre://nvcre/<app_id>".
@@ -1348,9 +1519,17 @@ class NVCreLauncher(JobLauncher):
                 return SlurmJob(job_id=None, job_workdir=None)
             logger.info(format_task_output(task, prefix="LAUNCHED: ", suffix=f"jobid={job_id}"))
 
-        config_path = create_llmb_config(task, str(parsed_job_id), local_dir, self.config, self.workloads)
+        config_path = create_llmb_config(
+            task,
+            str(parsed_job_id),
+            local_dir,
+            self.config,
+            self.workloads,
+            submission_env=env,
+            submitted_at=submitted_at,
+        )
         return SlurmJob(
-            job_id=parsed_job_id, job_workdir=local_dir, llmb_config_path=config_path, submit_time=_submit_time
+            job_id=parsed_job_id, job_workdir=local_dir, llmb_config_path=config_path, submit_time=submit_time
         )
 
 

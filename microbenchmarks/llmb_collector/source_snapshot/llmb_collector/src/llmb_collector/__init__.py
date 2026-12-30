@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,5 +17,28 @@
 
 from llmb_collector.capabilities import CAPABILITIES, Capability
 from llmb_collector.cli import main
+from llmb_collector.collect import CollectConfig, collect_report
+from llmb_collector.models import (
+    CollectReportV1,
+    CollectReportV2,
+    CommandResultV2,
+    ConsolidatedReportV2,
+    ParsedOutput,
+    ReportBodyV2,
+    load_parsed,
+)
 
-__all__ = ["CAPABILITIES", "Capability", "main"]
+__all__ = [
+    "CAPABILITIES",
+    "Capability",
+    "CollectConfig",
+    "CollectReportV1",
+    "CollectReportV2",
+    "CommandResultV2",
+    "ConsolidatedReportV2",
+    "ParsedOutput",
+    "ReportBodyV2",
+    "collect_report",
+    "load_parsed",
+    "main",
+]

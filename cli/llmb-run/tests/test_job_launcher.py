@@ -3,6 +3,7 @@
 
 import os
 import tempfile
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -286,39 +287,39 @@ def test_create_llmb_config_success():
         with open(config_file_path, 'r') as f:
             config_data = yaml.safe_load(f)
 
-        # Verify job_info section
-        assert config_data['job_info']['job_id'] == "12345"
-        assert 'launch_time' in config_data['job_info']
+        # Verify run section
+        assert config_data['run']['id'] == "12345"
+        assert 'submitted_at' in config_data['run']
 
-        # Verify workload_info section
-        assert config_data['workload_info']['framework'] == "nemo2"
-        assert config_data['workload_info']['gsw_version'] == "25.07"
-        assert config_data['workload_info']['fw_version'] == "25.04.01"
-        assert config_data['workload_info']['workload_type'] == "pretrain"
-        assert config_data['workload_info']['synthetic_dataset'] is True
+        # Verify workload section
+        assert config_data['workload']['framework'] == "nemo2"
+        assert config_data['workload']['llmb_version'] == "25.07"
+        assert config_data['workload']['fw_version'] == "25.04.01"
+        assert config_data['workload']['type'] == "pretrain"
+        assert config_data['workload']['synthetic_dataset'] is True
 
-        # Verify model_info section
-        assert config_data['model_info']['model_name'] == "nemotron4"
-        assert config_data['model_info']['model_size'] == "340b"
-        assert config_data['model_info']['dtype'] == "fp8"
-        assert config_data['model_info']['scale'] == 256
-        assert config_data['model_info']['gpu_type'] == "h100"
+        # Verify model fields nested under workload
+        assert config_data['workload']['model']['name'] == "nemotron4"
+        assert config_data['workload']['model']['size'] == "340b"
+        assert config_data['workload']['dtype'] == "fp8"
+        assert config_data['run']['scale'] == 256
+        assert config_data['run']['gpu_type'] == "h100"
 
-        # Verify cluster_info section
-        assert config_data['cluster_info']['cluster_name'] == "test_cluster"
-        assert config_data['cluster_info']['gpus_per_node'] == "8"
-        assert config_data['cluster_info']['llmb_install'] == "/path/to/llmb_install"
-        assert config_data['cluster_info']['llmb_repo'] == "/path/to/llmb_repo"
-        assert config_data['cluster_info']['slurm_account'] == "test_account"
-        assert config_data['cluster_info']['slurm_gpu_partition'] == "test_partition"
+        # Verify cluster and Slurm sections
+        assert config_data['cluster']['name'] == "test_cluster"
+        assert 'gpus_per_node' not in config_data['run']
+        assert config_data['run']['llmb_install'] == "/path/to/llmb_install"
+        assert config_data['run']['llmb_repo'] == "/path/to/llmb_repo"
+        assert config_data['slurm']['account'] == "test_account"
+        assert config_data['slurm']['gpu_partition'] == "test_partition"
 
-        # Verify container_info section
-        assert config_data['container_info']['images'] == ['nvcr.io#nvidia/nemo:25.04.01']
+        # Verify container section
+        assert config_data['containers']['images'] == ['nvcr.io#nvidia/nemo:25.04.01']
 
-        # Verify job_config section
-        assert config_data['job_config']['profile_enabled'] is True
-        assert config_data['job_config']['env_overrides'] == {"DEBUG": "true"}
-        assert config_data['job_config']['model_overrides'] == {"tp": 8}
+        # Verify workload-specific overrides
+        assert config_data['run']['profile_enabled'] is True
+        assert config_data['run']['env_overrides'] == {"DEBUG": "true"}
+        assert config_data['workload']['model']['overrides'] == {"tp": 8}
 
 
 def test_create_llmb_config_no_workdir():
@@ -373,22 +374,22 @@ def test_create_llmb_config_no_workdir():
             config_data = yaml.safe_load(f)
 
         # Verify key fields
-        assert config_data['job_info']['job_id'] == "67890"
-        assert 'launch_time' in config_data['job_info']
-        assert config_data['workload_info']['framework'] == "nemo2"
-        assert config_data['workload_info']['gsw_version'] == "25.07"
-        assert config_data['workload_info']['fw_version'] == "25.04.01"
-        assert config_data['workload_info']['workload_type'] == "pretrain"
-        assert config_data['workload_info']['synthetic_dataset'] is True
-        assert config_data['model_info']['model_name'] == "llama3.1"
-        assert config_data['model_info']['model_size'] == "405b"
-        assert config_data['model_info']['dtype'] == "bf16"
-        assert config_data['model_info']['scale'] == 512
-        assert config_data['model_info']['gpu_type'] == "gb200"
-        assert config_data['cluster_info']['cluster_name'] == "test_cluster"
-        assert config_data['cluster_info']['gpus_per_node'] == "8"
-        assert config_data['container_info']['images'] == ['nvcr.io#nvidia/nemo:25.04.01']
-        assert config_data['job_config']['profile_enabled'] is False
+        assert config_data['run']['id'] == "67890"
+        assert 'submitted_at' in config_data['run']
+        assert config_data['workload']['framework'] == "nemo2"
+        assert config_data['workload']['llmb_version'] == "25.07"
+        assert config_data['workload']['fw_version'] == "25.04.01"
+        assert config_data['workload']['type'] == "pretrain"
+        assert config_data['workload']['synthetic_dataset'] is True
+        assert config_data['workload']['model']['name'] == "llama3.1"
+        assert config_data['workload']['model']['size'] == "405b"
+        assert config_data['workload']['dtype'] == "bf16"
+        assert config_data['run']['scale'] == 512
+        assert config_data['run']['gpu_type'] == "gb200"
+        assert config_data['cluster']['name'] == "test_cluster"
+        assert 'gpus_per_node' not in config_data['run']
+        assert config_data['containers']['images'] == ['nvcr.io#nvidia/nemo:25.04.01']
+        assert config_data['run']['profile_enabled'] is False
 
 
 def test_create_llmb_config_with_model_attribute():
@@ -444,11 +445,11 @@ def test_create_llmb_config_with_model_attribute():
             config_data = yaml.safe_load(f)
 
         # Verify that model_name uses the 'model' attribute instead of 'workload'
-        assert config_data['model_info']['model_name'] == "llama3"
-        assert config_data['model_info']['model_size'] == "70b"
-        assert config_data['model_info']['dtype'] == "fp8"
-        assert config_data['model_info']['scale'] == 128
-        assert config_data['model_info']['gpu_type'] == "h100"
+        assert config_data['workload']['model']['name'] == "llama3"
+        assert config_data['workload']['model']['size'] == "70b"
+        assert config_data['workload']['dtype'] == "fp8"
+        assert config_data['run']['scale'] == 128
+        assert config_data['run']['gpu_type'] == "h100"
 
 
 def test_create_llmb_config_failure():
@@ -561,27 +562,27 @@ def test_sbatch_launcher_create_llmb_config():
             config_data = yaml.safe_load(f)
 
         # Verify key fields match the SbatchLauncher scenario
-        assert config_data['job_info']['job_id'] == "12345"
-        assert 'launch_time' in config_data['job_info']
-        assert config_data['workload_info']['framework'] == "nemo2"
-        assert config_data['workload_info']['gsw_version'] == "25.07"
-        assert config_data['workload_info']['fw_version'] == "25.04.01"
-        assert config_data['workload_info']['workload_type'] == "pretrain"
-        assert config_data['workload_info']['synthetic_dataset'] is True
-        assert config_data['model_info']['model_name'] == "llama3.1"
-        assert config_data['model_info']['model_size'] == "405b"
-        assert config_data['model_info']['dtype'] == "bf16"
-        assert config_data['model_info']['scale'] == 512
-        assert config_data['model_info']['gpu_type'] == "gb200"
-        assert config_data['cluster_info']['cluster_name'] == "test_cluster"
-        assert config_data['cluster_info']['gpus_per_node'] == "8"
-        assert config_data['cluster_info']['llmb_install'] == f"{temp_dir}/llmb_install"
-        assert config_data['cluster_info']['llmb_repo'] == "/path/to/llmb_repo"
-        assert config_data['cluster_info']['slurm_account'] == "test_account"
-        assert config_data['cluster_info']['slurm_gpu_partition'] == "test_partition"
-        assert config_data['container_info']['images'] == ['nvcr.io#nvidia/nemo:25.04.01']
-        assert config_data['job_config']['profile_enabled'] is False
-        assert config_data['job_config']['env_overrides'] == {"NCCL_DEBUG": "INFO"}
+        assert config_data['run']['id'] == "12345"
+        assert 'submitted_at' in config_data['run']
+        assert config_data['workload']['framework'] == "nemo2"
+        assert config_data['workload']['llmb_version'] == "25.07"
+        assert config_data['workload']['fw_version'] == "25.04.01"
+        assert config_data['workload']['type'] == "pretrain"
+        assert config_data['workload']['synthetic_dataset'] is True
+        assert config_data['workload']['model']['name'] == "llama3.1"
+        assert config_data['workload']['model']['size'] == "405b"
+        assert config_data['workload']['dtype'] == "bf16"
+        assert config_data['run']['scale'] == 512
+        assert config_data['run']['gpu_type'] == "gb200"
+        assert config_data['cluster']['name'] == "test_cluster"
+        assert 'gpus_per_node' not in config_data['run']
+        assert config_data['run']['llmb_install'] == f"{temp_dir}/llmb_install"
+        assert config_data['run']['llmb_repo'] == "/path/to/llmb_repo"
+        assert config_data['slurm']['account'] == "test_account"
+        assert config_data['slurm']['gpu_partition'] == "test_partition"
+        assert config_data['containers']['images'] == ['nvcr.io#nvidia/nemo:25.04.01']
+        assert config_data['run']['profile_enabled'] is False
+        assert config_data['run']['env_overrides'] == {"NCCL_DEBUG": "INFO"}
 
 
 def test_nemo2_launcher_create_llmb_config():
@@ -829,6 +830,88 @@ def test_create_launcher_srt_slurm():
     assert isinstance(launcher, SrtSlurmLauncher)
 
 
+def test_srt_worker_environment_forwards_only_explicit_values():
+    task = WorkloadTask(
+        'inference_test',
+        '744b',
+        'fp8',
+        8,
+        env_overrides={'TASK_ONLY': 'task'},
+        explicit_env_overrides={'CUSTOM': 'cli', 'ARBITRARY': 'value=1', 'RECIPE_PATH': 'point.yaml'},
+    )
+    overrides = SrtSlurmLauncher._worker_env_overrides(task, 'RECIPE_PATH')
+    assert overrides == ['environment.ARBITRARY="value=1"', 'environment.CUSTOM="cli"']
+
+
+def test_srt_worker_environment_ignores_passive_config():
+    task = WorkloadTask('inference_test', '744b', 'fp8', 4, env_overrides={'HF_TOKEN': 'placeholder'})
+    assert SrtSlurmLauncher._worker_env_overrides(task, None) == []
+    task.explicit_env_overrides = {'CUSTOM': 'yes'}
+    assert SrtSlurmLauncher._worker_env_overrides(task, None) == ['environment.CUSTOM="yes"']
+
+
+def test_srt_recipe_topology_reuses_selected_schema_and_roles(tmp_path):
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        "base:\n  schema: 2\n  resources: {gpus_per_node: 4}\n"
+        "  roles: {prefill: {nodes: 1}}\n"
+        "override_selected:\n  roles: {decode: {nodes: 2}}\n"
+    )
+    resources, roles, schema = SrtSlurmLauncher._resolve_recipe_topology(recipe, "override_selected")
+    assert schema == 2
+    assert roles == {"prefill": {"nodes": 1}, "decode": {"nodes": 2}}
+    assert SrtSlurmLauncher._recipe_gpu_count_from_topology(recipe, resources, roles) == 12
+
+
+def test_srt_selected_overlay_schema_takes_precedence(tmp_path):
+    recipe = tmp_path / 'recipe.yaml'
+    recipe.write_text(
+        'base:\n  resources: {gpus_per_node: 4}\n  roles: {agg: {nodes: 1}}\n' 'override_selected:\n  schema: 2\n'
+    )
+    _, _, schema = SrtSlurmLauncher._resolve_recipe_topology(recipe, 'override_selected')
+    assert schema == 2
+
+
+def test_srt_selected_null_schema_falls_back_to_file_schema(tmp_path):
+    recipe = tmp_path / 'recipe.yaml'
+    recipe.write_text(
+        'schema: 2\nbase:\n  schema: 1\n  resources: {gpus_per_node: 4}\n'
+        '  roles: {agg: {nodes: 1}}\noverride_selected:\n  schema: null\n'
+    )
+    _, _, schema = SrtSlurmLauncher._resolve_recipe_topology(recipe, 'override_selected')
+    assert schema == 2
+
+
+@pytest.mark.parametrize(
+    'key',
+    ['PATH', 'PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'UV_PROJECT_ENVIRONMENT'],
+)
+def test_srt_worker_environment_rejects_host_sensitive_overrides(key):
+    task = WorkloadTask('inference_test', '744b', 'fp8', 4, explicit_env_overrides={key: '/host/path'})
+    with pytest.raises(ValueError, match='host-sensitive'):
+        SrtSlurmLauncher._worker_env_overrides(task, None)
+
+
+@pytest.mark.parametrize(
+    ("content", "selector", "message"),
+    [
+        ("base: null\n", "override_selected", "no valid 'resources' mapping"),
+        ("schema: 2\nresources: {gpus_per_node: 4}\nroles: {agg: null}\n", None, "role 'agg' must be a mapping"),
+    ],
+)
+def test_srt_recipe_topology_rejects_null_sections_cleanly(tmp_path, content, selector, message):
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(content)
+    with pytest.raises(ValueError, match=message):
+        SrtSlurmLauncher._resolve_recipe_topology(recipe, selector)
+
+
+def test_srt_worker_environment_rejects_values_outside_existing_cli_contract():
+    task = WorkloadTask('inference_test', '744b', 'fp8', 4, explicit_env_overrides={'CUSTOM': '{"x":1}'})
+    with pytest.raises(ValueError, match='shell-special'):
+        SrtSlurmLauncher._worker_env_overrides(task, None)
+
+
 def test_parse_srt_slurm_json_output():
     record = parse_srt_slurm_json_output(
         '{"status":"submitted","slurm_job_id":"42042","output_dir":"/outputs/42042"}\n'
@@ -855,9 +938,14 @@ def test_parse_srt_slurm_json_output_rejects_invalid_contract(output, message):
 
 
 @pytest.mark.parametrize("llmb_config_path", ["/tmp/llmb-config.yaml", None])
+@pytest.mark.parametrize('with_zip', [False, True])
+@pytest.mark.parametrize('apply_fails', [False, True])
 def test_srt_slurm_launcher_submits_real_orchestration_job_without_sbatch(
-    tmp_path, monkeypatch, caplog, llmb_config_path
+    tmp_path, monkeypatch, caplog, llmb_config_path, with_zip, apply_fails
 ):
+    if apply_fails and not with_zip:
+        pytest.skip('failure cleanup applies to the selected zip recipe')
+    caplog.set_level('DEBUG', logger='llmb_run.job_launcher')
     llmb_install = tmp_path / "install"
     workload_dir = llmb_install / "workloads" / "inference_test"
     srt_root = workload_dir / "srt-slurm"
@@ -886,14 +974,18 @@ def test_srt_slurm_launcher_submits_real_orchestration_job_without_sbatch(
         "  operator-runtime: /images/operator.sqsh\n"
     )
     (recipe_dir / "one-point.yaml").write_text(
-        "base:\n"
+        "schema: 2\nbase:\n"
         "  name: one-point\n"
         "  resources:\n"
         "    gpus_per_node: 4\n"
-        "    prefill_nodes: 1\n"
-        "    decode_nodes: 9\n"
-        "override_validated: {}\n"
+        "  roles:\n    prefill: {nodes: 1}\n"
+        "  environment: {CUSTOM: recipe}\n"
+        "override_validated:\n  roles:\n    decode: {nodes: 9}\n"
     )
+    (recipe_dir / 'default.yaml').write_text('schema: 1\nresources: {gpus_per_node: 4, nodes: 1}\n')
+    if with_zip:
+        with (recipe_dir / 'one-point.yaml').open('a') as recipe:
+            recipe.write('zip_override_other:\n  environment:\n    - {CUSTOM: first}\n    - {CUSTOM: second}\n')
     srtctl.write_text("#!/bin/sh\n")
     srtctl.chmod(0o755)
 
@@ -901,6 +993,7 @@ def test_srt_slurm_launcher_submits_real_orchestration_job_without_sbatch(
         llmb_install=str(llmb_install),
         llmb_repo=str(tmp_path / "repo"),
         gpu_type="gb300",
+        environment={"HF_TOKEN": "placeholder", "PYTHONHOME": "/host/python", "CUSTOM_JSON": '{"mode":"fast"}'},
         slurm={"account": "account", "gpu_partition": "batch", "gpu_gres": 4},
         workloads_config={"inference_test": {"venv_path": str(venv_path), "venv_type": "uv", "environment": {}}},
     )
@@ -925,15 +1018,25 @@ def test_srt_slurm_launcher_submits_real_orchestration_job_without_sbatch(
                 "run": {
                     "launcher_type": "srt_slurm",
                     "srt_slurm": {
-                        "recipe": "recipes/one-point.yaml",
+                        "recipe": "recipes/default.yaml",
                         "selector": "override_validated",
+                        "recipe_env": "RECIPE_PATH",
                     },
                 },
             },
         }
     }
-    task = WorkloadTask("inference_test", "744b", "fp8", 40, profile=False)
+    task = WorkloadTask(
+        "inference_test",
+        "744b",
+        "fp8",
+        40,
+        profile=False,
+        env_overrides={"CUSTOM": "cli", "RECIPE_PATH": "recipes/one-point.yaml"},
+        explicit_env_overrides={"CUSTOM": "cli", "RECIPE_PATH": "recipes/one-point.yaml"},
+    )
     output_root = tmp_path / "outputs"
+    output_root.mkdir()
     response = Mock(
         returncode=0,
         stdout='{"status":"submitted","slurm_job_id":"650470","output_dir":"' + str(output_root / "650470") + '"}\n',
@@ -944,28 +1047,63 @@ def test_srt_slurm_launcher_submits_real_orchestration_job_without_sbatch(
     monkeypatch.setenv("PYTHONPATH", str(login_venv / "lib"))
     monkeypatch.setenv("PATH", f"{login_venv / 'bin'}:/usr/bin:/bin")
 
+    def run_command(command, **kwargs):
+        if command[1] == 'resolve-override':
+            return Mock(returncode=0, stdout='schema: 2\n', stderr='')
+        if with_zip:
+            assert Path(command[3]).read_text() == 'schema: 2\n'
+        if apply_fails:
+            return Mock(returncode=1, stdout='', stderr='submission failed')
+        return response
+
     with (
         patch("llmb_run.job_launcher.create_experiment_directory", return_value=str(output_root)) as mock_experiment,
-        patch("subprocess.run", return_value=response) as mock_run,
+        patch(
+            "subprocess.run",
+            side_effect=run_command,
+        ) as mock_run,
         patch("llmb_run.job_launcher.create_llmb_config", return_value=llmb_config_path) as mock_config,
     ):
         job = SrtSlurmLauncher(config, workloads).launch(task)
 
+    if apply_fails:
+        assert job.job_id is None
+        assert not Path(mock_run.call_args.args[0][3]).exists()
+        return
     assert job.job_id == 650470
     assert job.job_workdir == str((output_root / "650470").resolve())
     assert job.llmb_config_path == llmb_config_path
     command = mock_run.call_args.args[0]
     assert command[0] == str(srtctl)
     assert command[1:3] == ["apply", "-f"]
-    assert command[3] == str(recipe_dir / "one-point.yaml") + ":override_validated"
+    if with_zip:
+        assert mock_run.call_args_list[0].args[0][1:] == [
+            'resolve-override',
+            '-f',
+            str(recipe_dir / 'one-point.yaml') + ':override_validated',
+            '--stdout',
+        ]
+        assert not Path(command[3]).exists()
+    else:
+        assert command[3] == str(recipe_dir / "one-point.yaml") + ":override_validated"
     assert "sbatch" not in command
-    assert command[-2:] == ["-y", "--json"]
+    assert command[6:8] == ["-y", "--json"]
+    assert command[8:] == ['--set', 'environment.CUSTOM="cli"']
+    assert "environment.CUSTOM" not in caplog.text
+    assert '<redacted>' in caplog.text
+    assert "placeholder" not in str(command)
+    assert "PYTHONHOME" not in str(command)
+    assert "CUSTOM_JSON" not in str(command)
+    assert "RECIPE_PATH" not in str(command)
     assert mock_run.call_args.kwargs["cwd"] == srt_root
     submission_env = mock_run.call_args.kwargs["env"]
     assert submission_env["SRTSLURM_CONFIG"] == str(srt_root / "srtslurm.yaml")
     assert submission_env["LLMB_RECIPE_ROOT"] == str(workload_recipe_dir)
     assert "VIRTUAL_ENV" not in submission_env
     assert "PYTHONPATH" not in submission_env
+    assert "PYTHONHOME" not in submission_env
+    assert submission_env["HF_TOKEN"] == "placeholder"
+    assert submission_env["CUSTOM_JSON"] == '{"mode":"fast"}'
     assert submission_env["PATH"] == "/usr/bin:/bin"
     assert mock_experiment.call_args.kwargs["description"] == "inference_test_744b_fp8_recipe_one-point"
     generated_config = yaml.safe_load((srt_root / "srtslurm.yaml").read_text())
@@ -989,7 +1127,8 @@ def test_srt_slurm_launcher_submits_real_orchestration_job_without_sbatch(
         assert "job 650470 was submitted, but LLMB config generation failed" in caplog.text
 
 
-def test_srt_slurm_launcher_reports_process_failure_before_parsing_json(tmp_path, caplog):
+@pytest.mark.parametrize('schema', [2, 1, None])
+def test_srt_slurm_launcher_reports_process_failure_before_parsing_json(tmp_path, caplog, schema):
     llmb_install = tmp_path / "install"
     workload_dir = llmb_install / "workloads" / "inference_test"
     srt_root = workload_dir / "srt-slurm"
@@ -1000,7 +1139,9 @@ def test_srt_slurm_launcher_reports_process_failure_before_parsing_json(tmp_path
     srt_root.mkdir(parents=True)
     recipe.parent.mkdir(parents=True)
     srtctl.parent.mkdir(parents=True)
-    recipe.write_text("resources:\n  gpus_per_node: 4\n  nodes: 1\n")
+    recipe.write_text(
+        (f'schema: {schema}\n' if schema is not None else '') + "resources:\n  gpus_per_node: 4\n  nodes: 1\n"
+    )
     srtctl.write_text("#!/bin/sh\n")
     srtctl.chmod(0o755)
 
@@ -1027,7 +1168,7 @@ def test_srt_slurm_launcher_reports_process_failure_before_parsing_json(tmp_path
     with (
         patch.object(SrtSlurmLauncher, "_write_srtslurm_config", return_value=srt_root / "srtslurm.yaml"),
         patch("llmb_run.job_launcher.create_experiment_directory", return_value=str(tmp_path / "outputs")),
-        patch("subprocess.run", return_value=response),
+        patch("subprocess.run", return_value=response) as mock_run,
         caplog.at_level("ERROR"),
     ):
         job = SrtSlurmLauncher(config, workloads).launch(
@@ -1035,6 +1176,10 @@ def test_srt_slurm_launcher_reports_process_failure_before_parsing_json(tmp_path
         )
 
     assert job.job_id is None
+    if schema != 2:
+        assert 'SRT-Slurm recipes must declare schema: 2' in caplog.text
+        mock_run.assert_not_called()
+        return
     assert "srtctl apply exited with status 17: scheduler rejected request" in caplog.text
     assert "Invalid JSON" not in caplog.text
 
@@ -1071,34 +1216,88 @@ def test_srt_slurm_config_uses_gpu_type_fallback_without_gres(tmp_path):
     assert generated_config["use_gpus_per_node_directive"] is False
 
 
-def test_srt_slurm_launcher_rejects_scale_that_does_not_match_recipe(tmp_path):
+_PREFILL_DECODE_OVERLAID = (
+    "base:\n  resources:\n    gpus_per_node: 4\n    prefill_nodes: 1\n    decode_nodes: 9\noverride_validated: {}\n"
+)
+_SCHEMA_V2_OVERLAID = (
+    "base:\n"
+    "  schema: 2\n"
+    "  resources:\n    gpus_per_node: 4\n"
+    "  roles:\n    prefill:\n      nodes: 1\n    decode:\n      nodes: 2\n"
+    "override_wide:\n  roles:\n    decode:\n      nodes: 4\n"
+)
+
+
+@pytest.mark.parametrize(
+    "text, selector, gpus",
+    [
+        (_PREFILL_DECODE_OVERLAID, "override_validated", 40),
+        # a top-level TRT-LLM recipe
+        ("resources:\n  gpus_per_node: 4\n  prefill_nodes: 6\n  decode_nodes: 4\n", None, 40),
+        # schema 2: the nodes of each role, with a selector's role overrides applied
+        ("schema: 2\nresources:\n  gpus_per_node: 4\nroles:\n  agg:\n    nodes: 1\n    gpus: 4\n", None, 4),
+        (_SCHEMA_V2_OVERLAID, None, 12),
+        (_SCHEMA_V2_OVERLAID, "override_wide", 20),
+    ],
+)
+def test_srt_slurm_launcher_counts_recipe_gpus(tmp_path, text, selector, gpus):
     recipe = tmp_path / "recipe.yaml"
-    recipe.write_text(
-        "base:\n  resources:\n    gpus_per_node: 4\n    prefill_nodes: 1\n    decode_nodes: 9\noverride_validated: {}\n"
-    )
-
-    assert SrtSlurmLauncher._recipe_gpu_count(recipe, "override_validated") == 40
-    with pytest.raises(
-        ValueError,
-        match=r"recipe requests 40 GPUs, but LLMB --scale is 1.*--scale 40",
-    ):
-        SrtSlurmLauncher._validate_recipe_scale(recipe, "override_validated", 1)
+    recipe.write_text(text)
+    SrtSlurmLauncher._validate_recipe_scale(recipe, selector, gpus)
 
 
-def test_srt_slurm_launcher_counts_top_level_trtllm_recipe(tmp_path):
+@pytest.mark.parametrize(
+    "text, selector, error",
+    [
+        (_PREFILL_DECODE_OVERLAID, "override_validated", r"recipe requests 40 GPUs, but LLMB --scale is 1.*--scale 40"),
+        ("resources:\n  gpus_per_node: 4\n  nodes: 1\n", "override", "requires a recipe with a 'base' mapping"),
+        ("resources:\n  gpus_per_node: 0\n  nodes: 1\n", None, "resource 'gpus_per_node' must be a positive integer"),
+        (
+            "schema: 2\nresources:\n  gpus_per_node: 4\nroles:\n  agg:\n    gpus: 4\n",
+            None,
+            "role 'agg' must declare a positive integer 'nodes'",
+        ),
+    ],
+)
+def test_srt_slurm_launcher_rejects_recipe_topology_or_scale(tmp_path, text, selector, error):
     recipe = tmp_path / "recipe.yaml"
-    recipe.write_text("resources:\n  gpus_per_node: 4\n  prefill_nodes: 6\n  decode_nodes: 4\n")
+    recipe.write_text(text)
+    with pytest.raises(ValueError, match=error):
+        SrtSlurmLauncher._validate_recipe_scale(recipe, selector, 1)
 
-    assert SrtSlurmLauncher._recipe_gpu_count(recipe) == 40
-    SrtSlurmLauncher._validate_recipe_scale(recipe, None, 40)
 
+def test_srt_slurm_aliases_shared_downloads_for_this_gpu_type(tmp_path):
+    llmb_install = tmp_path / "install"
+    workload_dir = llmb_install / "workloads" / "inference_test"
+    shared = llmb_install / "datasets" / "shared-model"
+    image = llmb_install / "images" / "test-runtime.sqsh"
+    shared.mkdir(parents=True)
+    workload_dir.mkdir(parents=True)
+    image.parent.mkdir(parents=True)
+    image.touch()
+    metadata = {
+        "container": {"images": [{"url": "registry/test-runtime:1", "name": "test-runtime"}]},
+        "downloads": {
+            "huggingface": {
+                "repos": [
+                    {"target": "shared", "name": "shared-model", "when": {"gpu": ["gb300", "gb200"]}},
+                    {"target": "shared", "name": "h100-only", "when": {"gpu": ["h100"]}},
+                ]
+            }
+        },
+    }
 
-def test_srt_slurm_launcher_rejects_selector_for_top_level_recipe(tmp_path):
-    recipe = tmp_path / "recipe.yaml"
-    recipe.write_text("resources:\n  gpus_per_node: 4\n  nodes: 1\n")
+    model_paths, containers = SrtSlurmLauncher._artifact_aliases(metadata, llmb_install, workload_dir, "gb300")
 
-    with pytest.raises(ValueError, match="requires a recipe with a 'base' mapping"):
-        SrtSlurmLauncher._recipe_gpu_count(recipe, "override")
+    assert model_paths == {"shared-model": str(shared)}
+    assert containers == {"test-runtime": str(image)}
+    with pytest.raises(ValueError, match="declares no model aliases"):
+        SrtSlurmLauncher._artifact_aliases(
+            {**metadata, "downloads": {"huggingface": {"repos": metadata["downloads"]["huggingface"]["repos"][1:]}}},
+            llmb_install,
+            workload_dir,
+            "gb300",
+        )
 
 
 def test_create_launcher_unknown_type():
@@ -1553,15 +1752,16 @@ class TestConfiguredSbatchLauncherSegmentSize:
         assert env['NVL_DOMAIN'] == '72'
 
     @pytest.mark.parametrize(
-        "gpu_type,expected_nvl,expected_mbridge",
+        "gpu_type,expected_gpus_per_node,expected_nvl,expected_mbridge",
         [
-            ('vr', '72', 'vr200'),
-            ('h100', '8', 'h100'),
+            ('vr', '4', '72', 'vr200'),
+            ('h100', '8', '8', 'h100'),
         ],
     )
-    def test_gpu_env_vars(self, gpu_type, expected_nvl, expected_mbridge):
-        """Launch env exports NVL_DOMAIN and MBRIDGE_GPU_TYPE per GPU type."""
+    def test_gpu_env_vars(self, monkeypatch, gpu_type, expected_gpus_per_node, expected_nvl, expected_mbridge):
+        monkeypatch.delenv('GPUS_PER_NODE', raising=False)
         _, env = self._run_launch(gpu_type=gpu_type, scale=8)
+        assert env['GPUS_PER_NODE'] == expected_gpus_per_node
         assert env['NVL_DOMAIN'] == expected_nvl
         assert env['MBRIDGE_GPU_TYPE'] == expected_mbridge
 

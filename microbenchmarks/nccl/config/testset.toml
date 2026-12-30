@@ -3,7 +3,7 @@
 
 # NCCL Test Configuration
 # Platform srun/env (cpu-bind, NCCL_NET, IB SL, plugin) live in systems.toml.
-description = "NCCL 2.32.3 size-sweep tests: Legacy (-R0 -G10), Symmetric (-R2 -G10), CE (-R2 -x2); -b8 -e16G."
+description = "NCCL 2.31.2 size-sweep tests: Legacy (-R0 -G10), Symmetric (-R2 -G10), CE (-R2 -x2), GIN (-R2 -G10); -b8 -e16G."
 library_name = "nccl"
 testset_iterations = 1
 test_iterations = 1
@@ -136,3 +136,49 @@ NCCL_DEBUG_SUBSYS = "INIT,ENV,GRAPH,TUNING,NET"
 -d = "uint8"
 -R = 2
 -x = 2
+
+
+# --- GIN kernels: 8B-16G, -R2, CUDA graphs (-G10) ---
+# AllGather/ReduceScatter use the same flags as Symmetric (-R2 -G10) without
+# NCCL_SYM_CE_THRESHOLD. AlltoAll selects the device API implementation with -D3 or -D4
+# and uses -n10 and -dfloat. -D5 and -D6 are not included: they need nccl-tests >= 2.21.0
+
+[[test]]
+name = "all_gather_gin"
+binary = "all_gather_perf"
+envs_merge_strategy = "override"
+args_merge_strategy = "override"
+[test.sweep_args]
+-R = 2
+-G = 10
+
+[[test]]
+name = "reduce_scatter_gin"
+binary = "reduce_scatter_perf"
+envs_merge_strategy = "override"
+args_merge_strategy = "override"
+[test.sweep_args]
+-R = 2
+-G = 10
+
+[[test]]
+name = "alltoall_gin_d3"
+binary = "alltoall_perf"
+envs_merge_strategy = "override"
+args_merge_strategy = "override"
+[test.sweep_args]
+-n = 10
+-R = 2
+-G = 10
+-D = 3
+
+[[test]]
+name = "alltoall_gin_d4"
+binary = "alltoall_perf"
+envs_merge_strategy = "override"
+args_merge_strategy = "override"
+[test.sweep_args]
+-n = 10
+-R = 2
+-G = 10
+-D = 4

@@ -106,9 +106,7 @@ run:
           scales: [64,128,256,512]
     h100:
       model_configs:
-        - model_size: '405b'
-          dtypes:  ['bf16', 'fp8']
-          scales:  [1024]
         - model_size: '70b'
           dtypes:  ['bf16', 'fp8']
-          scales:  [64,128,256,512]
+          scales:  [64,128,256]
+          exact_scales: true

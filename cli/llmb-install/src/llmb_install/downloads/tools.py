@@ -99,7 +99,7 @@ def fetch_and_install_tools(
             verify_path = None
 
         if verify_path and os.path.exists(verify_path):
-            print(f"Skipping {tool_name} {version} -- already installed at {tool_install_dir}")
+            print(f"\nSkipping {tool_name} {version} -- already installed at {tool_install_dir}")
             continue
 
         print(f"\nInstalling {tool_name} {version}...")

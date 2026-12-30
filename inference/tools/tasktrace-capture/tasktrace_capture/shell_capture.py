@@ -35,6 +35,9 @@ MINI_SWE_TRACE_MODULE_NAME = "tasktrace_capture_miniswe_trace_env"
 MINI_SWE_TRACE_MODULE_FILE = f"{MINI_SWE_TRACE_MODULE_NAME}.py"
 MINI_SWE_TRACE_CLASS = f"{MINI_SWE_TRACE_MODULE_NAME}.BashTracingLocalEnvironment"
 COMMAND_ENV_NAME = "tasktrace_capture_command_env.json"
+RUNTIME_IMAGE_NAME = "tasktrace_capture_runtime_image.json"
+TASK_IMAGE_NAME = "tasktrace_capture_task_image.json"
+OPENSHELL_SUPERVISOR_CA_DIR = "/run/openshell-supervisor-ca/"
 SUPPORTED_TRACE_AGENTS = frozenset({"claude-code", "mini-swe-agent", "terminus", "terminus-1", "terminus-2"})
 
 
@@ -748,7 +751,24 @@ def _command_env(agent_dir: Path) -> dict[str, str] | None:
     env = _read_json_dict(agent_dir / COMMAND_ENV_NAME)
     if not env or not all(isinstance(value, str) for value in env.values()):
         return None
-    return env
+    return {
+        name: value
+        for name, value in env.items()
+        if not name.startswith("OPENSHELL_") and not value.startswith(OPENSHELL_SUPERVISOR_CA_DIR)
+    }
+
+
+def _runtime_image(trial_dir: Path) -> dict[str, object] | None:
+    """The image a runtime actually ran the trial on, when it differs from the task image."""
+    record = _read_json_dict(trial_dir / RUNTIME_IMAGE_NAME)
+    return record if isinstance(record.get("image"), str) else None
+
+
+def _task_image(trial_dir: Path) -> dict[str, str] | None:
+    """The digest-pinned image and platform the task container started from, if the runtime recorded them."""
+    record = _read_json_dict(trial_dir / TASK_IMAGE_NAME)
+    task_image = {key: value for key in ("image", "platform") if isinstance(value := record.get(key), str)}
+    return task_image or None
 
 
 def _trace_header(
@@ -765,6 +785,20 @@ def _trace_header(
     config = result.get("config")
     task = config.get("task") if isinstance(config, dict) else None
     actions = [record for record in timeline_records if record.get("record_type") == "action"]
+    environment = {
+        "shell": "/bin/bash",
+        "cwd": (mini_environment.get("cwd") if isinstance(mini_environment, dict) else None),
+        "env": (mini_environment.get("env") if isinstance(mini_environment, dict) else None),
+        "action_timeout_sec": (mini_environment.get("timeout") if isinstance(mini_environment, dict) else None),
+        "bash_env": bash_env,
+        "command_env": _command_env(agent_dir),
+    }
+    task_image = _task_image(agent_dir.parent)
+    if task_image is not None:
+        environment["task_image"] = task_image
+    runtime_image = _runtime_image(agent_dir.parent)
+    if runtime_image is not None:
+        environment["runtime_image"] = runtime_image
     return {
         "record_type": "trace",
         "schema_version": TRACE_SCHEMA_VERSION,
@@ -772,14 +806,7 @@ def _trace_header(
         "task_name": result.get("task_name"),
         "task_checksum": result.get("task_checksum"),
         "task": task if isinstance(task, dict) else None,
-        "environment": {
-            "shell": "/bin/bash",
-            "cwd": (mini_environment.get("cwd") if isinstance(mini_environment, dict) else None),
-            "env": (mini_environment.get("env") if isinstance(mini_environment, dict) else None),
-            "action_timeout_sec": (mini_environment.get("timeout") if isinstance(mini_environment, dict) else None),
-            "bash_env": bash_env,
-            "command_env": _command_env(agent_dir),
-        },
+        "environment": environment,
         "reward": _trace_reward(result),
         "verifier_result": result.get("verifier_result"),
         "replay_supported": bool(actions),

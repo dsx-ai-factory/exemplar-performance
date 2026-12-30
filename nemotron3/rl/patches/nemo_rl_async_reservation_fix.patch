@@ -1,0 +1,166 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# NeMo-RL async trajectory collector reservation fix (NVBugs 7341784).
+#
+# AsyncTrajectoryCollector could release a target's reservation while its
+# prompt-group workers were still being dispatched. Gap-filling then
+# re-reserved the target and over-spawned workers, filling the replay buffer
+# with future-target groups so training stalled indefinitely.
+#
+# launch.sh applies this to the per-experiment code snapshot of the pinned
+# nemo-rl commit (79bca546) and mounts the patched async_utils.py into the
+# container. Upstream PR: NVIDIA-NeMo/RL llmb-super-v3 (commit bc83378f).
+# Remove this patch once the nemo-rl pin includes the fix.
+#
+diff --git a/nemo_rl/algorithms/async_utils.py b/nemo_rl/algorithms/async_utils.py
+index 613f77e..571412f 100644
+--- a/nemo_rl/algorithms/async_utils.py
++++ b/nemo_rl/algorithms/async_utils.py
+@@ -573,6 +573,11 @@ class AsyncTrajectoryCollector:
+         self._buffered_per_target: dict[int, int] = {}
+         self._completed_per_target: dict[int, int] = {}  # Prompt-group completions (counts once per prompt_idx; success + failure)
+         self._counter_lock: _threading.Lock = _threading.Lock()
++        # Targets whose dispatch loop in _process_batch is still running. A worker
++        # must not release the reservation while its target is still being
++        # dispatched: completed >= spawned can hold transiently (e.g. 1/1) before
++        # the remaining prompt groups have been started.
++        self._dispatching_targets: set[int] = set()
+ 
+     def _calculate_target_weights(self, generation_weight_version: int) -> list[int]:
+         """Calculate target weight versions for given generation weight version.
+@@ -876,50 +881,58 @@ class AsyncTrajectoryCollector:
+                     f"🎯 Generating for target weight {target_weight} from generation_weight_version {generation_weight_version}"
+                 )
+ 
+-            # Generate for needed prompts in this batch for the target weight
+-            for prompt_idx in range(num_prompts_to_generate):
+-                # Wait for refit to complete if in progress
+-                if not self._refit_pause_cleared.is_set() and self.running:
+-                    with self._threads_lock:
+-                        active_threads = len(self._inflight_threads)
+-                    print(
+-                        f"⏸️ Waiting for refit to complete before starting new generation ({active_threads} threads still active)"
+-                    )
+-                    print(
+-                        "   Note: With vLLM V1 async engine, active threads can complete during weight update"
+-                    )
+-                    self._refit_pause_cleared.wait()
++            # Hold the reservation for the whole dispatch loop: workers may not
++            # release it until every planned prompt group has been started.
++            with self._counter_lock:
++                self._dispatching_targets.add(target_weight)
++            try:
++                # Generate for needed prompts in this batch for the target weight
++                for prompt_idx in range(num_prompts_to_generate):
++                    # Wait for refit to complete if in progress
++                    if not self._refit_pause_cleared.is_set() and self.running:
++                        with self._threads_lock:
++                            active_threads = len(self._inflight_threads)
++                        print(
++                            f"⏸️ Waiting for refit to complete before starting new generation ({active_threads} threads still active)"
++                        )
++                        print(
++                            "   Note: With vLLM V1 async engine, active threads can complete during weight update"
++                        )
++                        self._refit_pause_cleared.wait()
+ 
+-                    # After refit finishes if weight version has updated, reflect that in the new trajectories
+-                    generation_weight_version = self.current_weight_version
++                        # After refit finishes if weight version has updated, reflect that in the new trajectories
++                        generation_weight_version = self.current_weight_version
+ 
+-                single_prompt_batch = batch.slice(prompt_idx, prompt_idx + 1)
+-                repeated_batch = single_prompt_batch.repeat_interleave(num_generations)
++                    single_prompt_batch = batch.slice(prompt_idx, prompt_idx + 1)
++                    repeated_batch = single_prompt_batch.repeat_interleave(num_generations)
+ 
+-                self._inflight_sema.acquire()
+-                worker = _threading.Thread(
+-                    target=self._run_prompt_group_worker,
+-                    args=(
+-                        repeated_batch,
+-                        generation_weight_version,
+-                        target_weight,
+-                        prompt_idx,
+-                    ),
+-                    daemon=True,
+-                )
+-                with self._threads_lock:
+-                    self._inflight_threads.add(worker)
+-                worker.start()
+-
+-                # Debug: track spawned workers per target weight
+-                with self._counter_lock:
+-                    self._spawned_per_target[target_weight] = (
+-                        self._spawned_per_target.get(target_weight, 0) + 1
++                    self._inflight_sema.acquire()
++                    worker = _threading.Thread(
++                        target=self._run_prompt_group_worker,
++                        args=(
++                            repeated_batch,
++                            generation_weight_version,
++                            target_weight,
++                            prompt_idx,
++                        ),
++                        daemon=True,
+                     )
+-                    if prompt_idx == num_prompts_to_generate - 1:  # Last prompt being generated
+-                        print(
+-                            f"📊 DEBUG: Spawned {self._spawned_per_target.get(target_weight, 0)} workers for target_weight={target_weight}"
++                    with self._threads_lock:
++                        self._inflight_threads.add(worker)
++                    worker.start()
++
++                    # Debug: track spawned workers per target weight. A worker may finish
++                    # before this increment; _dispatching_targets keeps it from releasing.
++                    with self._counter_lock:
++                        self._spawned_per_target[target_weight] = (
++                            self._spawned_per_target.get(target_weight, 0) + 1
+                         )
++                        if prompt_idx == num_prompts_to_generate - 1:  # Last prompt being generated
++                            print(
++                                f"📊 DEBUG: Spawned {self._spawned_per_target.get(target_weight, 0)} workers for target_weight={target_weight}"
++                            )
++            finally:
++                self._finish_dispatch(target_weight)
+ 
+             self._cleanup_finished_threads()
+ 
+@@ -929,6 +942,24 @@ class AsyncTrajectoryCollector:
+ 
+             traceback.print_exc()
+ 
++    def _finish_dispatch(self, target_weight: int) -> None:
++        """End the dispatch phase for a target and release its reservation if
++        every started worker has already completed (or none were started)."""
++        with self._counter_lock:
++            self._dispatching_targets.discard(target_weight)
++            completed_count = self._completed_per_target.get(target_weight, 0)
++            spawned_count = self._spawned_per_target.get(target_weight, 0)
++            buffered_count = self._buffered_per_target.get(target_weight, 0)
++            should_release = completed_count >= spawned_count
++        if should_release:
++            with self._generation_check_lock:
++                if target_weight in self._generating_targets:
++                    self._generating_targets.discard(target_weight)
++                    print(
++                        f"🧹 Released reservation for target weight {target_weight} "
++                        f"after dispatch (all {spawned_count} workers completed, {buffered_count} buffered)"
++                    )
++
+     def get_weight_version(self) -> int:
+         return self.current_weight_version
+ 
+@@ -1234,7 +1265,10 @@ class AsyncTrajectoryCollector:
+                 completed_count = self._completed_per_target[target_weight_version]
+                 spawned_count = self._spawned_per_target.get(target_weight_version, 0)
+                 buffered_count = self._buffered_per_target.get(target_weight_version, 0)
+-                should_release = (completed_count >= spawned_count)
++                should_release = (
++                    completed_count >= spawned_count
++                    and target_weight_version not in self._dispatching_targets
++                )
+ 
+             if should_release:
+                 with self._generation_check_lock:

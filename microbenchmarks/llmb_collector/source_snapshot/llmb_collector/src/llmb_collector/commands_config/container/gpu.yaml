@@ -16,6 +16,7 @@
 commands:
   container_nvidia_smi:
     description: NVIDIA GPU status and configuration inside the container.
+    parser: nvidia_smi
     argv:
       - nvidia-smi
       - -q

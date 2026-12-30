@@ -16,6 +16,14 @@
 commands:
   nvidia_smi:
     description: NVIDIA GPU status and configuration.
+    parser: nvidia_smi
     argv:
       - nvidia-smi
       - -q
+  nvidia_smi_topology:
+    description: GPU and NIC topology, including NVLink, PCIe and NUMA affinity.
+    parser: null
+    argv:
+      - bash
+      - -c
+      - "set -o pipefail; nvidia-smi topo -m | sed 's/\\x1b\\[[0-9;]*m//g'"

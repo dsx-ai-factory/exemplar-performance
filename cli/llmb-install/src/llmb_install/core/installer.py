@@ -9,6 +9,8 @@ LLMB workload installation process, from configuration gathering to final instal
 
 import argparse
 import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,7 +32,7 @@ from llmb_install.config.system import (
     save_install_state,
     save_system_config,
 )
-from llmb_install.constants import EXIT_CANCELLED, EXIT_ERROR, NVL_DOMAINS_BY_GPU
+from llmb_install.constants import EXIT_CANCELLED, EXIT_ERROR, NVCRE_URL, NVL_DOMAINS_BY_GPU
 from llmb_install.core.dependency import (
     _resolve_dependencies,
     clone_git_repos,
@@ -46,9 +48,10 @@ from llmb_install.core.workload import (
     missing_environment_prompts,
     run_setup_tasks,
 )
-from llmb_install.downloads.compute_uv import setup_compute_uv_binaries
+from llmb_install.downloads.compute_uv import setup_compute_managed_python, setup_compute_uv_binaries
 from llmb_install.downloads.huggingface import download_huggingface_files_for_workloads
 from llmb_install.downloads.image import fetch_container_images, get_required_images
+from llmb_install.downloads.nvcrectl import ensure_nvcrectl
 from llmb_install.downloads.tools import fetch_and_install_tools, get_required_tools
 from llmb_install.environment.cache import setup_cache_directories
 from llmb_install.environment.venv_manager import (
@@ -83,48 +86,7 @@ from llmb_install.utils.filesystem import (
 from llmb_install.utils.git import ensure_git_lfs_configured, is_git_lfs_installed
 from llmb_install.utils.install_summary import write_install_summary_file
 from llmb_install.utils.logging import get_logger, setup_logging
-
-
-def _nvcrectl_setup_init(
-    namespace: 'Optional[str]' = None,
-    kubeconfig: 'Optional[str]' = None,
-    chart_version: 'Optional[str]' = None,
-) -> None:
-    """Run ``nvcrectl setup init`` to initialise the nvcre environment.
-
-    nvcre (https://github.com/NVIDIA/cluster-readiness-engine) is open source
-    and its Helm chart is public on GHCR, so no registry credential is needed
-    for the chart pull.
-    """
-    import shutil
-    import subprocess
-
-    print("\nInitialising nvcrectl.")
-    print("---------------------")
-
-    if shutil.which("nvcrectl") is None:
-        print("  ⚠️  'nvcrectl' not found on PATH. Install it before submitting WorkloadRuns.")
-        return
-
-    cmd = ["nvcrectl", "setup", "init"]
-    if kubeconfig:
-        cmd += ["--kubeconfig", kubeconfig]
-    if chart_version:
-        cmd += ["--version", chart_version]
-
-    # Run setup init interactively so the user sees and can respond to prompts.
-    result = subprocess.run(cmd, text=True)
-
-    if result.returncode != 0:
-        print(f"  ⚠️  'nvcrectl setup init' exited with code {result.returncode}.")
-        if not chart_version:
-            print(
-                "      If the error mentions a dev build with no chart on GHCR, re-run llmb-install\n"
-                "      and provide a published chart version when prompted, or add\n"
-                "      'nvcrectl_chart_version: <version>' to your cluster_config.yaml."
-            )
-    else:
-        print("  ✓ nvcrectl setup init completed.")
+from llmb_install.utils.memory import allocator_diagnostic
 
 
 class _ResumeExecutionError(BaseException):
@@ -765,6 +727,10 @@ class Installer:
         except Exception as e:
             raise _ResumeExecutionError(e) from e
 
+    def _needs_git_lfs(self, args: argparse.Namespace, state_result) -> bool:
+        """--record and express --list-workloads clone nothing, unless a saved installation resumes first."""
+        return bool(args.play or state_result or not (args.record or getattr(args, 'list_workloads', False)))
+
     def run(self, args: argparse.Namespace) -> None:
         """Run the installer with the given arguments.
 
@@ -774,29 +740,31 @@ class Installer:
         # Set up logging based on verbose flag
         log_level = "DEBUG" if args.verbose else "INFO"
         setup_logging(level=log_level)
-
-        # Check for Git LFS availability
-        if not is_git_lfs_installed():
-            print("\nError: Git LFS is not installed.")
-            print("Some recipes require Git LFS for downloading large files.")
-            print("\nPlease install Git LFS:")
-            print("  - Ubuntu/Debian: sudo apt-get install git-lfs")
-            print("  - RHEL/CentOS: sudo yum install git-lfs")
-            print("\nFor more information, visit: https://git-lfs.com/")
-            raise SystemExit(EXIT_ERROR) from None
-
-        # Ensure Git LFS is configured
-        try:
-            ensure_git_lfs_configured()
-        except Exception as e:
-            print(f"\nError: Failed to configure Git LFS: {e}")
-            print("Please run 'git lfs install' manually and try again.")
-            raise SystemExit(EXIT_ERROR) from e
+        self.logger.debug("Allocator setup: %s", allocator_diagnostic())
 
         # Check for resume state BEFORE loading workloads
         # This ensures we load from the correct repository location (llmb_repo copy vs original)
         state_result = load_install_state()
         resume_config = None  # Track resume config for error handling
+
+        if self._needs_git_lfs(args, state_result):
+            # Check for Git LFS availability
+            if not is_git_lfs_installed():
+                print("\nError: Git LFS is not installed.")
+                print("Some recipes require Git LFS for downloading large files.")
+                print("\nPlease install Git LFS:")
+                print("  - Ubuntu/Debian: sudo apt-get install git-lfs")
+                print("  - RHEL/CentOS: sudo yum install git-lfs")
+                print("\nFor more information, visit: https://git-lfs.com/")
+                raise SystemExit(EXIT_ERROR) from None
+
+            # Ensure Git LFS is configured
+            try:
+                ensure_git_lfs_configured()
+            except Exception as e:
+                print(f"\nError: Failed to configure Git LFS: {e}")
+                print("Please run 'git lfs install' manually and try again.")
+                raise SystemExit(EXIT_ERROR) from e
 
         if state_result:
             config, _, _, _ = state_result  # Unpack with new existing_cluster_config field
@@ -966,10 +934,14 @@ class Installer:
         print(f"Environment type: {config.venv_type}")
         print(f"Install path: {config.install_path}")
         print(f"GPU type: {config.gpu_type}")
+        print(f"Cluster type: {config.execution_target}")
         print(f"Node architecture: {config.node_architecture}")
         if config.nvl_domain is not None:
             print(f"NVLink domain: NVL{config.nvl_domain}")
-        print(f"Install method: {config.image_download_method}")
+        if config.execution_target == ExecutionTarget.KUBERNETES:
+            print(f"Namespace: {config.kubernetes.namespace}")
+        else:
+            print(f"Image download method: {config.image_download_method}")
         print(f"Selected workloads: {', '.join(config.selected_workloads)}")
         print()
 
@@ -987,6 +959,7 @@ class Installer:
             config,
             filtered_workloads,
             is_resume=False,  # Fresh headless installation
+            allow_nvcre_prompt=False,
         )
 
     def _run_record_mode(self, args: argparse.Namespace) -> None:
@@ -1272,7 +1245,7 @@ class Installer:
                 target_label = 'Kubernetes' if execution_target == ExecutionTarget.KUBERNETES else 'Slurm'
 
                 print(f"\nExisting installation detected at {install_path} ({gpu_type.upper()})")
-                print(f"  Execution target: {target_label}")
+                print(f"  Cluster type: {target_label}")
                 print(f"  Currently installed: {', '.join(installed_workloads)}")
                 print()
 
@@ -1379,7 +1352,7 @@ class Installer:
             from llmb_install.ui.prompts.kubernetes import prompt_kubernetes_info
 
             slurm_config = None
-            k8s_result = prompt_kubernetes_info(ui, defaults.get('kubernetes'), express_mode=False)
+            k8s_result = prompt_kubernetes_info(ui, defaults.get('kubernetes'), record_mode=record_mode)
             if not k8s_result:
                 print("\nInstallation cancelled.")
                 raise SystemExit(EXIT_CANCELLED)
@@ -1422,8 +1395,6 @@ class Installer:
         # Resolve GPU-specific images/repos
         filtered_workloads = resolve_gpu_overrides(filtered_workloads, gpu_type)
 
-        # For Slurm installs, ask where image/dataset downloads run.
-        # Kubernetes skips downloads entirely so this choice does not apply.
         if is_kubernetes:
             image_download_method = 'local'
         else:
@@ -1711,11 +1682,15 @@ class Installer:
         locked_prefix = "🔒 " if is_resume else ""
         print(f"{locked_prefix}Install Path: {config.install_path}")
         print(f"{locked_prefix}GPU Type: {config.gpu_type}")
+        print(f"{locked_prefix}Cluster Type: {config.execution_target}")
         print(f"{locked_prefix}Node Architecture: {config.node_architecture}")
         if config.nvl_domain is not None:
             print(f"{locked_prefix}NVLink Domain: NVL{config.nvl_domain}")
         print(f"{locked_prefix}Virtual Environment: {config.venv_type}")
-        print(f"Install Mode: {config.image_download_method}")
+        if config.execution_target == ExecutionTarget.KUBERNETES:
+            print(f"{locked_prefix}Namespace: {config.kubernetes.namespace}")
+        else:
+            print(f"Image Download Method: {config.image_download_method}")
 
         if config.slurm:
             print(f"SLURM Account: {config.slurm.account}")
@@ -2019,14 +1994,14 @@ class Installer:
         # Display summary of saved configuration first
         ui.print_section("Express Mode Configuration Summary")
         ui.log(f"GPU Type: {system_config.gpu_type.upper()}")
+        ui.log(f"Cluster Type: {system_config.execution_target}")
         ui.log(f"Architecture: {system_config.node_architecture}")
         ui.log("Environment: uv")
         if use_kubernetes:
-            ui.log("Install Method: kubernetes")
             if system_config.kubernetes:
                 ui.log(f"Namespace: {system_config.kubernetes.namespace}")
         else:
-            ui.log(f"Install Method: {system_config.image_download_method}")
+            ui.log(f"Image Download Method: {system_config.image_download_method}")
             if system_config.slurm:
                 ui.log(f"SLURM Account: {system_config.slurm.account}")
                 ui.log(f"GPU Partition: {system_config.slurm.gpu_partition}")
@@ -2420,6 +2395,76 @@ class Installer:
         except Exception as e:
             print(f"Warning: Could not update installation state: {e}")
 
+    def _ensure_nvcre(
+        self, install_config: InstallConfig, kubernetes: KubernetesConfig, allow_prompt: bool
+    ) -> str | None:
+        """Check the selected cluster, with an optional administrator-approved setup attempt."""
+        heading = "Checking NVCRE (Kubernetes)"
+        print(f"\n{heading}\n{'-' * len(heading)}")
+        client = ensure_nvcrectl(install_config.install_path)
+        kubeconfig = os.path.expanduser(kubernetes.kubeconfig) if kubernetes.kubeconfig else None
+        instructions = f"Ask your cluster admin to configure NVCRE before continuing: {NVCRE_URL}"
+        interactive = allow_prompt and sys.stdin.isatty()
+
+        def check_readiness() -> str | None:
+            problem = check_kubernetes_prerequisites(kubeconfig)
+            if problem is None:
+                print("  ✓ NVCRE WorkloadRun CRD and controller are ready.")
+            return problem
+
+        def choose_action(problem: str, offer_setup: bool) -> str | None:
+            if offer_setup and kubernetes.run_nvcrectl_init:
+                print(f"{problem} {instructions}")
+                return "setup"
+            if not interactive:
+                return "continue" if kubernetes.allow_unready_nvcre else "abort"
+
+            print(f"{problem} {instructions}")
+            choices = [
+                {"name": "Abort installation", "value": "abort"},
+                {"name": "Continue anyway (Kubernetes workloads may fail)", "value": "continue"},
+            ]
+            if offer_setup:
+                choices.insert(0, {"name": "Run 'nvcrectl setup init' (requires admin access)", "value": "setup"})
+            ui = self.create_ui('rich' if install_config.ui_mode == 'rich' else 'simple')
+            return ui.prompt_select("How would you like to proceed?", choices=choices, default="abort")
+
+        print("\nChecking the WorkloadRun CRD and NVCRE controller on the cluster...")
+        problem = check_readiness()
+        if problem is None:
+            return kubeconfig
+
+        problem = f"NVCRE is not ready: {problem}"
+        action = choose_action(problem, offer_setup=True)
+        if action == "setup":
+            cmd = [client, "setup", "init"]
+            if kubeconfig:
+                cmd += ["--kubeconfig", kubeconfig]
+            if kubernetes.nvcrectl_chart_version:
+                cmd += ["--version", kubernetes.nvcrectl_chart_version]
+            if not interactive:
+                cmd += ["--auto-approve"]
+            try:
+                subprocess.run(cmd, check=True)
+            except subprocess.CalledProcessError as e:
+                raise RuntimeError(f"'nvcrectl setup init' failed (exit {e.returncode}). {instructions}") from e
+            except OSError as e:
+                raise RuntimeError(f"Could not run 'nvcrectl setup init': {e}. {instructions}") from e
+
+            problem = check_readiness()
+            if problem is None:
+                return kubeconfig
+            problem = f"NVCRE is still not ready after setup: {problem}"
+            action = choose_action(problem, offer_setup=False)
+
+        if action != "continue":
+            raise RuntimeError(f"{problem} {instructions}")
+        print(
+            f"  Warning: Continuing installation: {problem} Kubernetes workloads may fail. "
+            f"Ask your cluster admin to configure NVCRE before launching workloads: {NVCRE_URL}"
+        )
+        return kubeconfig
+
     def _perform_installation(
         self,
         install_config: InstallConfig,
@@ -2428,6 +2473,7 @@ class Installer:
         existing_completed_workloads: Optional[List[str]] = None,
         existing_workload_venvs: Optional[Dict[str, str]] = None,
         existing_cluster_config: Optional[Dict[str, Any]] = None,
+        allow_nvcre_prompt: bool = True,
     ) -> None:
         """Perform the actual installation process.
 
@@ -2459,6 +2505,7 @@ class Installer:
 
             existing_cluster_config: Original cluster_config.yaml contents (incremental installs only).
                 Preserved and merged with new workloads when adding to an existing installation.
+            allow_nvcre_prompt: Whether to offer an interactive NVCRE setup if the cluster is not ready.
 
         Usage Scenarios:
             Fresh install (interactive/headless/express):
@@ -2497,12 +2544,16 @@ class Installer:
 
         # Initialize state tracking for resume functionality
         completed_workloads = existing_completed_workloads[:] if existing_completed_workloads else []
+        is_kubernetes = install_config.execution_target == ExecutionTarget.KUBERNETES
+        kubernetes = install_config.kubernetes
+        needs_pull_secrets = bool(
+            is_kubernetes and kubernetes and kubernetes.image_pull_secrets and kubernetes.ngc_api_key
+        )
 
-        # Save initial state (if not dev mode)
-        if not install_config.dev_mode:
+        def save_initial_state() -> None:
+            if install_config.dev_mode:
+                return
             try:
-                # Save initial state BEFORE directory creation so if makedirs fails,
-                # we still have state for resume.
                 # Include existing workload venvs so that resumed installs preserve
                 # venv paths for previously completed workloads in the state file.
                 initial_venvs = dict(existing_workload_venvs) if existing_workload_venvs else {}
@@ -2511,6 +2562,11 @@ class Installer:
             except Exception as e:
                 print(f"Warning: Could not initialize state tracking: {e}")
                 # Continue with installation even if state tracking fails
+
+        # Checkpoint early unless we still need the unsaved NGC key to create pull secrets.
+        if not needs_pull_secrets:
+            save_initial_state()
+
         # Setup install directory structure
         os.makedirs(install_config.install_path, exist_ok=True)
         os.makedirs(os.path.join(install_config.install_path, "images"), exist_ok=True)
@@ -2521,9 +2577,8 @@ class Installer:
         os.makedirs(os.path.join(install_config.install_path, "bin"), exist_ok=True)
 
         create_llmb_run_symlink(install_config.install_path)
-        is_kubernetes = install_config.execution_target == ExecutionTarget.KUBERNETES
         slurm_info = {'slurm': install_config.slurm.model_dump()} if install_config.slurm else {}
-        kubernetes_info = install_config.kubernetes.model_dump() if install_config.kubernetes else None
+        kubernetes_info = kubernetes.model_dump() if kubernetes else None
 
         # Kubernetes target: workloads run as nvcre WorkloadRun custom resources, so
         # the container image, HuggingFace assets, and profiling tools are provisioned
@@ -2532,17 +2587,17 @@ class Installer:
         # install machinery, since launch.sh runs setup_experiment.py on the launch
         # node. Preflight the cluster before the standard install flow.
         if is_kubernetes:
-            crd_ok = check_kubernetes_prerequisites(kubernetes_info.get('kubeconfig'))
-            ngc_api_key = install_config.kubernetes.ngc_api_key or ''
-            if ngc_api_key and kubernetes_info.get('image_pull_secrets'):
+            kubeconfig = self._ensure_nvcre(install_config, kubernetes, allow_nvcre_prompt)
+            if needs_pull_secrets:
                 from llmb_install.cluster.kubernetes import create_image_pull_secrets
 
                 create_image_pull_secrets(
                     secret_names=kubernetes_info['image_pull_secrets'],
-                    ngc_api_key=ngc_api_key,
+                    ngc_api_key=kubernetes.ngc_api_key,
                     namespace=kubernetes_info.get('namespace', 'default'),
-                    kubeconfig=kubernetes_info.get('kubeconfig'),
+                    kubeconfig=kubeconfig,
                 )
+                save_initial_state()
             hf_token = install_config.environment_vars.get('HF_TOKEN', '')
             if hf_token:
                 from llmb_install.cluster.kubernetes import create_hf_token_secret
@@ -2554,29 +2609,16 @@ class Installer:
                     hf_token=hf_token,
                     namespace=kubernetes_info.get('namespace', 'default'),
                     secret_key=hf_secret_key,
-                    kubeconfig=kubernetes_info.get('kubeconfig'),
+                    kubeconfig=kubeconfig,
                 )
                 if ok:
                     install_config.environment_vars.pop('HF_TOKEN', None)
                     kubernetes_info['hf_token_secret_name'] = hf_secret_name
                     kubernetes_info['hf_token_secret_key'] = hf_secret_key
-            # Run nvcrectl setup init if explicitly requested OR if the CRD was
-            # not found (meaning nvcre is not yet installed on the cluster).
-            if kubernetes_info.get('run_nvcrectl_init', False) or not crd_ok:
-                if not crd_ok and not kubernetes_info.get('run_nvcrectl_init', False):
-                    print("\n⚠️  CRD not found — running 'nvcrectl setup init' to install nvcre.")
-                _nvcrectl_setup_init(
-                    namespace=kubernetes_info.get('namespace'),
-                    kubeconfig=kubernetes_info.get('kubeconfig'),
-                    chart_version=kubernetes_info.get('nvcrectl_chart_version'),
-                )
-            else:
-                print("\nSkipping 'nvcrectl setup init' (nvcre CRD already present).")
-                print(
-                    "\nKubernetes install: skipping image, HuggingFace asset, and tool setup (provisioned in-cluster)."
-                )
+            print("\nKubernetes install: skipping image, HuggingFace asset, and tool setup (provisioned in-cluster).")
         else:
             setup_compute_uv_binaries(install_config.install_path, install_config.node_architecture)
+            setup_compute_managed_python(install_config.install_path, install_config.node_architecture)
 
             print("\nDownloading required container images.")
             print("--------------------------------")
@@ -2618,7 +2660,6 @@ class Installer:
                 print("\nRequired tools:")
                 for tool_name, version in sorted(required_tools):
                     print(f"  - {tool_name}: {version}")
-                print("\n")
                 fetch_and_install_tools(required_tools, install_config.install_path, install_config.node_architecture)
 
         # Initialize with existing venvs so that state saves during resume always

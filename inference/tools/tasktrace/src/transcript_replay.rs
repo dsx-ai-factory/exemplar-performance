@@ -806,29 +806,29 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), ReplayError> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CpuUsage {
-    user_sec: f64,
-    system_sec: f64,
+pub(crate) struct CpuUsage {
+    pub(crate) user_sec: f64,
+    pub(crate) system_sec: f64,
 }
 
 impl CpuUsage {
-    fn difference(self, earlier: CpuUsage) -> CpuUsage {
+    pub(crate) fn difference(self, earlier: CpuUsage) -> CpuUsage {
         CpuUsage {
             user_sec: self.user_sec - earlier.user_sec,
             system_sec: self.system_sec - earlier.system_sec,
         }
     }
 
-    fn total(self) -> f64 {
+    pub(crate) fn total(self) -> f64 {
         self.user_sec + self.system_sec
     }
 }
 
-fn timeval_seconds(value: libc::timeval) -> f64 {
+pub(crate) fn timeval_seconds(value: libc::timeval) -> f64 {
     value.tv_sec as f64 + value.tv_usec as f64 / 1_000_000.0
 }
 
-fn get_rusage(who: libc::c_int) -> io::Result<libc::rusage> {
+pub(crate) fn get_rusage(who: libc::c_int) -> io::Result<libc::rusage> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } == 0 {
         Ok(unsafe { usage.assume_init() })
@@ -895,13 +895,10 @@ fn scheduler_affinity() -> Result<Vec<u64>, ReplayError> {
     if result != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let mut cpus = Vec::new();
-    for cpu in 0..libc::CPU_SETSIZE as usize {
-        if unsafe { libc::CPU_ISSET(cpu, &set) } {
-            cpus.push(cpu as u64);
-        }
-    }
-    Ok(cpus)
+    Ok(crate::run_host::cpu_set_ids(&set)
+        .into_iter()
+        .map(u64::from)
+        .collect())
 }
 
 struct CgroupCpuMeter {

@@ -56,7 +56,7 @@ fn rejects_effectful_mapped_callbacks_before_any_replay_work() {
 }
 
 #[test]
-fn literal_mapped_callbacks_are_rejected_before_execution() {
+fn preserves_literal_mapped_callback_presentation() {
     for body in [
         "return tools.exec_command({cmd});",
         "const r=await tools.exec_command({cmd}); return {output:r.output,label:'literal'};",
@@ -82,9 +82,15 @@ fn literal_mapped_callbacks_are_rejected_before_execution() {
             .args(["--pacing", "unpaced"])
             .output()
             .unwrap();
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("not supported in release 26.10"));
-        assert!(!tmp.path().join("report.json").exists());
-        assert!(!tmp.path().join("marker").exists());
+        // Missing source outcome still returns 1, but supported work executes.
+        assert!(
+            tmp.path().join("report.json").exists(),
+            "{body}: {:?}",
+            output
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("marker")).unwrap(),
+            "ORIGINAL"
+        );
     }
 }
