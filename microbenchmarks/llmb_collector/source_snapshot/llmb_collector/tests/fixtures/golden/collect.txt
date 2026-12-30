@@ -1,0 +1,167 @@
+Collected at: 2026-10-31T20:50:03.893253+00:00
+
+=== System (host) ===
+--- lscpu ---
+{"lscpu": [{"field": "CPU(s):", "data": "8"}]}
+
+
+--- nvidia_smi ---
+(no output)
+
+--- nvidia_smi_topology ---
+output of bash -c set -o pipefail; nvidia-smi topo -m | sed 's/\x1b\[[0-9;]*m//g'
+	second line
+
+
+--- lspci ---
+output of lspci -v
+	second line
+
+
+--- free ---
+output of free -h --si
+	second line
+
+
+--- numa_topology ---
+output of numactl -H
+	second line
+
+
+--- page_size ---
+output of getconf PAGE_SIZE
+	second line
+
+
+--- numa_balancing ---
+output of sysctl -n kernel.numa_balancing
+	second line
+
+
+--- dmi ---
+output of grep -s -H . /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/product_family /sys/class/dmi/id/product_version /sys/class/dmi/id/bios_vendor /sys/class/dmi/id/bios_version /sys/class/dmi/id/bios_date /sys/class/dmi/id/chassis_type /sys/class/dmi/id/board_vendor /sys/class/dmi/id/board_name
+	second line
+
+
+--- hostnamectl ---
+output of hostnamectl --json=pretty
+	second line
+
+
+--- lsb_release ---
+output of lsb_release -a
+	second line
+
+
+--- os_release ---
+output of sh -c if [ -e /etc/os-release ]; then cat /etc/os-release; else cat /usr/lib/os-release; fi
+	second line
+
+
+--- uname ---
+output of uname -s -r -v -m
+	second line
+
+
+--- kernel_cmdline ---
+output of cat /proc/cmdline
+	second line
+
+
+--- virtualization ---
+output of sh -c output=$(systemd-detect-virt); status=$?; if [ -n "$output" ]; then printf '%s\n' "$output"; fi; if [ "$status" -eq 1 ] && [ "$output" = none ]; then exit 0; fi; exit "$status"
+	second line
+
+
+--- smmu_messages ---
+output of bash -c set -o pipefail; dmesg | awk 'tolower($0) ~ /smmu|cmdqv|nvda200c/ && tolower($0) !~ /command line:|unknown kernel command line parameters/'
+	second line
+
+
+--- enroot_version ---
+output of enroot version
+	second line
+
+
+--- sinfo_version ---
+output of sinfo --version
+	second line
+
+
+--- slurm_topology_config ---
+output of bash -c set -o pipefail; scontrol show config | { grep -Ei '^[[:space:]]*(TopologyPlugin|TopologyParam)[[:space:]]*=' || test "$?" -eq 1; }
+	second line
+
+
+--- lsblk ---
+output of lsblk -O --json
+	second line
+
+
+=== Container ===
+--- container_nvidia_smi ---
+(no output)
+
+--- container_dpkg_libnccl2 ---
+(no output)
+
+--- container_python3_version ---
+output of python3 --version
+	second line
+
+
+=== Network ===
+--- ibstat ---
+output of ibstat
+	second line
+
+
+--- ibstat_list ---
+output of ibstat -l
+	second line
+
+
+--- ibv_devices ---
+output of ibv_devices
+	second line
+
+
+--- ibv_devinfo ---
+output of ibv_devinfo
+	second line
+
+
+--- ibv_devinfo_verbose ---
+output of ibv_devinfo -v
+	second line
+
+
+--- rdma_link ---
+output of rdma link
+	second line
+
+
+--- rdma_dev ---
+output of rdma dev
+	second line
+
+
+--- rdma_statistic ---
+output of rdma statistic
+	second line
+
+
+--- ip ---
+output of ip link
+	second line
+
+
+--- ethtool ---
+output of bash -c ls -1 /sys/class/net | xargs -I{} ethtool {}
+	second line
+
+
+=== Env ===
+CUDA_VISIBLE_DEVICES=0,1
+SLURM_JOB_ID=123456
+SLURM_JOB_TOKEN=<redacted>

@@ -2,8 +2,69 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.29.3] - 2026-12-22
+
+### Fixed
+
+- Slurm jobs export `GPUS_PER_NODE` alongside `NVL_DOMAIN` so preflight can tell whether the NVLink domain spans nodes.
+
+## [1.29.2] - 2026-12-16
+
+### Fixed
+
+- Kubernetes commands and launch scripts use the LLMB-managed `nvcrectl` when no client is on PATH.
+
+## [1.29.1] - 2026-12-15
+
+### Added
+
+- Add the nsys install directory entry for `nvidia/nemo:26.10.01`.
+
+## [1.29.0] - 2026-12-10
+
+### Changed
+
+- Emit versioned v2 `llmb-config` metadata with an explicit execution target and target-specific Slurm/Kubernetes settings. Keep CLI job-history reads compatible with existing unversioned configs.
+- Installs from earlier releases read only the unversioned `llmb-config` layout. Update or reinstall them before running their tools on runs launched with this version.
+
+## [1.28.0] - 2026-12-09
+
+### Added
+
+- `llmb-run submit` reads `LLMB_SUBMITTER` to record the submitter in run metadata instead of the account running the launcher.
+
+## [1.27.2] - 2026-12-02
+
+### Changed
+
+- Forward explicit environment overrides to SRT-Slurm schema-v2 workloads.
+
+## [1.27.1] - 2026-11-19
+
+### Changed
+
+- Moved development tools (pytest, black, ruff) from the `dev` extra to the `dev` dependency group, so they are no longer published in the package metadata. `uv sync` now installs them by default.
+
+## [1.27.0] - 2026-11-06
+
+### Added
+
+- Kubernetes (nvcre) clusters run `sbatch` and `configured_sbatch` workloads (the microbenchmarks) without a venv, with the same experiment directory and `LLMB_*` variables as on Slurm.
+
+## [1.26.0] - 2026-11-02
+
+### Changed
+
+- Make `--dump-env` the default for internal workloads.
+
+## [1.25.0] - 2026-10-27
+
+### Added
+
+- SRT-Slurm schema-2 recipes: the scale check sums the `nodes` of each role under `roles`, with a selector's role overrides applied.
+- `target: shared` Hugging Face downloads in SRT-Slurm recipes resolve to their single copy under `$LLMB_INSTALL/datasets`, skipping downloads whose `when.gpu` leaves out the GPU type.
 
 ## [1.24.1] - 2026-10-26
 
@@ -51,7 +112,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- NSys/CUPTI mount-table entries for internal `rubin-devel-nightly` bring-up containers.
+- NSys/CUPTI mount-table entries for early Vera Rubin bring-up containers.
 
 ## [1.21.0] - 2026-09-28
 

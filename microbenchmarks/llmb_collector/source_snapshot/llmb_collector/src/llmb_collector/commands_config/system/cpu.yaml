@@ -16,6 +16,7 @@
 commands:
   lscpu:
     description: CPU topology and capabilities.
+    parser: lscpu
     argv:
       - lscpu
       - --json

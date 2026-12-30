@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema: 2
+name: glm5.3flash-fp4-gb300-sglang-agentic-mtp_hicache
+model:
+  path: model
+  container: glm53flash-agentx-sglang
+  precision: fp4
+identity:
+  model:
+    revision: 1d00738646cbb0c6d0a9eb403dac5f366f1473a7
+    repo: nvidia/GLM-5.3-Flash-NVFP4
+  container:
+    image: lmsysorg/sglang:v0.5.22-cu130@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae
+  frameworks:
+    sglang: 0.5.22
+resources:
+  gpu_type: gb300
+  gpus_per_node: 4
+slurm:
+  time_limit: '4:00:00'
+frontend:
+  type: sglang
+  enable_multiple_frontends: false
+observability:
+  enabled: false
+  tachometer:
+    enabled: false
+engine: sglang
+roles:
+  agg:
+    nodes: 1
+    workers: 1
+    gpus: 4
+    args:
+      served-model-name: nvidia/GLM-5.3-Flash-NVFP4
+      tensor-parallel-size: 4
+      expert-parallel-size: 1
+      quantization: modelopt_fp4
+      context-length: 1048576
+      dsa-prefill-backend: trtllm
+      dsa-decode-backend: trtllm
+      kv-cache-dtype: fp8_e4m3
+      moe-runner-backend: flashinfer_trtllm
+      speculative-algorithm: EAGLE
+      speculative-num-steps: 5
+      speculative-eagle-topk: 1
+      speculative-num-draft-tokens: 6
+      reasoning-parser: auto
+      tool-call-parser: auto
+      watchdog-timeout: 1800
+      enable-metrics: true
+      enable-hierarchical-cache: true
+      hicache-host-memory-fraction: 0.9
+    env:
+      PYTHONNOUSERSITE: '1'
+      PYTHONUNBUFFERED: '1'
+      HF_HUB_OFFLINE: '1'
+      SGLANG_TIMEOUT_KEEP_ALIVE: '900'
+      SGLANG_SIMULATE_ACC_LEN: '3.6'
+      SGLANG_SIMULATE_ACC_METHOD: match-expected
+      SGLANG_SIMULATE_ACC_TOKEN_MODE: real-draft-token
+health_check:
+  max_attempts: 1440
+  interval_seconds: 5
+benchmark:
+  env:
+    AIPERF_HTTP_TCP_USER_TIMEOUT: '900000'
+    AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'sglang:'
+    KV_OFFLOADING: dram
+    MODEL: nvidia/GLM-5.3-Flash-NVFP4
+    CONC: '48'
+    DURATION: '3600'
+    HF_HOME: /llmb-workload/hf-cache
+    HF_HUB_CACHE: /llmb-workload/hf-cache/hub
+    HUGGINGFACE_HUB_CACHE: /llmb-workload/hf-cache/hub
+    HF_DATASETS_CACHE: /llmb-workload/hf-cache/datasets/23f152f6f0f9399a85901b89a6458def0ef16729
+    TOKENIZER: /model
+    AGENTX_RANDOM_SEED: '42'
+    AGENTX_WARMUP_REQUESTS_PER_LANE: '10'
+    AGENTX_DATASET: semianalysis_cc_traces_weka_062126
+    AGENTX_ARTIFACT_DIR: /logs/agentx
+    AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: '0'
+    AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: 'false'
+  type: custom
+  command: bash /llmb-recipe/run.sh
+  concurrencies:
+  - 48
+  stream_output: true
+telemetry:
+  enabled: false
+  storage_subdir: power
+  startup_timeout_seconds: 300
+  required: false
+container_mounts:
+  $LLMB_WORKLOAD: /llmb-workload
+  $LLMB_RECIPE_ROOT: /llmb-recipe

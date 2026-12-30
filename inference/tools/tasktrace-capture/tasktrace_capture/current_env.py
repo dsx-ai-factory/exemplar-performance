@@ -19,8 +19,10 @@ trial whose task names another image is refused unless ``TASKTRACE_CAPTURE_CURRE
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
+import shlex
 import shutil
 import signal
 from pathlib import Path
@@ -55,10 +57,16 @@ ALLOW_IMAGE_MISMATCH_ENV = "TASKTRACE_CAPTURE_CURRENT_ALLOW_IMAGE_MISMATCH"
 # Set by the runner from --swebench-images; the enroot runtime reads it too.
 SWEBENCH_IMAGES_ENV = "_TASKTRACE_CAPTURE_SWEBENCH_IMAGES"
 LOGS_ROOT_ENV = "TASKTRACE_CAPTURE_CURRENT_LOGS_ROOT"
+HIDE_PATHS_ENV = "TASKTRACE_CAPTURE_CURRENT_HIDE_PATHS"
 
 _TRANSFER_TIMEOUT_SEC = 120
 # The environment of the container's first process: what `docker exec` / `kubectl exec` give a command.
 CONTAINER_ENVIRON = Path("/proc/1/environ")
+PROC_ROOT = Path("/proc")
+IMAGE_ENVIRONMENT = Path("/etc/environment")
+_PF_KTHREAD = 0x00200000
+_NAMESPACE_FLAGS = ("--pid", "--fork", "--kill-child=SIGKILL", "--mount-proc")
+_HIDE_MOUNT_OPTIONS = "ro,nosuid,nodev,noexec,size=4k,mode=0755"
 
 
 def logs_root() -> Path:
@@ -140,15 +148,143 @@ def epoch_swebench_image(environment_dir: Path) -> str | None:
     return f"{_EPOCH_SWEBENCH_REGISTRY}.{_HOST_ARCH}.{instance_id}:latest"
 
 
+def node_process_list_visible() -> bool:
+    """Whether this container shares the node's process list (its kernel threads are visible)."""
+    try:
+        fields = (PROC_ROOT / "2" / "stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[6]) & _PF_KTHREAD != 0
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def image_environment() -> dict[str, str]:
+    """The image's ENV from enroot's IMAGE_ENVIRONMENT, on the base the enroot runtime starts commands from."""
+    from tasktrace_capture.enroot_env import _DOCKER_DEFAULT_PATH
+
+    env = {"HOME": os.environ.get("HOME", "/root"), "PATH": _DOCKER_DEFAULT_PATH}
+    try:
+        lines = IMAGE_ENVIRONMENT.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return env
+    seen: set[str] = set()
+    for line in lines:
+        name, sep, value = line.partition("=")
+        if line.startswith("#") or not sep or not name or name in seen:
+            continue
+        seen.add(name)
+        env[name] = value
+    return env
+
+
 def container_environment() -> dict[str, str]:
-    """The environment the container was started with (image ENV plus the pod's), from CONTAINER_ENVIRON.
-    Raises OSError when it cannot be read."""
+    """The environment agent commands start from; raises OSError when it cannot be read."""
+    if node_process_list_visible():
+        return image_environment()
     env = {}
     for entry in CONTAINER_ENVIRON.read_bytes().split(b"\0"):
         name, sep, value = entry.partition(b"=")
         if sep and name:
             env[os.fsdecode(name)] = os.fsdecode(value)
     return env
+
+
+def container_environment_source() -> Path:
+    """Where container_environment reads from in this container."""
+    return IMAGE_ENVIRONMENT if node_process_list_visible() else CONTAINER_ENVIRON
+
+
+def hide_paths() -> list[str]:
+    """Directories to hide from agent commands (HIDE_PATHS_ENV), in order."""
+    return [path for path in os.environ.get(HIDE_PATHS_ENV, "").split(os.pathsep) if path]
+
+
+def hide_path_problems(paths: list[str], needed: list[tuple[str, str]]) -> list[str]:
+    """Why each hidden directory is unusable for the trial."""
+    problems = []
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_absolute():
+            problems.append(f"{raw}: not absolute")
+            continue
+        if path.is_symlink() or not path.is_dir():
+            problems.append(f"{raw}: not a directory")
+            continue
+        resolved = path.resolve()
+        if resolved == Path("/"):
+            problems.append("/ cannot be hidden")
+            continue
+        for what, other in needed:
+            other_path = Path(other).resolve()
+            if resolved == other_path or resolved in other_path.parents or other_path in resolved.parents:
+                problems.append(f"{raw}: overlaps the {what} ({other_path})")
+    return problems
+
+
+@functools.lru_cache(maxsize=1)
+def namespace_prefix() -> tuple[str, ...]:
+    """The unshare prefix that runs an exec in its own PID and mount namespace."""
+    from tasktrace_capture.enroot_env import probe_failure
+
+    unshare = shutil.which("unshare")
+    if unshare is None:
+        raise RuntimeError("unshare (util-linux) is not on PATH; it gives each exec its own PID namespace")
+    failures = []
+    for user in ((), ("--user", "--map-current-user")):
+        failure = probe_failure([unshare, *user, *_NAMESPACE_FLAGS, "/bin/true"])
+        if failure is None:
+            return (unshare, *user, *_NAMESPACE_FLAGS, "--")
+        failures.append(failure)
+    raise RuntimeError(
+        "this container shares the node's process list, and no PID namespace can be created in it ("
+        + "; ".join(failures)
+        + ")"
+    )
+
+
+def isolation_problems(needed: list[tuple[str, str]]) -> list[str]:
+    """Why agent commands cannot be isolated as this container needs; empty when they can."""
+    hidden = hide_paths()
+    if not node_process_list_visible():
+        if not hidden:
+            return []
+        return [
+            f"{HIDE_PATHS_ENV} needs a container that shares the node's process list, where each exec gets its own "
+            "mount namespace; this container has a process list of its own"
+        ]
+    problems = []
+    unusable = hide_path_problems(hidden, needed)
+    if unusable:
+        problems.append(f"{HIDE_PATHS_ENV}: " + "; ".join(unusable))
+    try:
+        namespace_prefix()
+    except RuntimeError as e:
+        problems.append(str(e))
+    if hidden and shutil.which("mount") is None:
+        problems.append(f"mount (util-linux) is not on PATH; {HIDE_PATHS_ENV} needs it")
+    return problems
+
+
+def namespace_argv(argv: list[str], hidden: list[str]) -> list[str]:
+    """``argv`` as the first process of its own PID and mount namespace, with ``hidden`` covered."""
+    if not hidden:
+        return [*namespace_prefix(), *argv]
+    mount = shlex.quote(shutil.which("mount"))
+    mounts = " && ".join(
+        f"{mount} -t tmpfs -o {_HIDE_MOUNT_OPTIONS} tasktrace-hidden {shlex.quote(path)}" for path in hidden
+    )
+    script = f'{mount} --make-rprivate / && {mounts} && exec "$@"'
+    return [*namespace_prefix(), "/bin/sh", "-c", script, "sh", *argv]
+
+
+def process_isolation_summary() -> dict[str, object]:
+    """How agent commands are isolated in this container, for the report's system info."""
+    shares = node_process_list_visible()
+    return {
+        "shares_node_process_list": shares,
+        "pid_namespace": "created-per-exec" if shares else "container",
+        "environment_source": str(container_environment_source()),
+        "hidden_paths": hide_paths() if shares else [],
+    }
 
 
 def _same_file(source: Path, target: Path) -> bool:
@@ -177,6 +313,7 @@ class CurrentEnvironment(BaseEnvironment):
         self._links: list[tuple[Path, Path]] = []  # (in-container path, trial directory)
         self._login_shell_capture_ready = False
         self._container_env: dict[str, str] | None = None
+        self._isolation: tuple[bool, list[str]] | None = None
         super().__init__(
             environment_dir=environment_dir,
             environment_name=environment_name,
@@ -259,6 +396,7 @@ class CurrentEnvironment(BaseEnvironment):
         if force_build:
             raise RuntimeError("CurrentEnvironment cannot build images; the surrounding container is the image")
         self._command_base_env()  # fail before the trial, not at the agent's first command
+        self._process_isolation()
         root = logs_root()
         root.mkdir(parents=True, exist_ok=True)
         for link, target in self._link_targets():
@@ -299,6 +437,21 @@ class CurrentEnvironment(BaseEnvironment):
                     "own environment, not tasktrace-capture's"
                 ) from e
         return self._container_env
+
+    def _process_isolation(self) -> tuple[bool, list[str]]:
+        """Whether each exec gets its own PID and mount namespace, and the directories hidden in it."""
+        if self._isolation is None:
+            problems = isolation_problems(
+                [
+                    ("task workdir", self.workdir),
+                    ("trial logs root", str(logs_root())),
+                    ("trial directory", str(self.trial_paths.trial_dir)),
+                ]
+            )
+            if problems:
+                raise RuntimeError("; ".join(problems))
+            self._isolation = (node_process_list_visible(), hide_paths())
+        return self._isolation
 
     def _wrap_user(self, argv: list[str], user: str | int | None) -> list[str]:
         """Run as another user only when one is requested and it is not who we already are."""
@@ -356,6 +509,9 @@ class CurrentEnvironment(BaseEnvironment):
         user: str | int | None,
     ) -> ExecResult:
         argv = self._wrap_user(["/bin/bash", "-c", command], user)
+        own_namespace, hidden = self._process_isolation()
+        if own_namespace:
+            argv = namespace_argv(argv, hidden)
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,

@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: nemotron-ultra-nvfp4-183968f8-node-cache
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/managed-by: llmb-model-cache
+    llmb.nvidia.com/model: nemotron-ultra-nvfp4
+    llmb.nvidia.com/model-revision: 183968f87ae4cedce3039313cac1fd43d112c578
+spec:
+  selector:
+    matchLabels:
+      app: nemotron-ultra-nvfp4-183968f8-node-cache
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 100% }
+  template:
+    metadata:
+      labels:
+        app: nemotron-ultra-nvfp4-183968f8-node-cache
+        app.kubernetes.io/managed-by: llmb-model-cache
+        llmb.nvidia.com/model: nemotron-ultra-nvfp4
+        llmb.nvidia.com/model-revision: 183968f87ae4cedce3039313cac1fd43d112c578
+    spec:
+      automountServiceAccountToken: false
+      schedulerName: ${SCHEDULER_NAME}
+      imagePullSecrets: [{ name: ${IMAGE_PULL_SECRET} }]
+      nodeSelector:
+        nvidia.com/gpu.product: ${GPU_PRODUCT}
+        kubernetes.io/arch: arm64
+      tolerations:
+        - { key: nvidia.com/gpu, operator: Exists }
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: prepare-and-verify
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime@sha256:9669f112b901105e629d5b1289770c8b4fe7881add1743ef8534a0b0c4dfb7b9
+          imagePullPolicy: IfNotPresent
+          securityContext: { runAsUser: 0 }
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              expected='nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4@183968f87ae4cedce3039313cac1fd43d112c578'
+              marker=/node-hf-cache/.llmb-cache-ready
+              if [[ "$(cat "$marker" 2>/dev/null || true)" != "$expected" ]]; then
+                started=$(date +%s)
+                echo "NODE_CACHE_PREPARE_BEGIN epoch=$started node=$NODE_NAME expected=$expected"
+                mkdir -p /node-hf-cache
+                cp -a /fsx-hf-cache/. /node-hf-cache/
+                sync
+                SNAPSHOT=$(python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download(repo_id='nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4', revision='183968f87ae4cedce3039313cac1fd43d112c578', cache_dir='/node-hf-cache/hub', local_files_only=True))")
+                test -s "$SNAPSHOT/config.json"
+                shards=$(find -L "$SNAPSHOT" -maxdepth 1 -name '*.safetensors' -type f | wc -l)
+                test "$shards" -eq 113 || { echo "FATAL: expected 113 checkpoint shards, found $shards" >&2; exit 66; }
+                printf '%s\n' "$expected" > "$marker.tmp"
+                mv "$marker.tmp" "$marker"
+                finished=$(date +%s)
+                echo "NODE_CACHE_PREPARE_COMPLETE epoch=$finished elapsed_seconds=$((finished-started)) node=$NODE_NAME shards=$shards"
+              else
+                echo "NODE_CACHE_REUSE node=$NODE_NAME expected=$expected"
+              fi
+              # The hash-pinned FlashInfer wheels the workers install with pip --no-index.
+              wheels=/node-hf-cache/wheels/flashinfer-0.6.15
+              reqs='flashinfer-python==0.6.15 --hash=sha256:da6c339e14db4831ade0d593324f02907d44bd4b86b640faad4727d9e089477b
+              flashinfer-cubin @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.15/flashinfer_cubin-0.6.15-py3-none-any.whl --hash=sha256:3870958b02a1752b44121d6842c531e1be2a29202f623a5fd5f08efe3eb70186
+              flashinfer-jit-cache @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.15/flashinfer_jit_cache-0.6.15+cu130-cp39-abi3-manylinux_2_28_aarch64.whl --hash=sha256:39e4f52378a34107ee277907bdec8bf8528c13a84143de8469d6da42ad937db3'
+              # The ready marker counts only while every pinned sha256 matches a staged wheel.
+              valid=0
+              if [[ -f "$wheels/.llmb-cache-ready" ]]; then
+                staged=$(sha256sum "$wheels"/*.whl 2>/dev/null || true)
+                valid=1
+                while read -r sha256; do
+                  grep -q "^$sha256 " <<< "$staged" || valid=0
+                done < <(sed -n 's/.*--hash=sha256://p' <<< "$reqs")
+              fi
+              if ((valid == 0)); then
+                rm -f "$wheels/.llmb-cache-ready"
+                python3 -m pip download --no-deps --no-cache-dir --require-hashes --progress-bar off -d "$wheels" -r /dev/stdin <<< "$reqs"
+                touch "$wheels/.llmb-cache-ready"
+              fi
+              while true; do sleep 3600; done
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -lc
+                - test "$(cat /node-hf-cache/.llmb-cache-ready 2>/dev/null)" = 'nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4@183968f87ae4cedce3039313cac1fd43d112c578' && test -f /node-hf-cache/wheels/flashinfer-0.6.15/.llmb-cache-ready
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: { cpu: "8", memory: 16Gi }
+            limits: { cpu: "64", memory: 128Gi }
+          volumeMounts:
+            - { name: model-cache, mountPath: /fsx-hf-cache, readOnly: true, subPath: ${MODEL_CACHE_SUBPATH} }
+            - { name: versioned-node-model-cache, mountPath: /node-hf-cache }
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim: { claimName: ${MODEL_CACHE_PVC} }
+        - name: versioned-node-model-cache
+          hostPath:
+            path: /mnt/k8s-disks/0/llmb-model-cache/nemotron-ultra-nvfp4/183968f87ae4cedce3039313cac1fd43d112c578
+            type: DirectoryOrCreate

@@ -15,6 +15,7 @@ from unittest import mock
 
 import pytest
 from tasktrace_capture import runner
+from tasktrace_capture.runtimes import OWNER_ENV
 
 
 @pytest.fixture
@@ -82,6 +83,7 @@ def _call_run_experiment(
     override_cpus: int | None = None,
     swebench_image_prefix: str | None = None,
     swebench_sif_template: str | None = None,
+    owner: str | None = None,
 ):
     kwargs = {
         "dataset": "hello-world",
@@ -103,10 +105,24 @@ def _call_run_experiment(
         "override_cpus": override_cpus,
         "swebench_image_prefix": swebench_image_prefix,
         "swebench_sif_template": swebench_sif_template,
+        "owner": owner,
     }
     if runtime is not None:
         kwargs["runtime"] = runtime
     return runner.run_experiment(**kwargs)
+
+
+class _SyncThread:
+    """Runs a thread's target on start(), so a patched sampler's samples reach run_experiment."""
+
+    def __init__(self, target=None, daemon=None):
+        self.target = target
+
+    def start(self):
+        self.target()
+
+    def join(self, timeout=None):
+        pass
 
 
 # -- signature ----------------------------------------------------------------
@@ -154,6 +170,40 @@ def test_current_uses_current_plugin_path(mock_harbor_run, tmp_path):
     assert "_TASKTRACE_CAPTURE_ENROOT_NETWORK_POLICY" not in mock_harbor_run["env"]
 
 
+def test_openshell_exports_the_owner_and_cleans_up_only_its_sandboxes(mock_harbor_run, tmp_path, monkeypatch):
+    monkeypatch.delenv("HARBOR_ENROOT_CACHE", raising=False)
+    with mock.patch("tasktrace_capture.runtimes.runtime_cleanup") as cleanup, mock.patch(
+        "tasktrace_capture.runner.sample_cpu", return_value=[]
+    ):
+        _call_run_experiment(tmp_path, runtime="openshell", owner="rt123")
+    env = mock_harbor_run["env"]
+    assert env[OWNER_ENV] == "rt123"
+    assert "HARBOR_ENROOT_CACHE" not in env
+    cleanup.assert_called_once_with("openshell", owner="rt123")
+    mock_harbor_run["_cleanup_mock"].assert_not_called()
+
+
+def test_unknown_container_counts_stay_in_the_active_window(mock_harbor_run, tmp_path):
+    samples = [
+        {"t": 0.5, "cpu_total": 10.0, "cores_active": 1, "n_cores": 8, "n_procs": 0, "n_containers": 0},
+        {"t": 1.0, "cpu_total": 50.0, "cores_active": 4, "n_cores": 8, "n_procs": 0, "n_containers": None},
+        {"t": 1.5, "cpu_total": 70.0, "cores_active": 6, "n_cores": 8, "n_procs": 0, "n_containers": 2},
+    ]
+    with mock.patch("tasktrace_capture.runner.threading.Thread", _SyncThread), mock.patch(
+        "tasktrace_capture.runner.sample_cpu", return_value=samples
+    ) as sample_cpu:
+        result, _ = _call_run_experiment(tmp_path, runtime="openshell", owner="rt123")
+    assert sample_cpu.call_args.kwargs["owner"] == "rt123"
+    assert result["n_active_samples"] == 2
+    assert result["avg_cpu"] == 60.0
+
+
+def test_openshell_live_cpu_profile_is_rejected(mock_harbor_run, tmp_path):
+    with pytest.raises(ValueError, match="--runtime docker only"):
+        _call_run_experiment(tmp_path, runtime="openshell", profile_live_cpu=True)
+    assert "cmd" not in mock_harbor_run
+
+
 def test_current_requires_a_single_concurrent_trial(mock_harbor_run, tmp_path):
     with pytest.raises(ValueError, match="one at a time"):
         _call_run_experiment(tmp_path, runtime="current", n_concurrent=2)
@@ -163,17 +213,7 @@ def test_current_requires_a_single_concurrent_trial(mock_harbor_run, tmp_path):
 def test_current_without_trial_timestamps_reports_an_error_instead_of_setup_cpu(mock_harbor_run, tmp_path):
     samples = [{"t": 0.5, "cpu_total": 90.0, "cores_active": 8, "n_procs": 5, "n_containers": 1}]
 
-    class SyncThread:
-        def __init__(self, target=None, daemon=None):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-        def join(self, timeout=None):
-            pass
-
-    with mock.patch("tasktrace_capture.runner.threading.Thread", SyncThread), mock.patch(
+    with mock.patch("tasktrace_capture.runner.threading.Thread", _SyncThread), mock.patch(
         "tasktrace_capture.runner.sample_cpu", return_value=samples
     ):
         result, _ = _call_run_experiment(tmp_path, runtime="current")
@@ -192,17 +232,7 @@ def test_current_whose_agent_ran_for_nearly_the_whole_run_reports_cpu(mock_harbo
         for i in range(22)
     ]
 
-    class SyncThread:
-        def __init__(self, target=None, daemon=None):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-        def join(self, timeout=None):
-            pass
-
-    with mock.patch("tasktrace_capture.runner.threading.Thread", SyncThread), mock.patch(
+    with mock.patch("tasktrace_capture.runner.threading.Thread", _SyncThread), mock.patch(
         "tasktrace_capture.runner.sample_cpu", return_value=samples
     ):
         result, _ = _call_run_experiment(tmp_path, runtime="current")

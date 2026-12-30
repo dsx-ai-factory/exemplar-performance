@@ -11,15 +11,15 @@ general:
 
 container:
   images: 
-    - 'nvcr.io#nvidia/nemo:26.08.01'
+    - 'nvcr.io#nvidia/nemo:26.10.01'
 
 repositories: 
   megatron_bridge:
     url: "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git"
-    commit: "31a3c7721ef816104a3f5d7ca7611b42a3a18f0e"
+    commit: "d4774c3ddf529ebf166d6e47c28d435b0884bfde"
   nemo_run:
     url: "https://github.com/NVIDIA-NeMo/Run.git"
-    commit: "a960fc61093d0b119110a1272e9c2cb22a6edd91"
+    commit: "6a55313352bf7204a01636ea9a59dd61289da253"
 
 downloads:
   huggingface:
@@ -39,23 +39,30 @@ setup:
         repo_key: nemo_run
       # NeMo-Run imports leptonai.api.v1, which leptonai 0.47 removed.
       - 'leptonai==0.27.3'
+  tasks:
+    - name: dataset_download
+      cmd: './download_dataset.sh'
+      job_type: srun
+      requires_gpus: false
 
 # Run
 run:
   launcher_type: 'megatron_bridge'
   launch_script: 'launch.sh'
+  execution_targets:
+    by_gpu:
+      default: [slurm]
+      gb300: [slurm, kubernetes]
 
   gpu_configs:
     gb300:
       model_configs:
         - model_size: '20b'
           dtypes:
-            nvfp4: [8, 72]
             fp8: [8, 72, 512]
     gb200:
       model_configs:
         - model_size: '20b'
           dtypes:
-            nvfp4: [8, 72]
             fp8: [8, 72, 512]
 

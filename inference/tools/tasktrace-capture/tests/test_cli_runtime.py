@@ -8,6 +8,7 @@ from unittest import mock
 
 import pytest
 from tasktrace_capture import cli
+from tasktrace_capture.runtimes import SUPPORTED_RUNTIMES
 
 
 def _build_parser():
@@ -22,7 +23,7 @@ def _build_parser():
     p = argparse.ArgumentParser()
     p.add_argument(
         "--runtime",
-        choices=["enroot", "docker", "apptainer", "opensandbox", "current"],
+        choices=SUPPORTED_RUNTIMES,
         default="enroot",
     )
     return p
@@ -88,6 +89,7 @@ def test_runtime_flag_visible_in_help(capsys):
     assert "docker" in out
     assert "apptainer" in out
     assert "opensandbox" in out
+    assert "openshell" in out
 
 
 # -- _preflight runtime delegation -------------------------------------------
@@ -213,6 +215,43 @@ def test_preflight_opensandbox_allows_concurrent_coordinators():
 
     process_scan.assert_not_called()
     container_scan.assert_not_called()
+
+
+def test_preflight_openshell_skips_container_scan_but_keeps_node_guard():
+    """OpenShell keeps the one-coordinator-per-node guard but skips the orphaned-container scan."""
+    fake_checks = [("openshell gateway reachable (`openshell status`)", True, "")]
+    with mock.patch(
+        "tasktrace_capture.runtimes.runtime_preflight_checks",
+        return_value=fake_checks,
+    ) as helper, mock.patch(
+        "tasktrace_capture.monitor._iter_container_pids", return_value=[(1, "gateway")]
+    ) as container_scan, mock.patch(
+        "subprocess.run", return_value=mock.Mock(stdout="", returncode=1)
+    ) as process_scan, mock.patch(
+        "urllib.request.urlopen"
+    ):
+        cli._preflight(
+            api_base="",
+            quiet=True,
+            agent="oracle",
+            allow_private_api=True,
+            runtime="openshell",
+        )
+    helper.assert_called_once_with("openshell")
+    container_scan.assert_not_called()
+    assert process_scan.call_args.args[0][:2] == ["pgrep", "-f"]
+
+
+def test_preflight_openshell_failure_exits_nonzero():
+    with mock.patch(
+        "tasktrace_capture.runtimes.runtime_preflight_checks",
+        return_value=[("openshell gateway reachable (`openshell status`)", False, "start a gateway")],
+    ), mock.patch("subprocess.run", return_value=mock.Mock(stdout="", returncode=1)), mock.patch(
+        "urllib.request.urlopen"
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli._preflight(api_base="", quiet=True, allow_private_api=True, runtime="openshell")
+    assert exc_info.value.code == 1
 
 
 # -- report header ------------------------------------------------------------
@@ -376,9 +415,10 @@ def test_shutdown_handler_calls_runtime_cleanup():
     """The SIGINT handler must route cleanup through runtime_cleanup."""
     with mock.patch("tasktrace_capture.runtimes.runtime_cleanup") as rc, mock.patch(
         "tasktrace_capture.cli.get_active_harbor_pgid", return_value=0
-    ), mock.patch("tasktrace_capture.cli.sys.exit"):
-        cli._run_shutdown("docker", signum=15, docker_owner="rt123")
-    rc.assert_called_once_with("docker", "rt123")
+    ), mock.patch("tasktrace_capture.cli.sys.exit") as exit_mock:
+        cli._run_shutdown("docker", signum=15, owner="rt123")
+    rc.assert_called_once_with("docker", owner="rt123")
+    exit_mock.assert_called_once_with(143)
 
 
 # -- report.json contract ----------------------------------------------------

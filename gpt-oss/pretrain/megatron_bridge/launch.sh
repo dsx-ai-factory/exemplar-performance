@@ -12,16 +12,18 @@ set -eu -o pipefail
 export WORKLOAD_TYPE=pretrain
 export MODEL_FAMILY=gpt_oss
 export MODEL_RECIPE=gpt_oss_120b
-
 GPU_TYPE=${GPU_TYPE:?GPU_TYPE is a required variable.}
 GPU_TYPE=${GPU_TYPE,,}
 
-if [[ $GPU_TYPE == "h100" ]]; then
-    export FW_VERSION=26.06.01
-else
-    export FW_VERSION=26.08.01
+# Megatron-Bridge GPU name (e.g. vr -> vr200), exported by llmb-run.
+MBRIDGE_GPU_TYPE=${MBRIDGE_GPU_TYPE:?MBRIDGE_GPU_TYPE is a required variable.}
+
+if [[ $GPU_TYPE != "vr" ]]; then
+    echo "Error: GPT OSS 120B supports only GPU_TYPE=vr (got $GPU_TYPE)." >&2
+    exit 1
 fi
 
+export FW_VERSION=26.10.01
 export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
 
 export OPENBLAS_NUM_THREADS=1 # Required for login nodes with tight memory restrictions. Do not remove.
@@ -33,13 +35,7 @@ export LLMB_REPO=$PWD
 CLUSTER_TYPE=${CLUSTER_TYPE:-slurm}
 DTYPE=${DTYPE:-bf16}
 DTYPE=${DTYPE,,}
-if [[ -z ${FP8_RECIPE:-} ]]; then
-    if [[ $GPU_TYPE == "h100" ]]; then
-        FP8_RECIPE="cs"
-    else
-        FP8_RECIPE="mx"
-    fi
-fi
+FP8_RECIPE=${FP8_RECIPE:-mx}
 FP8_RECIPE=${FP8_RECIPE,,}
 CONFIG_VARIANT=${CONFIG_VARIANT:-v2}
 PROFILE_ENABLED=${ENABLE_PROFILE:-false}
@@ -77,7 +73,6 @@ if [[ -n ${RUN_CONF_MOUNTS:-""} ]]; then
 fi
 
 CONFIG_OVERRIDES=""
-
 TIME_LIMIT=${TIME_LIMIT:-"00:30:00"}
 MAX_STEPS=${MAX_STEPS:-50}
 CPU_PER_TASK_PINNING=${CPU_PER_TASK_PINNING:-0}
@@ -97,7 +92,7 @@ fi
 if [[ -n ${VP-} ]]; then
     CONFIG_OVERRIDES+="-vp $VP "
 fi
-if [[ -z ${EP-} ]] && { [[ $GPU_TYPE == "b300" || $GPU_TYPE == "b200" ]] || ((JOB_TOTAL_GPUS % 72 == 0)); }; then
+if [[ -z ${EP-} ]] && ((JOB_TOTAL_GPUS % 72 == 0)); then
     EP=8
 fi
 if [[ -n ${EP-} ]]; then
@@ -151,11 +146,7 @@ if [[ $PROFILE_ENABLED == "true" ]]; then
     PROFILE_RANKS=$(seq -s, 0 $((JOB_TOTAL_GPUS - 1)) | sed 's/,$//')
     CONFIG_OVERRIDES+=" --profiling_ranks=$PROFILE_RANKS"
     CONFIG_OVERRIDES+=" --nsys_trace=cuda,nvtx "
-    if [[ $GPU_TYPE == "h100" || $GPU_TYPE == "b300" ]]; then
-        CONFIG_OVERRIDES+=" --nsys_extra_args=--nvtx-domain-include=NCCL "
-    else
-        CONFIG_OVERRIDES+=" --nsys_extra_args=--nvtx-domain-include=NCCL,--discard-environment=true "
-    fi
+    CONFIG_OVERRIDES+=" --nsys_extra_args=--nvtx-domain-include=NCCL,--discard-environment=true "
     if [[ $ENABLED_GPU_METRICS == true ]]; then
         CONFIG_OVERRIDES+=" --profiling_gpu_metrics "
     fi
@@ -186,11 +177,7 @@ fi
 
 CONFIG_OVERRIDES+=" --enable_pct_binding $ENABLE_PCT_BINDING "
 
-if [[ $GPU_TYPE == "gb200" ]] || [[ $GPU_TYPE == "gb300" ]]; then
-    GPUS_PER_NODE=4
-else
-    GPUS_PER_NODE=8
-fi
+GPUS_PER_NODE=4
 
 EXECUTOR_ARGS=()
 if [[ $CLUSTER_TYPE == "kubernetes" ]]; then
@@ -218,7 +205,7 @@ python3 scripts/performance/setup_experiment.py \
     --model_family_name $MODEL_FAMILY \
     --model_recipe_name $MODEL_RECIPE \
     --task $WORKLOAD_TYPE \
-    --gpu $GPU_TYPE \
+    --gpu "$MBRIDGE_GPU_TYPE" \
     --container_image $IMAGE \
     --num_gpus $JOB_TOTAL_GPUS \
     --gpus_per_node $GPUS_PER_NODE \

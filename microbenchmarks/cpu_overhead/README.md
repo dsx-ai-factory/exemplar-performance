@@ -12,7 +12,7 @@ The script uses TRT-LLM release containers to benchmark tokenization throughput 
 # Platform support
 
 - **Slurm:** use the `llmb-run` instructions below to run the automated tests.
-- **Kubernetes:** No Kubernetes support is provided yet.
+- **Kubernetes (nvcre):** the same `llmb-run` commands submit a one-node WorkloadRun that requests all of the node's GPUs, so no other GPU workload shares its CPUs during the measurement (the Kubernetes counterpart of `#SBATCH --exclusive`). Inside the pod the script installs `numactl` if needed, uses the image's TensorRT-LLM `benchmarks/cpp` (or fetches it at the pinned commit), downloads the GPT-OSS-120B tokenizer, and runs each use case in place of `srun`. Results are in the pod log, saved to `pod_logs/` in the experiment directory. The pod requests the `SYS_NICE` capability for `numactl --membind` (without it, the benchmark runs with CPU binding only and says so in the log) and needs outbound network access; see [Running microbenchmarks on Kubernetes](../common/README.md).
 
 # Prerequisites
 
@@ -93,8 +93,7 @@ For more details on llmb-run usage, see the [llmb-run documentation](../../cli/l
 
 ### Results/Log files
 
-Each submission gets its own timestamped experiment directory, managed by the
-`configured_sbatch` launcher:
+Each submission gets its own timestamped experiment directory, managed by the `configured_sbatch` launcher:
 
 ```text
 $LLMB_INSTALL/workloads/microbenchmark_cpu_overhead/experiments/
@@ -108,8 +107,7 @@ $LLMB_INSTALL/workloads/microbenchmark_cpu_overhead/experiments/
         └── dataset_1000_1000_<num_prompts>.txt  # tokenization only
 ```
 
-`llmb-run submit` reports the exact experiment directory as `workdir`. Logs and
-other generated artifacts from different submissions are therefore not mixed.
+`llmb-run submit` reports the exact experiment directory as `workdir`. Logs and other generated artifacts from different submissions are therefore not mixed.
 
 The `*.out` file provides key performance metrics:
 

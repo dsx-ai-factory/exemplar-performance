@@ -17,6 +17,7 @@ use crate::run_spec::{
     load_run_spec, MetadataScalar, RunLaunchSpec, RunSpec, RunSpecV1, RunSpecV2, RunSpecV3,
     RunTaskSpec, RunWaveSpec, SCHEMA_VERSION_V3,
 };
+use crate::step_range::StepRange;
 use crate::timebase::{clock_reference, monotonic_ns, monotonic_resolution_ns};
 use serde_json::{json, Map, Number, Value};
 use serde_yaml::{Mapping as YamlMapping, Value as YamlValue};
@@ -303,6 +304,7 @@ pub struct ProfileRequest {
     pub workdir: Option<String>,
     /// NAME=VALUE assignments pinned inside the measured container.
     pub environment: Vec<String>,
+    pub step_range: StepRange,
 }
 
 /// Injectable boundary around profile preflight and actual public CLI launch.
@@ -344,6 +346,8 @@ pub trait AttemptLauncher: Send + Sync {
 pub struct PublicProfileLauncher {
     executable: PathBuf,
     cancellation_grace: Duration,
+    /// The run's OpenShell CLI, which launched profiles inherit through `CLI_ENV`.
+    openshell_cli: Option<String>,
 }
 
 impl PublicProfileLauncher {
@@ -351,6 +355,7 @@ impl PublicProfileLauncher {
         Self {
             executable,
             cancellation_grace: Duration::from_secs(30),
+            openshell_cli: None,
         }
     }
 
@@ -403,6 +408,13 @@ impl PublicProfileLauncher {
             arguments.push(OsString::from("--timeout-sec"));
             arguments.push(OsString::from(timeout.to_string()));
         }
+        arguments.extend(
+            request
+                .step_range
+                .arguments()
+                .into_iter()
+                .map(OsString::from),
+        );
         if let Some(policy) = &request.network_policy {
             arguments.push(OsString::from("--network-policy"));
             arguments.push(OsString::from(policy));
@@ -418,6 +430,27 @@ impl PublicProfileLauncher {
         Ok(arguments)
     }
 
+    /// The config the launched profile parses, with the run's OpenShell CLI.
+    fn preflight_config(
+        &self,
+        request: &ProfileRequest,
+    ) -> Result<crate::atif_profile::AtifProfileConfig, RunExecutionError> {
+        let arguments = Self::profile_arguments(request)?;
+        let mut config = crate::atif_profile::parse_arguments(&arguments[2..])
+            .map_err(|error| {
+                RunExecutionError::new(format!(
+                    "native profile preflight arguments are invalid: {error}"
+                ))
+            })?
+            .ok_or_else(|| {
+                RunExecutionError::new("native profile preflight unexpectedly requested help")
+            })?;
+        if let Some(cli) = &self.openshell_cli {
+            config.openshell = cli.clone();
+        }
+        Ok(config)
+    }
+
     fn run_preflight(
         &self,
         request: &ProfileRequest,
@@ -428,16 +461,7 @@ impl PublicProfileLauncher {
                 "run interrupted before native profile preflight",
             ));
         }
-        let arguments = Self::profile_arguments(request)?;
-        let config = crate::atif_profile::parse_arguments(&arguments[2..])
-            .map_err(|error| {
-                RunExecutionError::new(format!(
-                    "native profile preflight arguments are invalid: {error}"
-                ))
-            })?
-            .ok_or_else(|| {
-                RunExecutionError::new("native profile preflight unexpectedly requested help")
-            })?;
+        let config = self.preflight_config(request)?;
         let report = crate::atif_profile::preflight_atif_profile(&config).map_err(|error| {
             RunExecutionError::new(format!("native profile preflight failed: {error}"))
         })?;
@@ -497,6 +521,9 @@ impl AttemptLauncher for PublicProfileLauncher {
             .stdout(Stdio::from(stdout_sink))
             .stderr(Stdio::from(stderr_sink))
             .env(RUN_CANCEL_FILE_ENV, &cancel_marker.path);
+        if let Some(cli) = &self.openshell_cli {
+            command.env(crate::openshell_managed::CLI_ENV, cli);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -523,7 +550,8 @@ impl AttemptLauncher for PublicProfileLauncher {
                 let _ = send_process_group_signal(process_group, libc::SIGKILL);
                 let _ = child.wait();
                 let process_cleanup = cleanup_process_group(process_group);
-                let runtime_cleanup = cleanup_profile_runtime(request);
+                let runtime_cleanup =
+                    cleanup_profile_runtime(request, self.openshell_cli.as_deref());
                 if process_cleanup.is_err() || runtime_cleanup.is_err() {
                     return Err(RunExecutionError::new(format!(
                         "{error}; profile descendant cleanup: {}; scoped runtime cleanup: {}",
@@ -547,7 +575,7 @@ impl AttemptLauncher for PublicProfileLauncher {
         // Clean the group before joining pipe readers. A leaked descendant can
         // otherwise retain a pipe descriptor and deadlock the runner forever.
         let process_cleanup = cleanup_process_group(process_group);
-        let runtime_cleanup = cleanup_profile_runtime(request);
+        let runtime_cleanup = cleanup_profile_runtime(request, self.openshell_cli.as_deref());
         if process_cleanup.is_err() || runtime_cleanup.is_err() {
             return Err(RunExecutionError::new(format!(
                 "profile descendant cleanup: {}; scoped runtime cleanup: {}",
@@ -1068,13 +1096,46 @@ fn cleanup_scoped_docker_resources(output_dir: &Path) -> Result<bool, RunExecuti
     Ok(observed)
 }
 
-fn cleanup_profile_runtime(request: &ProfileRequest) -> Result<bool, RunExecutionError> {
+/// Backstop for a sandbox a killed profile left behind; profiles delete their own.
+fn cleanup_scoped_openshell_sandbox(
+    output_dir: &Path,
+    openshell: &str,
+) -> Result<bool, RunExecutionError> {
+    use crate::openshell_runtime as openshell;
+    let name = openshell::read_sandbox_marker(&output_dir.join("container_profile"))
+        .map_err(|error| RunExecutionError::new(error.to_string()))?;
+    let Some(name) = name else {
+        return Ok(false);
+    };
+    let present = openshell::sandbox_container_names("docker", &name, true)
+        .map_err(|error| RunExecutionError::new(error.to_string()))?;
+    if present.is_empty() {
+        return Ok(false);
+    }
+    let evidence = openshell::delete_sandbox(openshell, "docker", &name);
+    if !evidence.containers_absent {
+        return Err(RunExecutionError::new(format!(
+            "scoped OpenShell sandbox {name} survived cleanup: {:?}",
+            evidence.remaining_containers
+        )));
+    }
+    Ok(true)
+}
+
+fn cleanup_profile_runtime(
+    request: &ProfileRequest,
+    openshell_cli: Option<&str>,
+) -> Result<bool, RunExecutionError> {
     match request.runtime.as_str() {
         "docker" => cleanup_scoped_docker_resources(&request.output_dir),
         // The native Enroot leaf owns create/start/remove and namespace teardown.
         // Calling Docker discovery here is both unrelated and invalid on the
         // Docker-less ARM hosts this runtime is intended to support.
         "enroot" => Ok(false),
+        "openshell" => cleanup_scoped_openshell_sandbox(
+            &request.output_dir,
+            openshell_cli.unwrap_or("openshell"),
+        ),
         runtime => Err(RunExecutionError::new(format!(
             "unsupported profile runtime during cleanup: {runtime:?}"
         ))),
@@ -1260,6 +1321,7 @@ fn v1_request(spec: &RunSpecV1, task: &RunTaskSpec, output_dir: PathBuf) -> Prof
         allowed_hosts: Vec::new(),
         workdir: None,
         environment: Vec::new(),
+        step_range: task.step_range,
     }
 }
 
@@ -1280,6 +1342,7 @@ fn v2_request(spec: &RunSpecV2, task: &RunTaskSpec, output_dir: PathBuf) -> Prof
         allowed_hosts: Vec::new(),
         workdir: None,
         environment: Vec::new(),
+        step_range: task.step_range,
     }
 }
 
@@ -1309,6 +1372,7 @@ fn v3_request(
         allowed_hosts: spec.defaults.allowed_hosts.clone(),
         workdir: spec.defaults.workdir.clone(),
         environment: spec.defaults.environment.clone(),
+        step_range: task.step_range,
     }
 }
 
@@ -1441,7 +1505,7 @@ fn check_preflight(
         if controller_identity
             .and_then(|identity| identity.get("kind"))
             .and_then(Value::as_str)
-            != Some("rust-host-mounted-binary")
+            != Some(crate::openshell_runtime::host_controller_kind(runtime))
         {
             reasons
                 .push("preflight Rust controller identity kind is missing or invalid".to_owned());
@@ -1881,7 +1945,7 @@ fn enroot_execution_plan_digest(
     launch: &RunLaunchSpec,
     preflight: &Preflight,
 ) -> String {
-    let payload = json!({
+    let mut payload = json!({
         "runtime": "enroot",
         "task_id": task.task_id,
         "source_sha256": task.source_sha256,
@@ -1900,6 +1964,9 @@ fn enroot_execution_plan_digest(
             .action_timeout_sec
             .unwrap_or(spec.defaults.action_timeout_sec),
     });
+    if task.step_range.is_bounded() {
+        payload["step_range"] = json!(task.step_range);
+    }
     format!(
         "{:x}",
         Sha256::digest(
@@ -2419,6 +2486,13 @@ fn project_duration(
         }
     }
     let mut reasons = Vec::new();
+    let runtime = ordered.map_or("docker", |(spec, _)| spec.defaults.runtime.as_str());
+    if report.get("runtime").and_then(Value::as_str) != Some(runtime) && runtime != "docker" {
+        push_reason(
+            &mut reasons,
+            format!("profile runtime is missing or is not {runtime}"),
+        );
+    }
     if report.get("controller_runtime").and_then(Value::as_str) != Some("rust-host-mount") {
         push_reason(
             &mut reasons,
@@ -2430,7 +2504,7 @@ fn project_duration(
         .and_then(Value::as_object)
         .and_then(|identity| identity.get("kind"))
         .and_then(Value::as_str)
-        != Some("rust-host-mounted-binary")
+        != Some(crate::openshell_runtime::host_controller_kind(runtime))
     {
         push_reason(
             &mut reasons,
@@ -3162,13 +3236,7 @@ fn current_affinity() -> Result<Vec<u32>, RunExecutionError> {
             io::Error::last_os_error()
         )));
     }
-    let mut cpus = Vec::new();
-    for cpu in 0..libc::CPU_SETSIZE as usize {
-        if unsafe { libc::CPU_ISSET(cpu, &set) } {
-            cpus.push(cpu as u32);
-        }
-    }
-    Ok(cpus)
+    Ok(crate::run_host::cpu_set_ids(&set))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3183,7 +3251,7 @@ fn mutate_current_thread_affinity(cpu_ids: &[u32]) -> Result<(), RunExecutionErr
     let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
     unsafe { libc::CPU_ZERO(&mut set) };
     for cpu in cpu_ids {
-        if *cpu as usize >= libc::CPU_SETSIZE as usize {
+        if *cpu as usize >= crate::run_host::CPU_SET_CAPACITY {
             return Err(RunExecutionError::new(format!(
                 "unable to enforce controller CPU affinity: logical CPU {cpu} exceeds CPU_SETSIZE"
             )));
@@ -3320,6 +3388,8 @@ fn with_controller_affinity<T>(
         "scope".to_owned(),
         Value::String(if spec.defaults.runtime == "enroot" {
             "host runner threads and inherited Enroot launch helpers; not the taskset-pinned in-container replay controller or kernel work".to_owned()
+        } else if spec.defaults.runtime == "openshell" {
+            "host runner threads and inherited OpenShell and Docker CLI helpers; not the in-sandbox replay controller, OpenShell gateway or supervisor, Docker daemon, or kernel work".to_owned()
         } else {
             "host runner threads and inherited Docker-client helpers; not the in-container replay controller, Docker daemon, or kernel work".to_owned()
         }),
@@ -5119,7 +5189,7 @@ fn resolved_ordered_payload(
         yaml_string(spec.input_root.to_string_lossy()),
     );
     let mut defaults = YamlMapping::new();
-    if spec.defaults.runtime == "enroot" {
+    if spec.defaults.runtime != "docker" {
         yaml_insert(
             &mut defaults,
             "runtime",
@@ -5194,6 +5264,11 @@ fn resolved_ordered_payload(
                 "action_timeout_sec",
                 serde_yaml::to_value(timeout).expect("finite timeout serializes to YAML"),
             );
+        }
+        if let YamlValue::Mapping(bounds) =
+            serde_yaml::to_value(task.step_range).expect("step range serializes to YAML")
+        {
+            item.extend(bounds);
         }
         tasks.push(YamlValue::Mapping(item));
     }
@@ -5848,8 +5923,33 @@ pub fn main(arguments: &[OsString], public_program: &str) -> i32 {
         Err(error) => return cli_error(public_program, error),
     };
     let cancellation = CancellationToken::observing_process_signal();
-    let launcher = PublicProfileLauncher::default();
+    let (openshell_cli, gateway) = match &spec {
+        RunSpec::V3(v3) if v3.defaults.runtime == "openshell" => {
+            if let Err(error) = ensure_output_absent(&v3.output) {
+                return cli_error(public_program, error);
+            }
+            match crate::openshell_managed::inherit_or_start(spec.output(), &|| {
+                cancellation.is_cancelled()
+            }) {
+                Ok((cli, gateway)) => (Some(cli), gateway),
+                Err(error) if cancellation.is_cancelled() => {
+                    eprintln!("{public_program}: interrupted: {error}");
+                    return 130;
+                }
+                Err(error) => {
+                    return cli_error(
+                        public_program,
+                        format!("managed OpenShell gateway: {error}"),
+                    )
+                }
+            }
+        }
+        _ => (None, None),
+    };
+    let mut launcher = PublicProfileLauncher::default();
+    launcher.openshell_cli = openshell_cli;
     let result = execute_run_with_launcher_and_cancellation(&spec, &launcher, &cancellation);
+    drop(gateway);
     drop(signal_guard);
     match result {
         Ok(result) => {
@@ -5965,6 +6065,7 @@ mod tests {
             allowed_hosts: Vec::new(),
             workdir: None,
             environment: Vec::new(),
+            step_range: StepRange::default(),
         }
     }
 
@@ -6222,10 +6323,7 @@ mod tests {
         let result =
             unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
         assert_eq!(result, 0);
-        (0..libc::CPU_SETSIZE as usize)
-            .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &set) })
-            .map(|cpu| cpu as u32)
-            .collect()
+        crate::run_host::cpu_set_ids(&set)
     }
 
     fn write_sources(root: &Path) {
@@ -6287,6 +6385,7 @@ mod tests {
             image: image.to_string_lossy().into_owned(),
             expected_image_id: Some(format!("sha256:{image_digest}")),
             action_timeout_sec: None,
+            step_range: StepRange::default(),
         };
         let launches = vec![
             RunLaunchSpec {
@@ -6606,6 +6705,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not absolute"));
+    }
+
+    #[test]
+    fn public_profile_arguments_pass_the_task_step_range() {
+        let root = tempfile::tempdir().unwrap();
+        let mut request = native_preflight_request(root.path());
+        let parsed = |request: &ProfileRequest| {
+            crate::atif_profile::parse_arguments(
+                &PublicProfileLauncher::profile_arguments(request).unwrap()[2..],
+            )
+            .unwrap()
+            .unwrap()
+            .step_range
+        };
+        assert_eq!(parsed(&request), StepRange::default());
+        request.step_range = StepRange {
+            from_step: std::num::NonZeroU64::new(12),
+            through_step: std::num::NonZeroU64::new(20),
+        };
+        assert_eq!(parsed(&request), request.step_range);
     }
 
     #[test]
@@ -7120,8 +7239,8 @@ mod tests {
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let launcher = PublicProfileLauncher {
-            executable: script,
             cancellation_grace: Duration::from_millis(200),
+            ..PublicProfileLauncher::new(script)
         };
         let cancellation = CancellationToken::new();
         let watcher_token = cancellation.clone();
@@ -7159,6 +7278,7 @@ mod tests {
             allowed_hosts: Vec::new(),
             workdir: None,
             environment: Vec::new(),
+            step_range: StepRange::default(),
         };
         let error = launcher.run_profile(&request, &cancellation).unwrap_err();
         assert!(watcher.join().unwrap(), "workload container never started");
@@ -7190,6 +7310,7 @@ mod tests {
             image: "image".to_owned(),
             expected_image_id: None,
             action_timeout_sec: None,
+            step_range: StepRange::default(),
         };
         let preflight = Preflight {
             image_id: "sha256:task".to_owned(),
@@ -7257,6 +7378,7 @@ mod tests {
             image: "image".to_owned(),
             expected_image_id: Some("sha256:task".to_owned()),
             action_timeout_sec: None,
+            step_range: StepRange::default(),
         };
         let request = ProfileRequest {
             task_id: task.task_id.clone(),
@@ -7274,6 +7396,7 @@ mod tests {
             allowed_hosts: Vec::new(),
             workdir: None,
             environment: Vec::new(),
+            step_range: StepRange::default(),
         };
         let launcher = MockLauncher::default();
         let preflight = check_preflight(
@@ -7571,5 +7694,115 @@ mod tests {
             push_incomplete_replay_reason(invalid.as_object(), &mut reasons);
             assert!(!reasons.is_empty());
         }
+    }
+
+    #[test]
+    fn openshell_profile_arguments_select_the_runtime_without_enroot_controls() {
+        let root = tempfile::tempdir().unwrap();
+        let mut request = native_preflight_request(root.path());
+        request.runtime = "openshell".to_owned();
+        request.profile_sets.clear();
+        request.workdir = Some("/testbed".to_owned());
+        let arguments = PublicProfileLauncher::profile_arguments(&request)
+            .unwrap()
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for pair in [
+            ["--runtime", "openshell"],
+            ["--cpuset-cpus", "0"],
+            ["--network-policy", "no-network"],
+            ["--workdir", "/testbed"],
+            ["--controller-runtime", "rust-host-mount"],
+        ] {
+            assert!(
+                arguments.windows(2).any(|values| values == pair),
+                "{pair:?}"
+            );
+        }
+        for absent in ["--enroot", "--run-wave-start-gate", "--profile-set"] {
+            assert!(!arguments.iter().any(|value| value == absent), "{absent}");
+        }
+        let mut profile = vec![request.trajectory.as_os_str().to_owned()];
+        profile.extend(arguments[3..].iter().map(OsString::from));
+        let config = crate::atif_profile::parse_arguments(&profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.runtime, "openshell");
+        assert!(config.native_slice_error().is_none());
+
+        let mut launcher = PublicProfileLauncher::new(PathBuf::from("tasktrace"));
+        assert_eq!(
+            launcher.preflight_config(&request).unwrap().openshell,
+            "openshell"
+        );
+        launcher.openshell_cli = Some("/tmp/gateway/openshell".to_owned());
+        assert_eq!(
+            launcher.preflight_config(&request).unwrap().openshell,
+            "/tmp/gateway/openshell"
+        );
+    }
+
+    #[test]
+    fn openshell_preflight_requires_the_uploaded_controller_kind() {
+        let task = RunTaskSpec {
+            task_id: "one".to_owned(),
+            atif: PathBuf::from("/inputs/one.json"),
+            source_sha256: "b".repeat(64),
+            image: "task:latest".to_owned(),
+            expected_image_id: None,
+            action_timeout_sec: None,
+            step_range: StepRange::default(),
+        };
+        let report = |kind: &str| {
+            json!({
+                "ready": true,
+                "runtime": "openshell",
+                "source_sha256": "b".repeat(64),
+                "image_identity": {"id": format!("sha256:{}", "a".repeat(64))},
+                "profile_sets": [],
+                "cpuset_cpus": "4",
+                "controller_identity": {"kind": kind, "sha256": "c".repeat(64)},
+            })
+        };
+        let check = |kind: &str| {
+            check_preflight(
+                report(kind),
+                &task,
+                "4",
+                &[],
+                "openshell",
+                "rust-host-mount",
+                None,
+            )
+        };
+        let preflight = check(crate::openshell_runtime::CONTROLLER_KIND).unwrap();
+        assert_eq!(
+            preflight.controller_sha256.as_deref(),
+            Some("c".repeat(64).as_str())
+        );
+        assert!(check("rust-host-mounted-binary")
+            .unwrap_err()
+            .iter()
+            .any(|reason| reason.contains("controller identity kind")));
+    }
+
+    #[test]
+    fn openshell_cleanup_is_scoped_to_the_recorded_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        fs::create_dir_all(profile.join("container_profile")).unwrap();
+        assert!(!cleanup_scoped_openshell_sandbox(&profile, "openshell").unwrap());
+        fs::write(
+            profile
+                .join("container_profile")
+                .join(crate::openshell_runtime::SANDBOX_MARKER_FILE),
+            "not a sandbox name; rm -rf /\n",
+        )
+        .unwrap();
+        assert!(cleanup_scoped_openshell_sandbox(&profile, "openshell")
+            .unwrap_err()
+            .to_string()
+            .contains("invalid OpenShell sandbox name"));
     }
 }

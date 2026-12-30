@@ -1,36 +1,48 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Illustrative schema-v2 llmb-config; actual values depend on the run.
+schema_version: 2
+execution_target: slurm
 
-# This file is automatically created in the experiment's folder upon job launch
-# It contains metadata about the job, workload, model, cluster, and container
-job_info:
-  job_id: '3913022'
+run:
+  id: "3913022"
+  experiment_id: null
+  submitted_at: "2026-07-01T21:05:18.298517Z"
   user: jdoe
-  launch_time: '2025-07-01T21:05:18.298517'
-workload_info:
-  framework: megatron_bridge
-  gsw_version: '26.04'
-  fw_version: 26.04.00
-  workload_type: pretrain
-  synthetic_dataset: true
-model_info:
-  model_name: llama3.1
-  model_size: 8b
-  dtype: fp8
-  scale: 8
+  launcher_type: megatron_bridge
   gpu_type: h100
-cluster_info:
-  cluster_name: cluster-1
-  gpus_per_node: 8
+  scale: 8
+  profile_enabled: false
   llmb_install: /path/to/llmb-install
   llmb_repo: /path/to/llmb-repo
-  slurm_account: account_name
-  slurm_gpu_partition: slurm_partition
-container_info:
-  images:
-  - nvcr.io#nvidia/nemo:26.04.00
-job_config:
-  profile_enabled: false
-  proxy: false
   env_overrides: {}
-  model_overrides: {}
+  mbridge_args: []
+
+workload:
+  type: pretrain
+  framework: megatron_bridge
+  fw_version: "26.04.00"
+  llmb_version: "26.04"
+  model:
+    name: llama3.1
+    size: 8b
+    overrides: {}
+  dtype: fp8
+  synthetic_dataset: true
+  proxy: false
+  strong_scaling: false
+
+cluster:
+  name: cluster-1
+  nvl_domain: 72
+  nvl_block_sizes: [18]
+
+slurm:
+  job_id: "3913022"
+  account: account_name
+  gpu_partition: slurm_partition
+  cpu_partition: slurm_partition
+
+containers:
+  images:
+    - "nvcr.io#nvidia/nemo:26.04.00"

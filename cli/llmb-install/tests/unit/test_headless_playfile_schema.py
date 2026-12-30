@@ -183,7 +183,7 @@ def test_headless_fixed_gpu_overrides_playfile_nvlink_values(tmp_path, monkeypat
     monkeypatch.setattr(
         Installer,
         "_perform_installation",
-        lambda self, config, workloads, is_resume: captured.update(config=config),
+        lambda self, config, workloads, is_resume, allow_nvcre_prompt: captured.update(config=config),
     )
 
     Installer()._run_headless_mode(type("Args", (), {"play": str(config_path), "dev_mode": False})())
@@ -223,7 +223,7 @@ def _stub_headless_install(monkeypatch, captured):
     monkeypatch.setattr(
         Installer,
         "_perform_installation",
-        lambda self, config, workloads, is_resume: captured.update(config=config),
+        lambda self, config, workloads, is_resume, allow_nvcre_prompt: captured.update(config=config),
     )
 
 
@@ -427,7 +427,7 @@ def test_headless_kubernetes_playfile_does_not_query_slurm_for_nvl_domain(tmp_pa
                 "gpu_type": "gb300",
                 "node_architecture": "aarch64",
                 "selected_workloads": ["nemotron"],
-                "kubernetes": {"namespace": "ns"},
+                "kubernetes": {"namespace": "ns", "allow_unready_nvcre": True},
             }
         )
     )
@@ -442,10 +442,14 @@ def test_headless_kubernetes_playfile_does_not_query_slurm_for_nvl_domain(tmp_pa
     monkeypatch.setattr(
         Installer,
         "_perform_installation",
-        lambda self, config, workloads, is_resume: captured.update(config=config),
+        lambda self, config, workloads, is_resume, allow_nvcre_prompt: captured.update(
+            config=config, allow_nvcre_prompt=allow_nvcre_prompt
+        ),
     )
 
     Installer()._run_headless_mode(type("Args", (), {"play": str(config_path), "dev_mode": False})())
 
     assert captured["config"].nvl_domain == 72
     assert captured["config"].nvl_block_sizes is None
+    assert captured["allow_nvcre_prompt"] is False
+    assert captured["config"].kubernetes.allow_unready_nvcre is True

@@ -1,0 +1,1 @@
+Linux 6.8.0-1015-nvidia-64k #16-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep 13 12:21:04 UTC 2024 aarch64

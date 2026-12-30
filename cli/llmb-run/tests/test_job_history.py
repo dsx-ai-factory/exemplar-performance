@@ -19,6 +19,7 @@ from llmb_run.job_history import (
     get_history_db_path,
     get_job,
     is_terminal_state,
+    job_record_from_config,
     list_jobs,
     rebuild_history,
     record_job_submission,
@@ -388,6 +389,102 @@ def test_rebuild_history_imports_configs_and_refreshes_sacct(tmp_path, cluster_c
     assert row["log_dir"] == str(log_dir)
     assert row["slurm_state"] == "COMPLETED"
     assert row["elapsed"] == "00:21:09"
+
+
+def test_job_history_reads_v2_kubernetes_config(tmp_path):
+    llmb_install = tmp_path / "llmb"
+    config_path = llmb_install / "workloads" / "microbenchmark_nccl" / "llmb-config_1794477600000000.yaml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 2,
+                "execution_target": "kubernetes",
+                "run": {
+                    "id": "1794477600000000",
+                    "launcher_type": "configured_sbatch",
+                    "submitted_at": "2026-11-12T10:00:00Z",
+                    "scale": 8,
+                    "profile_enabled": False,
+                    "env_overrides": {"NCCL_DEBUG": "WARN"},
+                },
+                "workload": {
+                    "framework": "nccl-tests",
+                    "type": "microbenchmark",
+                    "model": {"name": "nccl", "size": "nccl", "overrides": {"tp": 2}},
+                    "dtype": "fp8",
+                    "proxy": False,
+                },
+                "kubernetes": {
+                    "namespace": "benchmarks",
+                    "workload_reference": {"kind": "WorkloadRun", "name": "nccl-test-001"},
+                },
+            }
+        )
+    )
+    workloads = {
+        "microbenchmark_nccl": {
+            "metadata": {"run": {"launcher_type": "configured_sbatch"}},
+        }
+    }
+
+    record = job_record_from_config(llmb_install, config_path, workloads)
+
+    assert record is not None
+    assert record.job_id == 1794477600000000
+    assert record.launcher_type == "configured_sbatch"
+    assert record.model_name == "nccl"
+    assert record.model_size == "nccl"
+    assert record.scale == 8
+    assert record.submit_time == "2026-11-12T10:00:00Z"
+    assert record.namespace == "benchmarks"
+    assert record.workloadrun_name == "nccl-test-001"
+    assert record.env_overrides_json == '{"NCCL_DEBUG": "WARN"}'
+    assert record.model_overrides_json == '{"tp": 2}'
+
+
+def test_job_history_reads_legacy_kubernetes_config_using_install_target(tmp_path, cluster_config_factory):
+    llmb_install = tmp_path / "llmb"
+    log_dir = llmb_install / "workloads" / "inference_foo" / "experiments" / "run-1"
+    log_dir.mkdir(parents=True)
+    config_path = log_dir / "llmb-config_1794477600000000.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "job_info": {"job_id": "1794477600000000", "launch_time": "2026-11-12T10:00:00"},
+                "workload_info": {"framework": "nemo2", "workload_type": "inference"},
+                "model_info": {"model_name": "model-a", "model_size": "7b", "dtype": "fp8", "scale": 8},
+                "job_config": {"profile_enabled": False, "proxy": False},
+            }
+        )
+    )
+    (llmb_install / ".nvcre_jobs.json").write_text(
+        json.dumps({"app": {"workloadrun_name": "legacy-run", "job_dir": str(log_dir)}})
+    )
+    config = cluster_config_factory(
+        {
+            "launcher": {"llmb_install": str(llmb_install)},
+            "execution_target": "kubernetes",
+            "kubernetes": {"namespace": "legacy-ns"},
+        }
+    )
+    workloads = {"inference_foo": {"metadata": {"run": {"launcher_type": "nemo"}}}}
+
+    record = job_record_from_config(llmb_install, config_path, workloads, cluster_config=config)
+
+    assert record is not None
+    assert record.job_id == 1794477600000000
+    assert record.launcher_type == "nemo"
+    assert record.namespace == "legacy-ns"
+    assert record.workloadrun_name == "legacy-run"
+
+
+@pytest.mark.parametrize("schema_version", [None, 3, "2"])
+def test_job_history_rejects_explicit_unknown_schema_versions(tmp_path, schema_version):
+    config_path = tmp_path / "llmb-config_123.yaml"
+    config_path.write_text(yaml.safe_dump({"schema_version": schema_version, "job_info": {"job_id": "123"}}))
+
+    assert job_record_from_config(tmp_path, config_path, {}) is None
 
 
 def test_rebuild_history_skips_legacy_sbatch_configs(tmp_path, cluster_config_factory):
@@ -1618,6 +1715,53 @@ def _kubernetes_config(tmp_path, cluster_config_factory):
     )
 
 
+def _write_v2_kubernetes_archive(llmb_install, job_id):
+    config_path = llmb_install / "workloads" / "w" / "experiments" / "run" / f"llmb-config_{job_id}.yaml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 2,
+                "execution_target": "kubernetes",
+                "run": {"id": str(job_id), "launcher_type": "nemo", "submitted_at": "2026-11-12T10:00:00Z"},
+                "kubernetes": {"namespace": "ns", "workload_reference": {"kind": "WorkloadRun", "name": "wr"}},
+            }
+        )
+    )
+    return config_path
+
+
+def test_rebuild_history_keeps_terminal_kubernetes_rows(tmp_path, cluster_config_factory):
+    config = _kubernetes_config(tmp_path, cluster_config_factory)
+    _write_v2_kubernetes_archive(tmp_path / "llmb", 9)
+    with patch("llmb_run.job_history._refresh_nvcre_statuses", return_value=0):
+        rebuild_history(config, {})
+    with sqlite3.connect(get_history_db_path(config.llmb_install)) as conn:
+        conn.execute("UPDATE jobs SET slurm_state = 'FAILED', elapsed = '00:10:00' WHERE job_id = 9")
+
+    with patch("llmb_run.job_history._refresh_nvcre_statuses", return_value=0) as nvcre:
+        rebuild_history(config, {})
+
+    assert nvcre.call_args.args[1] == []
+    assert get_job(config, 9)["elapsed"] == "00:10:00"
+
+
+def test_rebuild_keeps_stored_workloadrun_name_missing_from_archive(tmp_path, cluster_config_factory):
+    config = _kubernetes_config(tmp_path, cluster_config_factory)
+    config_path = _write_v2_kubernetes_archive(tmp_path / "llmb", 9)
+    archive = yaml.safe_load(config_path.read_text())
+    del archive["kubernetes"]["workload_reference"]
+    del archive["kubernetes"]["namespace"]
+    config_path.write_text(yaml.safe_dump(archive))
+    upsert_static_job(config, JobRecord(job_id=9, launcher_type="nemo", namespace="old-ns", workloadrun_name="wr"))
+
+    with patch("llmb_run.job_history._refresh_nvcre_statuses", return_value=0):
+        rebuild_history(config, {})
+
+    row = get_job(config, 9)
+    assert (row["namespace"], row["workloadrun_name"]) == ("old-ns", "wr")
+
+
 def test_kubernetes_jobs_are_never_sent_to_sacct(tmp_path, cluster_config_factory):
     config = _kubernetes_config(tmp_path, cluster_config_factory)
     # nvcre ids are synthetic; one row has its WorkloadRun name recorded and one does not.
@@ -1699,6 +1843,19 @@ def test_kubernetes_identifiers_are_recorded_whatever_the_metadata_launcher(tmp_
     )
 
     assert get_job(config, 9)["namespace"] == "ns"  # without it the nvcre refresh cannot find the row
+
+
+def test_kubernetes_sbatch_submissions_keep_their_job_directory(tmp_path, cluster_config_factory):
+    config = _kubernetes_config(tmp_path, cluster_config_factory)
+    run_dir = tmp_path / "llmb" / "workloads" / "w" / "experiments" / "run"
+    task = WorkloadTask("w", "nccl", "bf16", 8)
+    workloads = {"w": {"metadata": {"run": {"launcher_type": "sbatch"}}, "workload": "w"}}
+
+    with patch("llmb_run.job_history.workloadrun_name_for", return_value="wr") as lookup:
+        record_job_submission(config, task, SlurmJob(job_id=9, job_workdir=str(run_dir)), workloads)
+
+    lookup.assert_called_once_with(str(run_dir))
+    assert get_job(config, 9)["log_dir"] == str(run_dir)
 
 
 def test_nvcre_rows_are_refreshed_whatever_their_launcher_type(tmp_path, cluster_config_factory):
@@ -2003,6 +2160,54 @@ def test_nvcre_launch_activates_the_workload_venv(tmp_path, cluster_config_facto
     assert env["PATH"].split(os.pathsep)[0] == os.path.join(venv_path, "bin")
     assert env["VIRTUAL_ENV"] == venv_path
     assert "LLMB_PYTHON" not in env  # the POC-era interpreter pin is gone
+
+
+def _nvcre_script_launch(tmp_path, cluster_config_factory, run_metadata):
+    """Run NVCreLauncher.launch for a venv-less (sbatch-style) workload; return the launch.sh call."""
+    from llmb_run.job_launcher import NVCreLauncher
+
+    config = cluster_config_factory(
+        {
+            "launcher": {"llmb_install": str(tmp_path / "llmb"), "gpu_type": "gb300"},
+            "execution_target": "kubernetes",
+            "kubernetes": {"namespace": "ns"},
+            "workloads": {"config": {}},
+        }
+    )
+    workloads = {
+        "microbenchmark_nccl": {
+            "dir": str(tmp_path),
+            "metadata": {"container": {"images": ["nvcr.io#nvidia/nemo:26.08.01"]}, "run": run_metadata},
+        }
+    }
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured.update(argv=argv, **kwargs)
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="stop here")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        NVCreLauncher(config, workloads).launch(WorkloadTask("microbenchmark_nccl", "nccl", "fp8", 8))
+    return captured
+
+
+@pytest.mark.parametrize("launcher_type", ["sbatch", "configured_sbatch"])
+def test_nvcre_launch_runs_script_workloads_without_a_venv(
+    tmp_path, cluster_config_factory, launcher_type, monkeypatch
+):
+    """Microbenchmarks have no venv; they get the same experiment dir and variables as on Slurm."""
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)  # the launcher copies the caller's environment
+    call = _nvcre_script_launch(
+        tmp_path, cluster_config_factory, {"launcher_type": launcher_type, "launch_script": "launch.sh"}
+    )
+    env = call["env"]
+
+    assert call["argv"] == ["./launch.sh"]
+    assert env["CLUSTER_TYPE"] == "kubernetes"
+    assert env["LLMB_WORKLOAD"] == str(tmp_path / "llmb" / "workloads" / "microbenchmark_nccl")
+    assert env["LLMB_EXPERIMENT_DIR"].startswith(env["LLMB_WORKLOAD"] + os.sep + "experiments" + os.sep)
+    assert env["GPUS_PER_NODE"] and env["LLMB_REPO"]
+    assert "VIRTUAL_ENV" not in env
 
 
 def test_completed_nvcre_job_is_cancelled_after_a_successful_pull(tmp_path, cluster_config_factory):

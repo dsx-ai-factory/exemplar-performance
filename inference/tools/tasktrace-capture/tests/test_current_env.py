@@ -50,8 +50,27 @@ def clean_current_env(monkeypatch):
         "_TASKTRACE_CAPTURE_BARRIER_COUNT",
         "_TASKTRACE_CAPTURE_TRACE_SHELL_COMMANDS",
         IMAGE_BASH_ENV_ENV,
+        current_env.HIDE_PATHS_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def private_process_list(tmp_path, monkeypatch):
+    """Stand-in for /proc of a container with its own process list (no kernel threads), as a pod has."""
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setattr(current_env, "PROC_ROOT", proc)
+    probe = current_env.namespace_prefix
+    probe.cache_clear()
+    yield proc
+    probe.cache_clear()
+
+
+def _share_node_process_list(proc: Path) -> None:
+    """Make the stand-in /proc show kthreadd, as a pyxis container on Slurm sees the node's processes."""
+    (proc / "2").mkdir()
+    (proc / "2" / "stat").write_text("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0\n")
 
 
 @pytest.fixture(autouse=True)
@@ -76,6 +95,7 @@ def _make_env(tmp_path: Path, *, workdir: Path | None = None, session_id: str = 
     env._links = []
     env._login_shell_capture_ready = False
     env._container_env = None
+    env._isolation = None
     env._image_from_dockerfile = None
     workdir = workdir or tmp_path / "testbed"
     workdir.mkdir(parents=True, exist_ok=True)
@@ -466,3 +486,95 @@ def test_is_dir_and_is_file_are_local(tmp_path):
     env = _make_env(tmp_path)
     assert _run(env.is_dir(str(tmp_path / "testbed"))) is True
     assert _run(env.is_file(str(tmp_path / "testbed"))) is False
+
+
+def test_kernel_threads_reveal_a_shared_process_list(private_process_list):
+    assert not current_env.node_process_list_visible()
+    (private_process_list / "2").mkdir()
+    (private_process_list / "2" / "stat").write_text("2 (sleep) S 1 2 2 0 -1 4194560 100 0 0 0\n")
+    assert not current_env.node_process_list_visible()
+    (private_process_list / "2" / "stat").unlink()
+    (private_process_list / "2").rmdir()
+    _share_node_process_list(private_process_list)
+    assert current_env.node_process_list_visible()
+
+
+def test_image_environment_layers_etc_environment_over_the_enroot_base(tmp_path, monkeypatch):
+    etc_environment = tmp_path / "environment"
+    etc_environment.write_text(
+        "# image ENV\nPATH=/opt/conda/bin:/usr/bin:/bin\nIMAGE_VAR=first\nIMAGE_VAR=second\nnot-an-assignment\n"
+    )
+    monkeypatch.setattr(current_env, "IMAGE_ENVIRONMENT", etc_environment)
+    monkeypatch.setenv("HOME", "/root")
+    assert current_env.image_environment() == {
+        "HOME": "/root",
+        "PATH": "/opt/conda/bin:/usr/bin:/bin",
+        "IMAGE_VAR": "first",
+    }
+    monkeypatch.setattr(current_env, "IMAGE_ENVIRONMENT", tmp_path / "missing")
+    assert current_env.image_environment()["PATH"] == "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def test_exec_in_a_shared_process_list_starts_from_the_image_environment_in_its_own_namespace(
+    tmp_path, monkeypatch, private_process_list
+):
+    _share_node_process_list(private_process_list)
+    etc_environment = tmp_path / "environment"
+    etc_environment.write_text(f"PATH={os.environ['PATH']}\nIMAGE_VAR=from-etc-environment\n")
+    monkeypatch.setattr(current_env, "IMAGE_ENVIRONMENT", etc_environment)
+    monkeypatch.setenv("SLURM_JOB_ID", "46145")
+    monkeypatch.setattr(current_env, "namespace_prefix", lambda: ("/usr/bin/env", "IN_OWN_NAMESPACE=yes"))
+    env = _make_env(tmp_path)
+    result = _run(env.exec('echo "$IMAGE_VAR ${IN_OWN_NAMESPACE:-no} ${SLURM_JOB_ID:-unset}"'))
+    assert result.stdout.strip() == "from-etc-environment yes unset"
+    assert current_env.container_environment_source() == etc_environment
+    assert current_env.process_isolation_summary()["pid_namespace"] == "created-per-exec"
+
+
+def test_namespace_argv_hides_directories_before_running_the_command(monkeypatch):
+    monkeypatch.setattr(current_env, "namespace_prefix", lambda: ("unshare", "--pid", "--"))
+    monkeypatch.setattr(current_env.shutil, "which", lambda name: f"/usr/bin/{name}")
+    argv = current_env.namespace_argv(["/bin/bash", "-c", "ls /model"], ["/model", "/srt slurm"])
+    assert argv[:6] == ["unshare", "--pid", "--", "/bin/sh", "-c", argv[5]]
+    script = argv[5]
+    assert script.startswith("/usr/bin/mount --make-rprivate / && ")
+    assert "/usr/bin/mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k,mode=0755 tasktrace-hidden /model" in script
+    assert "tasktrace-hidden '/srt slurm'" in script
+    assert script.endswith('exec "$@"')
+    assert argv[6:] == ["sh", "/bin/bash", "-c", "ls /model"]
+    assert current_env.namespace_argv(["true"], []) == ["unshare", "--pid", "--", "true"]
+
+
+def test_hidden_directories_need_a_shared_process_list(tmp_path, monkeypatch):
+    hidden = tmp_path / "launcher-mount"
+    hidden.mkdir()
+    monkeypatch.setenv(current_env.HIDE_PATHS_ENV, str(hidden))
+    env = _make_env(tmp_path)
+    with pytest.raises(RuntimeError, match="shares the node's process list"):
+        _run(env.exec("true"))
+
+
+def test_hidden_directories_must_stay_clear_of_the_trial(tmp_path, monkeypatch, private_process_list):
+    _share_node_process_list(private_process_list)
+    monkeypatch.setattr(current_env, "namespace_prefix", lambda: ("/usr/bin/env",))
+    env = _make_env(tmp_path)
+    monkeypatch.setenv(current_env.HIDE_PATHS_ENV, str(tmp_path / "testbed"))
+    monkeypatch.setattr(current_env.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="overlaps the task workdir.*; mount .util-linux. is not on PATH"):
+        _run(env.exec("true"))
+
+
+def test_preflight_checks_the_namespace_where_the_process_list_is_shared(tmp_path, monkeypatch, private_process_list):
+    _share_node_process_list(private_process_list)
+    etc_environment = tmp_path / "environment"
+    etc_environment.write_text("IMAGE_VAR=x\n")
+    monkeypatch.setattr(current_env, "IMAGE_ENVIRONMENT", etc_environment)
+
+    def refuse():
+        raise RuntimeError("no PID namespace can be created in it (Operation not permitted)")
+
+    monkeypatch.setattr(current_env, "namespace_prefix", refuse)
+    checks = {name: (ok, detail) for name, ok, detail in _current_container_checks()}
+    assert checks[f"{etc_environment} readable"][0] is True
+    ok, detail = checks["PID namespace per exec (this container shares the node's process list)"]
+    assert ok is False and "Operation not permitted" in detail

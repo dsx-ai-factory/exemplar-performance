@@ -10,6 +10,8 @@ shell tape.  This module preserves the executable tool semantics required by
 Codex-style ATIF trajectories: shell commands, interactive command sessions,
 and workspace patches.  It also supports the provenance-gated
 ``mini-swe-agent-1.1`` wrapper that preserves mini-swe's ``bash`` tool shape.
+Pi trajectories retain their per-call result binding and native bash, read,
+write, and edit semantics.
 Non-executing planning calls are retained in the report but do not alter the
 replay environment.
 """
@@ -22,6 +24,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -69,6 +72,12 @@ PROCESS_GROUP_TERMINATION_GRACE_SEC = 2.0
 PROCESS_GROUP_KILL_SETTLE_SEC = 2.0
 PROCESS_GROUP_POLL_SEC = 0.01
 DEFAULT_WRITE_STDIN_YIELD_SEC = 5.0
+# Codex's bounds on an empty write_stdin poll.
+CODEX_EMPTY_POLL_MIN_YIELD_SEC = 5.0
+CODEX_EMPTY_POLL_MAX_YIELD_SEC = 300.0
+# Under unpaced, an empty poll whose recording saw the session exit waits for
+# that exit until the session has run this many times its recorded run.
+UNPACED_RECORDED_EXIT_WAIT_FACTOR = 2.0
 _LeaderWaitResult = TypeVar("_LeaderWaitResult")
 _WALL_TIME_PATTERN = re.compile(r"Wall time:\s*([0-9]+(?:\.[0-9]+)?)\s*seconds", re.IGNORECASE)
 SUPPORTED_EXECUTING_TOOLS = frozenset(
@@ -83,6 +92,9 @@ SUPPORTED_EXECUTING_TOOLS = frozenset(
         "claude_grep",
         "claude_task_output",
         "claude_task_stop",
+        "pi_read",
+        "pi_write",
+        "pi_edit",
     }
 )
 IGNORED_METADATA_TOOLS = frozenset({"update_plan", "view_image", "web_search_call"})
@@ -125,6 +137,15 @@ def _is_code_mode_metadata_tool(tool: str) -> bool:
 
 MINI_SWE_AGENT_ORIGINAL_FORMAT = "mini-swe-agent-1.1"
 MINI_SWE_TOOL_ALIASES = {"bash": "exec_command"}
+PI_AGENT_NAME = "pi"
+PI_TOOL_ALIASES = {
+    "bash": "exec_command",
+    "read": "pi_read",
+    "write": "pi_write",
+    "edit": "pi_edit",
+}
+PI_READ_MAX_BYTES = 50 * 1024
+PI_READ_MAX_LINES = 2000
 CLAUDE_CODE_AGENT_NAME = "claude-code"
 CLAUDE_CODE_TOOL_ALIASES = {
     "Bash": "exec_command",
@@ -168,6 +189,8 @@ _SESSION_ID_PATTERN = re.compile(r"Process running with session ID\s+(\d+)")
 _EXEC_COMMAND_FAILURE_PATTERN = re.compile(r"\bexec_command failed\b", re.IGNORECASE)
 _TOOL_ARGUMENT_PARSE_FAILURE_PATTERN = re.compile(r"\bfailed to parse function arguments\b", re.IGNORECASE)
 _APPLY_PATCH_FAILURE_PATTERN = re.compile(r"\bapply_patch\b[^\n]*\b(?:failed|failure|rejected)\b", re.IGNORECASE)
+# ripgrep 14 prefixes its errors with "rg: "; ripgrep 13 does not.
+_RIPGREP_REGEX_PARSE_ERROR_PATTERN = re.compile(r"(?:rg: )?regex parse error")
 
 
 def _workload_environment() -> dict[str, str] | None:
@@ -213,6 +236,7 @@ class AtifAction:
     code_mode: bool = False
     parallel_group_id: str | None = None
     source_trajectory_id: str = "root"
+    source_cwd: str | None = None
 
 
 @dataclass(frozen=True)
@@ -224,7 +248,6 @@ class AtifTrajectory:
     session_id: str | None
     actions: list[AtifAction]
     subagent_trajectories_flattened: int = 0
-    contains_codex_exec: bool = False
 
     @property
     def trial_name(self) -> str:
@@ -242,6 +265,8 @@ class _RunningSession:
     log_path: Path
     log_handle: Any
     terminal: _PtyOutput | None = None
+    started: float = 0.0
+    source_start_sec: float = 0.0
 
 
 class _PtyOutput:
@@ -338,6 +363,8 @@ def _text_content(value: Any) -> str:
 
 
 def _source_agent_original_format(agent: dict[str, Any]) -> str | None:
+    if agent.get("name") == PI_AGENT_NAME:
+        return PI_AGENT_NAME
     extra = agent.get("extra")
     if not isinstance(extra, dict):
         return None
@@ -1176,6 +1203,8 @@ def _canonical_tool(tool: str, *, source_agent_original_format: str | None) -> s
     """Normalize known wrapper aliases without weakening generic ATIF validation."""
     if source_agent_original_format == MINI_SWE_AGENT_ORIGINAL_FORMAT:
         return MINI_SWE_TOOL_ALIASES.get(tool, tool)
+    if source_agent_original_format == PI_AGENT_NAME:
+        return PI_TOOL_ALIASES.get(tool, tool)
     if source_agent_original_format == CLAUDE_CODE_AGENT_NAME:
         return CLAUDE_CODE_TOOL_ALIASES.get(tool, tool)
     return tool
@@ -1188,7 +1217,7 @@ def _canonical_arguments(
     source_agent_original_format: str | None,
 ) -> dict[str, Any]:
     """Preserve mini-swe's raw payload while exposing canonical shell fields."""
-    if source_agent_original_format != MINI_SWE_AGENT_ORIGINAL_FORMAT or source_tool != "bash":
+    if source_agent_original_format not in {MINI_SWE_AGENT_ORIGINAL_FORMAT, PI_AGENT_NAME} or source_tool != "bash":
         if source_agent_original_format != CLAUDE_CODE_AGENT_NAME or source_tool != "Bash":
             return arguments
         if arguments.get("dangerouslyDisableSandbox") is True:
@@ -1251,6 +1280,31 @@ def _mini_swe_call_observation(step: dict[str, Any], call: dict[str, Any]) -> An
     ):
         return results[0]
     return _call_observation(step, call)
+
+
+def _pi_call_observation(step: dict[str, Any], call: dict[str, Any]) -> Any:
+    """Bind a Pi result by source_call_id while allowing an unfinished step."""
+    observation = step.get("observation")
+    if observation is None:
+        return None
+    results = observation.get("results") if isinstance(observation, dict) else None
+    call_id = call.get("tool_call_id")
+    if not isinstance(results, list):
+        raise ReplayError("Pi observation has no results list")
+    if not isinstance(call_id, str) or not call_id:
+        raise ReplayError("Pi tool call has no tool_call_id")
+    if sum(isinstance(item, dict) and item.get("tool_call_id") == call_id for item in step.get("tool_calls", [])) != 1:
+        raise ReplayError("Pi tool call identity is duplicated")
+    matching = [result for result in results if isinstance(result, dict) and result.get("source_call_id") == call_id]
+    if len(matching) > 1:
+        raise ReplayError(f"Pi tool call {call_id!r} has duplicate results")
+    return matching[0] if matching else None
+
+
+def _pi_is_error(observation: Any) -> bool | None:
+    extra = observation.get("extra") if isinstance(observation, dict) else None
+    value = extra.get("isError") if isinstance(extra, dict) else None
+    return value if type(value) is bool else None
 
 
 def _claude_background_task_id(observation: Any) -> str | None:
@@ -1665,6 +1719,7 @@ def read_trajectory(path: Path) -> AtifTrajectory:
         source_agent_original_format = _source_agent_original_format(node_agent)
         codex_exec_originator = _codex_exec_originator(node_agent)
         claude_code = _claude_code_agent(node_agent)
+        pi = source_agent_original_format == PI_AGENT_NAME
         if claude_code:
             source_agent_original_format = CLAUDE_CODE_AGENT_NAME
         steps = node["steps"]
@@ -1676,6 +1731,7 @@ def read_trajectory(path: Path) -> AtifTrajectory:
         tool_calls = step.get("tool_calls") or []
         if not isinstance(tool_calls, list):
             raise ReplayError(f"ATIF step {step_number} has invalid tool_calls")
+        pi_parallel_group_id = f"{node_id}:step-{step_number}:pi" if pi and len(tool_calls) > 1 else None
         for call_number, tool_call in enumerate(tool_calls, start=1):
             if not isinstance(tool_call, dict):
                 raise ReplayError(f"ATIF step {step_number} contains an invalid tool call")
@@ -1687,6 +1743,8 @@ def read_trajectory(path: Path) -> AtifTrajectory:
                 raise ReplayError(f"ATIF tool {source_tool!r} arguments are not an object")
             if claude_code and source_tool not in CLAUDE_CODE_TOOLS:
                 raise ReplayError(f"unsupported Claude Code tool: {source_tool}")
+            if pi and source_tool not in PI_TOOL_ALIASES:
+                raise ReplayError(f"unsupported Pi tool: {source_tool}")
             if claude_code and source_tool == "Bash" and arguments.get("dangerouslyDisableSandbox") is True:
                 raise ReplayError("unsupported Claude Code Bash payload: dangerouslyDisableSandbox=true")
             if claude_code and source_tool == "Bash":
@@ -1746,10 +1804,16 @@ def read_trajectory(path: Path) -> AtifTrajectory:
             observation = (
                 _mini_swe_call_observation(step, tool_call)
                 if mini_swe
-                else _call_observation(step, tool_call) if claude_code else step.get("observation")
+                else (
+                    _pi_call_observation(step, tool_call)
+                    if pi
+                    else _call_observation(step, tool_call) if claude_code else step.get("observation")
+                )
             )
             if mini_swe:
                 _mini_swe_result(observation)
+            if pi and observation is not None and _pi_is_error(observation) is None:
+                raise ReplayError(f"Pi result for action {len(actions) + 1} has no boolean extra.isError")
             consistent_result_error = _claude_consistent_result_is_error(observation) if claude_code else None
             if claude_code and source_tool in CLAUDE_CODE_AUXILIARY_METADATA_TOOLS:
                 call_id = tool_call.get("tool_call_id")
@@ -1792,7 +1856,9 @@ def read_trajectory(path: Path) -> AtifTrajectory:
                     arguments=arguments,
                     observation=observation,
                     observation_text=_text_content(observation),
+                    parallel_group_id=pi_parallel_group_id,
                     source_trajectory_id=source_trajectory_id,
+                    source_cwd=(_claude_step_cwd(step, step.get("step_id", step_number)) if claude_code else None),
                 )
             )
     if normalization is not None:
@@ -1817,9 +1883,6 @@ def read_trajectory(path: Path) -> AtifTrajectory:
         session_id=(payload.get("session_id") if isinstance(payload.get("session_id"), str) else None),
         actions=actions,
         subagent_trajectories_flattened=(len(preflattened_ids) - 1 if preflattened_ids else len(nodes) - 1),
-        contains_codex_exec=any(
-            _codex_exec_originator(node["agent"]) for _, node in nodes if isinstance(node.get("agent"), dict)
-        ),
     )
 
 
@@ -1843,23 +1906,10 @@ def validate_supported_actions(trajectory: AtifTrajectory) -> None:
     CPU numbers are comparable only when every executable action in the source
     trajectory is either reproduced or explicitly known to be metadata.
     """
-    if (
-        trajectory.contains_codex_exec
-        or _codex_exec_originator(trajectory.agent)
-        or any(action.code_mode for action in trajectory.actions)
-    ):
-        raise ReplayError("Codex exec ATIF replay and profiling are not supported in release 26.10")
-    if (
-        _claude_code_agent(trajectory.agent)
-        or trajectory.source_agent_original_format == CLAUDE_CODE_AGENT_NAME
-        or any(
-            action.source_agent_original_format == CLAUDE_CODE_AGENT_NAME or action.tool.startswith("claude_")
-            for action in trajectory.actions
-        )
-    ):
-        raise ReplayError("Claude Code ATIF replay and profiling are not supported in release 26.10")
     parallel_groups: dict[str, list[AtifAction]] = {}
     for action in trajectory.actions:
+        if action.tool in {"pi_read", "pi_write", "pi_edit"} and action.source_agent_original_format != PI_AGENT_NAME:
+            raise ReplayError("Pi file tools require agent.name=pi provenance")
         if action.tool == "exec_command":
             _execution_shell(action)
         if action.parallel_group_id:
@@ -1869,6 +1919,8 @@ def validate_supported_actions(trajectory: AtifTrajectory) -> None:
     for group_id, actions in parallel_groups.items():
         poll_sessions: set[str] = set()
         for action in actions:
+            if action.source_agent_original_format == PI_AGENT_NAME:
+                continue
             safe_poll = (
                 action.tool == "write_stdin"
                 and action.arguments.get("chars") == ""
@@ -1919,6 +1971,12 @@ def _recorded_tool_wall_sec(action: AtifAction) -> float:
     isolated from tool-execution time. Returns 0.0 when no wall time is recorded
     (e.g. ``apply_patch``), which collapses that turn's gap to issue-to-issue.
     """
+    if action.source_agent_original_format == PI_AGENT_NAME:
+        extra = action.observation.get("extra") if isinstance(action.observation, dict) else None
+        finished_ms = extra.get("timestamp") if isinstance(extra, dict) else None
+        if isinstance(finished_ms, (int, float)) and not isinstance(finished_ms, bool):
+            return max(0.0, float(finished_ms) / 1000.0 - action.timestamp_sec)
+        return 0.0
     match = _WALL_TIME_PATTERN.search(action.observation_text)
     if match is None:
         return 0.0
@@ -1946,6 +2004,22 @@ def _source_argument_parse_failed(action: AtifAction) -> bool:
 
 
 def _source_outcome(action: AtifAction) -> tuple[str, int | None, str | None]:
+    if action.source_agent_original_format == PI_AGENT_NAME:
+        if action.observation is None:
+            return "unknown", None, None
+        if _pi_is_error(action.observation) is False:
+            return "ok", None, None
+        content = action.observation_text.lower()
+        if "validation failed for tool" in content or ("tool call" in content and "was not executed" in content):
+            return "skipped_not_executed", None, None
+        if "command timed out" in content or "timed out after" in content:
+            return "timed_out", None, None
+        match = re.search(
+            r"(?:command\s+)?exited with (?:code|status)\s+(-?\d+)",
+            action.observation_text,
+            re.IGNORECASE,
+        )
+        return "failed", int(match.group(1)) if match else None, None
     if action.source_agent_original_format == MINI_SWE_AGENT_ORIGINAL_FORMAT and action.source_tool == "bash":
         mini_swe_result = _mini_swe_result(action.observation)
         if mini_swe_result is not None:
@@ -2008,7 +2082,9 @@ def _source_outcome(action: AtifAction) -> tuple[str, int | None, str | None]:
                 )
             )
         )
-        return ("failed" if is_error else "ok"), None, None
+        interpretation = None if is_error else _claude_return_code_interpretation(action)
+        returncode = 1 if interpretation in _CLAUDE_EXIT_1_INTERPRETATIONS else None
+        return ("failed" if is_error or interpretation is not None else "ok"), returncode, None
     if _source_argument_parse_failed(action):
         return "failed", None, None
     if action.tool == "exec_command" and _EXEC_COMMAND_FAILURE_PATTERN.search(action.observation_text):
@@ -2083,6 +2159,32 @@ def _claude_result_is_error(observation: Any) -> bool | None:
 def _claude_code_result(action: AtifAction) -> bool | None:
     """Return Claude's recorded error flag, preserving its per-call pairing."""
     return _claude_result_is_error(action.observation)
+
+
+def _claude_step_cwd(step: dict[str, Any], step_id: Any) -> str | None:
+    """Read the absolute directory Claude Code's shell was in when the step started (``extra.cwd``)."""
+    extra = step.get("extra")
+    cwd = extra.get("cwd") if isinstance(extra, dict) else None
+    if cwd is None:
+        return None
+    if not isinstance(cwd, str) or "\0" in cwd or not cwd.startswith("/"):
+        raise ReplayError(f"Claude Code step {json.dumps(step_id)} extra.cwd is not an absolute path")
+    return cwd
+
+
+_CLAUDE_EXIT_1_INTERPRETATIONS = frozenset(
+    {"No matches found", "Some directories were inaccessible", "Files differ", "Condition is false"}
+)
+
+
+def _claude_return_code_interpretation(action: AtifAction) -> str | None:
+    """Claude Code's reading of a non-zero Bash exit, recorded instead of the exit code."""
+    if action.source_tool != "Bash":
+        return None
+    value: Any = action.observation
+    for key in ("extra", "tool_result_metadata", "tool_use_result", "returnCodeInterpretation"):
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, str) and value else None
 
 
 def _outcome_matches(
@@ -2291,10 +2393,30 @@ def _claude_read(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]
     return result
 
 
+def _missing_recorded_search_root(action: AtifAction) -> dict[str, Any] | None:
+    """Report a Grep or Glob whose recorded directory is missing as a launch failure."""
+    path = action.arguments.get("path")
+    if (
+        (isinstance(path, str) and Path(path).is_absolute())
+        or action.source_cwd is None
+        or Path(action.source_cwd).is_dir()
+    ):
+        return None
+    return {
+        "status": "failed",
+        "returncode": None,
+        "stderr_preview": f"ATIF action {action.index} workdir does not exist: {action.source_cwd}",
+        "launch_failed": True,
+        "command_executed": False,
+    }
+
+
 def _claude_search_root(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]) -> Path:
     path = action.arguments.get("path", ".")
     if not isinstance(path, str) or "\0" in path:
         raise ReplayError(f"ATIF action {action.index} {action.source_tool} path must be a non-NUL string")
+    if action.source_cwd is not None:
+        path = str(Path(action.source_cwd) / path)
     return _workspace_path(path, cwd=cwd, patch_roots=patch_roots)
 
 
@@ -2397,16 +2519,24 @@ def _claude_grep(
         }
     except OSError as exc:
         raise ReplayError(f"ATIF action {action.index} Grep could not run ripgrep: {exc}") from exc
-    ok = result.returncode <= 1
+    # Claude Code before 2.1.208 replied to a pattern ripgrep rejected with an empty search.
+    empty_search = (
+        result.returncode == 2
+        and not result.stdout
+        and _RIPGREP_REGEX_PARSE_ERROR_PATTERN.match(result.stderr) is not None
+        and _claude_grep_recorded_no_results(action, output_mode)
+    )
+    returncode = 1 if empty_search else result.returncode
+    ok = returncode <= 1
     matches = result.stdout.splitlines()
     total_matches = (
         sum(int(line.rsplit(":", 1)[1]) for line in matches if ":" in line) if output_mode == "count" else None
     )
     matches = matches[offset : None if head_limit is None else offset + head_limit]
     rendered = "\n".join(matches)
-    return {
+    report = {
         "status": "ok" if ok else "failed",
-        "returncode": result.returncode,
+        "returncode": returncode,
         "path": str(root),
         "output_mode": output_mode,
         "matches_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
@@ -2414,6 +2544,25 @@ def _claude_grep(
         "total_matches": total_matches,
         "stderr_preview": _preview(result.stderr),
     }
+    if empty_search:
+        report["invalid_pattern_reported_as_no_matches"] = True
+    return report
+
+
+def _claude_grep_recorded_no_results(action: AtifAction, output_mode: str) -> bool:
+    """Whether Claude Code recorded this Grep as its zero-result reply for ``output_mode``."""
+    # Some ATIF exports append "\n\n[metadata] {...}" to the content; the raw
+    # tool result keeps the reply Claude Code sent.
+    extra = action.observation.get("extra") if isinstance(action.observation, dict) else None
+    metadata = extra.get("tool_result_metadata") if isinstance(extra, dict) else None
+    raw = metadata.get("raw_tool_result") if isinstance(metadata, dict) else None
+    reply = _text_content(raw["content"]) if isinstance(raw, dict) and "content" in raw else action.observation_text
+    no_results = {
+        "files_with_matches": "No files found",
+        "content": "No matches found",
+        "count": "No matches found\n\nFound 0 total occurrences across 0 files.",
+    }
+    return _claude_result_is_error(action.observation) is not True and reply == no_results[output_mode]
 
 
 def _claude_grep_input_validation_parameter(action: AtifAction) -> str | None:
@@ -2433,7 +2582,7 @@ def _claude_grep_input_validation_parameter(action: AtifAction) -> str | None:
 def _claude_edit(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]) -> dict[str, Any]:
     path = action.arguments.get("file_path")
     old, new = action.arguments.get("old_string"), action.arguments.get("new_string")
-    replace_all = action.arguments.get("replace_all")
+    replace_all = action.arguments.get("replace_all", False)
     if (
         not isinstance(path, str)
         or not isinstance(old, str)
@@ -2456,6 +2605,149 @@ def _claude_edit(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]
     return {"status": "ok", "returncode": 0, "path": str(destination)}
 
 
+def _pi_path(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]) -> Path:
+    path = action.arguments.get("path")
+    if not isinstance(path, str) or "\0" in path:
+        raise ReplayError(f"ATIF action {action.index} has no string path")
+    try:
+        return _workspace_path(path, cwd=cwd, patch_roots=patch_roots)
+    except ReplayError:
+        raise
+    except RuntimeError as exc:
+        raise ReplayError(f"unable to resolve Pi path: {path}") from exc
+
+
+def _pi_write(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]) -> dict[str, Any]:
+    content = action.arguments.get("content")
+    if not isinstance(content, str):
+        raise ReplayError("Pi write content is missing or is not a string")
+    path = _pi_path(action, cwd=cwd, patch_roots=patch_roots)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8", newline="")
+    return {
+        "status": "ok",
+        "returncode": 0,
+        "path": str(path),
+        "bytes_written": len(content.encode("utf-16-le", errors="surrogatepass")) // 2,
+    }
+
+
+def _pi_read_text(source: str, raw_path: str, offset: int, limit: int | None) -> tuple[str, int]:
+    all_lines = source.split("\n")
+    start = offset - 1
+    if start >= len(all_lines):
+        raise ReplayError(f"Offset {offset} is beyond end of file ({len(all_lines)} lines total)")
+    end = len(all_lines) if limit is None else min(start + limit, len(all_lines))
+    selected = "\n".join(all_lines[start:end])
+    lines = [] if not selected else selected.split("\n")
+    if selected.endswith("\n"):
+        lines.pop()
+    if len(lines) <= PI_READ_MAX_LINES and len(selected.encode()) <= PI_READ_MAX_BYTES:
+        if limit is not None and end < len(all_lines):
+            selected += f"\n\n[{len(all_lines) - end} more lines in file. " f"Use offset={end + 1} to continue.]"
+        return selected, len(lines)
+    first_bytes = len(lines[0].encode())
+    if first_bytes > PI_READ_MAX_BYTES:
+        size = (
+            f"{first_bytes}B"
+            if first_bytes < 1024
+            else f"{first_bytes / 1024:.1f}KB" if first_bytes < 1024 * 1024 else f"{first_bytes / (1024 * 1024):.1f}MB"
+        )
+        return (
+            (
+                f"[Line {offset} is {size}, exceeds 50.0KB limit. Use bash: "
+                f"sed -n '{offset}p' {raw_path} | head -c {PI_READ_MAX_BYTES}]"
+            ),
+            0,
+        )
+    output: list[str] = []
+    output_bytes = 0
+    truncated_by_bytes = False
+    for line in lines[:PI_READ_MAX_LINES]:
+        line_bytes = len(line.encode()) + bool(output)
+        if output_bytes + line_bytes > PI_READ_MAX_BYTES:
+            truncated_by_bytes = True
+            break
+        output.append(line)
+        output_bytes += line_bytes
+    last = offset + len(output) - 1
+    byte_note = " (50.0KB limit)" if truncated_by_bytes else ""
+    suffix = f"[Showing lines {offset}-{last} of {len(all_lines)}{byte_note}. " f"Use offset={last + 1} to continue.]"
+    shown = "\n".join(output)
+    return f"{shown}\n\n{suffix}", len(output)
+
+
+def _pi_read(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]) -> dict[str, Any]:
+    offset, limit = action.arguments.get("offset", 1), action.arguments.get("limit")
+    if (
+        not isinstance(offset, int)
+        or isinstance(offset, bool)
+        or offset <= 0
+        or (limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0))
+    ):
+        raise ReplayError(f"ATIF action {action.index} read offset and limit must be positive integers")
+    path = _pi_path(action, cwd=cwd, patch_roots=patch_roots)
+    content, lines_read = _pi_read_text(
+        path.read_bytes().decode("utf-8", errors="replace"),
+        action.arguments["path"],
+        offset,
+        limit,
+    )
+    return {
+        "status": "ok",
+        "returncode": 0,
+        "path": str(path),
+        "offset": offset,
+        "limit": limit if limit is not None else PI_READ_MAX_LINES,
+        "lines_read": lines_read,
+        "bytes_read": len(content.encode()),
+        "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
+    }
+
+
+def _pi_edit(action: AtifAction, *, cwd: Path, patch_roots: tuple[Path, ...]) -> dict[str, Any]:
+    edits = action.arguments.get("edits")
+    if not isinstance(edits, list) or not edits:
+        raise ReplayError("Pi edit edits are missing or empty")
+    path = _pi_path(action, cwd=cwd, patch_roots=patch_roots)
+    text = path.read_bytes().decode("utf-8")
+    bom, crlf = text.startswith("\ufeff"), "\r\n" in text
+    source = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    replacements: list[tuple[int, int, str]] = []
+    # shortcut: Pi's Unicode fuzzy fallback is not replayed; add NFKC range mapping if a trace needs it.
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise ReplayError("Pi edit entry is not an object")
+        old, new = edit.get("oldText"), edit.get("newText")
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            raise ReplayError("Pi edit oldText or newText is missing")
+        old = old.replace("\r\n", "\n").replace("\r", "\n")
+        new = new.replace("\r\n", "\n").replace("\r", "\n")
+        starts = [match.start() for match in re.finditer(re.escape(old), source)]
+        if len(starts) != 1:
+            raise ReplayError(f"Pi edit oldText matched {len(starts)} times in {path}")
+        replacements.append((starts[0], starts[0] + len(old), new))
+    replacements.sort()
+    if any(replacements[index + 1][0] < replacements[index][1] for index in range(len(replacements) - 1)):
+        raise ReplayError("Pi edit ranges overlap")
+    output = source
+    for start, end, replacement in reversed(replacements):
+        output = output[:start] + replacement + output[end:]
+    if output == source:
+        raise ReplayError("Pi edit produced no changes")
+    if crlf:
+        output = output.replace("\n", "\r\n")
+    if bom:
+        output = "\ufeff" + output
+    path.write_text(output, encoding="utf-8", newline="")
+    return {
+        "status": "ok",
+        "returncode": 0,
+        "path": str(path),
+        "blocks_replaced": len(replacements),
+    }
+
+
 def _session_yield_sec(arguments: dict[str, Any]) -> float:
     value = arguments.get("yield_time_ms")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
@@ -2463,8 +2755,17 @@ def _session_yield_sec(arguments: dict[str, Any]) -> float:
     return 0.0
 
 
+def _codex_empty_poll_yield_sec(arguments: dict[str, Any]) -> float:
+    yielded = _session_yield_sec(arguments)
+    if math.isinf(yielded):
+        yielded = 0.0
+    return min(max(yielded, CODEX_EMPTY_POLL_MIN_YIELD_SEC), CODEX_EMPTY_POLL_MAX_YIELD_SEC)
+
+
 def _command_cwd(action: AtifAction, *, default_cwd: Path) -> Path:
     requested = action.arguments.get("workdir")
+    if requested is None:
+        requested = action.source_cwd
     if requested is None:
         return default_cwd
     if not isinstance(requested, str):
@@ -2763,8 +3064,18 @@ def _communicate_after_timeout(
     )
 
 
+def _pi_bash_timeout(arguments: dict[str, Any]) -> float | None:
+    value = arguments.get("timeout")
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < float(value) <= 2_147_483.647:
+        raise ReplayError("Pi bash timeout must be a valid positive number")
+    return float(value)
+
+
 def _execution_shell(action: AtifAction) -> tuple[str, str]:
     mini_swe = action.source_agent_original_format == MINI_SWE_AGENT_ORIGINAL_FORMAT and action.source_tool == "bash"
+    pi = action.source_agent_original_format == PI_AGENT_NAME and action.source_tool == "bash"
     shell = action.arguments.get("shell", "/bin/sh" if mini_swe else "/bin/bash")
     if (
         not isinstance(shell, str)
@@ -2774,7 +3085,7 @@ def _execution_shell(action: AtifAction) -> tuple[str, str]:
     ):
         raise ReplayError("exec_command shell must be an absolute bash, sh, dash, or zsh path")
     login = action.arguments.get(
-        "login", not mini_swe and action.source_agent_original_format != CLAUDE_CODE_AGENT_NAME
+        "login", not mini_swe and not pi and action.source_agent_original_format != CLAUDE_CODE_AGENT_NAME
     )
     if not isinstance(login, bool):
         raise ReplayError("exec_command login must be boolean")
@@ -2825,6 +3136,7 @@ def _execute_command(
     if not isinstance(command, str):
         raise ReplayError(f"ATIF action {action.index} exec_command has no string cmd")
     is_mini_swe = action.source_agent_original_format == MINI_SWE_AGENT_ORIGINAL_FORMAT and action.source_tool == "bash"
+    is_pi = action.source_agent_original_format == PI_AGENT_NAME and action.source_tool == "bash"
     shell, shell_flag = _execution_shell(action)
     tty = action.arguments.get("tty", False)
     try:
@@ -2893,7 +3205,9 @@ def _execute_command(
         except BaseException:
             log_handle.close()
             raise
-        session = _RunningSession(expected_session_id, process, log_path, log_handle, terminal)
+        session = _RunningSession(
+            expected_session_id, process, log_path, log_handle, terminal, time.monotonic(), action.timestamp_sec
+        )
         sessions[expected_session_id] = session
         yielded = _session_yield_sec(action.arguments)
         if yielded:
@@ -2916,7 +3230,9 @@ def _execute_command(
     # the source run.
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stdout_file:
         stderr_file = (
-            stdout_file if is_mini_swe else tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+            stdout_file
+            if is_mini_swe or is_pi
+            else tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
         )
         terminal = None
         try:
@@ -2938,7 +3254,7 @@ def _execute_command(
             recorded_timeout = (
                 _claude_bash_timeout(action.arguments)
                 if action.source_agent_original_format == CLAUDE_CODE_AGENT_NAME and action.source_tool == "Bash"
-                else None
+                else _pi_bash_timeout(action.arguments) if is_pi else None
             )
             effective_timeout = (
                 min(timeout_sec, recorded_timeout)
@@ -2955,7 +3271,7 @@ def _execute_command(
             else:
                 stdout_file.seek(0)
                 stdout = stdout_file.read()
-            if is_mini_swe:
+            if is_mini_swe or is_pi:
                 stderr = None
             else:
                 stderr_file.seek(0)
@@ -2963,14 +3279,14 @@ def _execute_command(
         finally:
             if terminal is not None:
                 terminal.close()
-            if not is_mini_swe:
+            if not is_mini_swe and not is_pi:
                 stderr_file.close()
     stdout = stdout or ""
     stderr = stderr or ""
     output_paths: dict[str, str] = {}
     if action_output_dir is not None:
         action_output_dir.mkdir(parents=True, exist_ok=True)
-        if is_mini_swe:
+        if is_mini_swe or is_pi:
             output_path = action_output_dir / f"action-{action.index:04d}.output.txt"
             output_path.write_text(stdout)
             output_paths["output_path"] = str(output_path)
@@ -3004,6 +3320,7 @@ def _write_stdin(
     action: AtifAction,
     *,
     timeout_sec: float | None,
+    unpaced: bool,
     expected_status: str,
     sessions: dict[str, _RunningSession],
 ) -> dict[str, Any]:
@@ -3054,11 +3371,21 @@ def _write_stdin(
             process.stdin.flush()
         except BrokenPipeError:
             pass
-    del expected_status
-    # A write_stdin poll observes the owned session for its recorded yield. The
+    # A write_stdin poll observes the owned session for a bounded yield. The
     # source terminal state is a comparison target, not permission to kill a
     # replay session whose timing differs and abort all later actions.
-    yielded = _session_yield_sec(action.arguments) or DEFAULT_WRITE_STDIN_YIELD_SEC
+    if chars:
+        yielded = _session_yield_sec(action.arguments) or DEFAULT_WRITE_STDIN_YIELD_SEC
+    else:
+        yielded = _codex_empty_poll_yield_sec(action.arguments)
+    codex_sec = yielded
+    # Unpaced replay drops the model's think time, so a background command the
+    # recording saw exit at this poll may still be running. The next step
+    # depended on that exit, so wait for it, up to a multiple of its recorded run.
+    if unpaced and not chars and expected_status in {"ok", "failed"}:
+        recorded_run = action.timestamp_sec + _recorded_tool_wall_sec(action) - session.source_start_sec
+        limit = UNPACED_RECORDED_EXIT_WAIT_FACTOR * recorded_run
+        yielded = max(codex_sec, limit - (time.monotonic() - session.started))
     remaining_timeout = max(0.0, timeout_sec - (time.monotonic() - input_started)) if timeout_sec is not None else None
     wait = min(yielded, remaining_timeout) if remaining_timeout is not None else yielded
     try:
@@ -3066,7 +3393,9 @@ def _write_stdin(
             raise subprocess.TimeoutExpired(process.args, timeout_sec)
         process.wait(timeout=wait)
     except subprocess.TimeoutExpired:
-        if input_timed_out or (remaining_timeout is not None and remaining_timeout <= yielded):
+        # A timeout within Codex's own wait stops the session. Within the extra wait
+        # for a recorded exit, it only ends that wait, and the session keeps running.
+        if input_timed_out or (remaining_timeout is not None and remaining_timeout <= codex_sec):
             _terminate_session(session)
             return {
                 "status": "timed_out",
@@ -3079,13 +3408,18 @@ def _write_stdin(
     if interrupted and returncode == -signal.SIGINT:
         returncode = 128 + signal.SIGINT
     status = "running" if returncode is None else ("ok" if returncode == 0 else "failed")
-    return {
+    result = {
         "status": status,
         "returncode": returncode,
         "process_root_pid": process.pid,
         "session_id": session_id,
         "session_log": str(session.log_path),
     }
+    beyond_codex_sec = time.monotonic() - input_started - codex_sec
+    if yielded > codex_sec and beyond_codex_sec > 0:
+        result["completion_timing_drift"] = "waited_for_recorded_exit"
+        result["wait_beyond_codex_sec"] = round(beyond_codex_sec, 9)
+    return result
 
 
 def _claude_background_session(action: AtifAction, sessions: dict[str, _RunningSession]) -> tuple[str, _RunningSession]:
@@ -3174,12 +3508,18 @@ def replay_trajectory(
     executable = [
         action
         for action in trajectory.actions
-        if action.tool in SUPPORTED_EXECUTING_TOOLS and _source_outcome(action)[0] != "skipped_not_executed"
+        if action.tool in SUPPORTED_EXECUTING_TOOLS
+        and _source_outcome(action)[0] != "skipped_not_executed"
+        and not (action.source_agent_original_format == PI_AGENT_NAME and action.observation is None)
     ]
-    if not executable:
+    if not executable and not any(
+        action.source_agent_original_format == PI_AGENT_NAME and action.observation is None
+        for action in trajectory.actions
+    ):
         raise ReplayError("ATIF trajectory has no source-executed supported actions to replay")
-    first_timestamp = executable[0].timestamp_sec
-    source_end = executable[-1].timestamp_sec
+    schedule = executable or trajectory.actions
+    first_timestamp = schedule[0].timestamp_sec if schedule else 0.0
+    source_end = schedule[-1].timestamp_sec if schedule else first_timestamp
     replay_started = time.monotonic()
     # For ``llm-gaps`` pacing: the recorded finish epoch of the previous executed
     # action (its issue timestamp plus its recorded tool wall time) and the
@@ -3205,12 +3545,24 @@ def replay_trajectory(
                 "source_returncode": expected_returncode,
                 "source_trajectory_id": action.source_trajectory_id,
             }
+            if action.source_agent_original_format == CLAUDE_CODE_AGENT_NAME:
+                interpretation = _claude_return_code_interpretation(action)
+                if interpretation is not None:
+                    result["source_returncode_interpretation"] = interpretation
             if action.parallel_group_id is not None:
                 result["parallel_group_id"] = action.parallel_group_id
                 result["parallel_execution"] = "sequentialized_for_per_command_cpu"
             if _is_metadata_action(action):
                 result["status"] = "ignored_metadata"
                 result["outcome_matches_source"] = True
+                results.append(result)
+                continue
+            if action.source_agent_original_format == PI_AGENT_NAME and action.observation is None:
+                result.update(
+                    status="source_outcome_unavailable",
+                    command_executed=False,
+                    outcome_matches_source=None,
+                )
                 results.append(result)
                 continue
             if expected_status == "skipped_not_executed":
@@ -3257,6 +3609,7 @@ def replay_trajectory(
                 outcome = _write_stdin(
                     action,
                     timeout_sec=timeout_sec,
+                    unpaced=pacing == UNPACED,
                     expected_status=expected_status,
                     sessions=sessions,
                 )
@@ -3285,6 +3638,11 @@ def replay_trajectory(
                     "source_input_validation_reproduced": True,
                     "unsupported_arguments": [parameter],
                 }
+            elif (
+                action.tool in {"claude_glob", "claude_grep"}
+                and (missing_root := _missing_recorded_search_root(action)) is not None
+            ):
+                outcome = missing_root
             elif action.tool in {"claude_write", "claude_edit", "claude_read", "claude_glob", "claude_grep"}:
                 try:
                     operation = {
@@ -3299,6 +3657,16 @@ def replay_trajectory(
                         kwargs["timeout_sec"] = timeout_sec
                     outcome = operation(action, **kwargs)
                 except ReplayError as exc:
+                    outcome = {"status": "failed", "returncode": 1, "stderr_preview": str(exc)}
+            elif action.tool in {"pi_read", "pi_write", "pi_edit"}:
+                try:
+                    operation = {
+                        "pi_read": _pi_read,
+                        "pi_write": _pi_write,
+                        "pi_edit": _pi_edit,
+                    }[action.tool]
+                    outcome = operation(action, cwd=cwd, patch_roots=patch_roots)
+                except (OSError, UnicodeError, ReplayError) as exc:
                     outcome = {"status": "failed", "returncode": 1, "stderr_preview": str(exc)}
             else:
                 raise ReplayError(f"unexpected supported action tool: {action.tool!r}")
@@ -3388,6 +3756,7 @@ def replay_trajectory(
             action.index > aborted_after_timeout_action_index
             and action.tool in SUPPORTED_EXECUTING_TOOLS
             and _source_outcome(action)[0] != "skipped_not_executed"
+            and not (action.source_agent_original_format == PI_AGENT_NAME and action.observation is None)
             for action in trajectory.actions
         )
         if aborted_after_timeout_action_index is not None
@@ -3448,6 +3817,9 @@ def replay_trajectory(
             "source_outcome_comparison_unavailable_count": len(comparison_unavailable),
             "actions_completed_before_recorded_poll": sum(
                 result.get("completion_timing_drift") == "completed_before_recorded_poll" for result in results
+            ),
+            "actions_waited_for_recorded_exit": sum(
+                result.get("completion_timing_drift") == "waited_for_recorded_exit" for result in results
             ),
             "sessions_terminated_at_end": terminated_session_ids,
             "source_interval_sec": round(source_end - first_timestamp, 9),

@@ -75,6 +75,10 @@ SNAPSHOT_DIR=$(realpath "$SNAPSHOT_DIR")
 
 pushd "${SNAPSHOT_DIR}"
 
+# Fix the async collector reservation race in the pinned nemo-rl.
+# Applied to this run's snapshot only; the ceiling keeps git apply from using a parent repository.
+GIT_CEILING_DIRECTORIES=$(dirname "$SNAPSHOT_DIR") git apply "${LLMB_REPO}/patches/nemo_rl_async_reservation_fix.patch"
+
 CONFIG_PATH=${SNAPSHOT_DIR}/examples/configs/super/stage2_${suffix}.yaml
 
 export VLLM_PRECOMPILED_WHEEL_LOCATION="https://github.com/vllm-project/vllm/releases/download/v0.13.0/vllm-0.13.0-cp38-abi3-manylinux_2_31_x86_64.whl"
@@ -99,6 +103,7 @@ MOUNTS=${LLMB_INSTALL}:${LLMB_INSTALL},${LLMB_REPO}:${LLMB_REPO}
 MOUNTS+=,${CODE_DIR}/3rdparty/Megatron-LM-workspace/Megatron-LM:/opt/nemo-rl/3rdparty/Megatron-LM-workspace/Megatron-LM
 MOUNTS+=,${LLMB_INSTALL}/workloads/rl_nemotron_3/NeMo-RL/nemo_rl/algorithms/grpo.py:/opt/nemo-rl/nemo_rl/algorithms/grpo.py:ro
 MOUNTS+=,${LLMB_INSTALL}/workloads/rl_nemotron_3/NeMo-RL/nemo_rl/models/generation/vllm/vllm_worker_async.py:/opt/nemo-rl/nemo_rl/models/generation/vllm/vllm_worker_async.py:ro
+MOUNTS+=,${SNAPSHOT_DIR}/nemo_rl/algorithms/async_utils.py:/opt/nemo-rl/nemo_rl/algorithms/async_utils.py:ro
 export MOUNTS
 
 # ---- Build the run command ----

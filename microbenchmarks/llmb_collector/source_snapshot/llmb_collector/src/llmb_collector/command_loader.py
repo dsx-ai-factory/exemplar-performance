@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Load collector command specs from realm/domain YAML files."""
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from enum import StrEnum
 from importlib import metadata, resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -14,21 +15,26 @@ from typing import Any, Literal
 
 import yaml
 
-REALM_SYSTEM = "system"
-REALM_NETWORK = "network"
-REALM_CONTAINER = "container"
-REALM_IDS = (REALM_SYSTEM, REALM_NETWORK, REALM_CONTAINER)
 ENTRY_POINT_GROUP = "llmb"
+
+
+class Realm(StrEnum):
+    """Top-level collection area; each value is also its config directory name."""
+
+    SYSTEM = "system"
+    NETWORK = "network"
+    CONTAINER = "container"
 
 
 @dataclass(frozen=True)
 class CommandSpec:
     id: str
-    realm: str
+    realm: Realm
     domain: str
     description: str
     argv: list[str]
     source: str
+    parser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -44,15 +50,15 @@ class CommandFinding:
 @dataclass(frozen=True)
 class CommandRegistry:
     commands: dict[str, CommandSpec]
-    by_realm: dict[str, list[str]]
-    by_domain: dict[tuple[str, str], list[str]]
+    by_realm: dict[Realm, list[str]]
+    by_domain: dict[tuple[Realm, str], list[str]]
     findings: tuple[CommandFinding, ...]
 
-    def domains_for_realm(self, realm: str) -> dict[str, list[str]]:
+    def domains_for_realm(self, realm: Realm) -> dict[str, list[str]]:
         """Return domain -> command ids for a realm."""
         return {domain: names for (domain_realm, domain), names in self.by_domain.items() if domain_realm == realm}
 
-    def commands_for_realm(self, realm: str) -> dict[str, list[str]]:
+    def commands_for_realm(self, realm: Realm) -> dict[str, list[str]]:
         """Return command id -> argv for a realm."""
         return {name: self.commands[name].argv for name in self.by_realm.get(realm, [])}
 
@@ -60,6 +66,14 @@ class CommandRegistry:
 def _as_str(value: Any, label: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label}: expected string")
+    return value
+
+
+def _as_optional_name(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label}: expected non-empty string")
     return value
 
 
@@ -77,7 +91,7 @@ def _as_argv(value: Any, label: str) -> list[str]:
 def _parse_domain_document(
     raw: Any,
     source: str,
-    realm: str,
+    realm: Realm,
     domain: str,
 ) -> list[CommandSpec]:
     if not isinstance(raw, dict):
@@ -100,19 +114,20 @@ def _parse_domain_document(
                 description=_as_str(description, f"{source} commands[{command_id}].description"),
                 argv=_as_argv(spec_raw.get("argv"), f"{source} commands[{command_id}].argv"),
                 source=source,
+                parser=_as_optional_name(spec_raw.get("parser"), f"{source} commands[{command_id}].parser"),
             )
         )
     return commands
 
 
-def _load_domain_file(path: Path, realm: str, domain: str) -> list[CommandSpec]:
+def _load_domain_file(path: Path, realm: Realm, domain: str) -> list[CommandSpec]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     return _parse_domain_document(raw, str(path), realm, domain)
 
 
 def _load_domain_resource(
     resource: Traversable,
-    realm: str,
+    realm: Realm,
     domain: str,
     source: str,
 ) -> list[CommandSpec]:
@@ -186,17 +201,17 @@ def find_command_findings(commands: dict[str, CommandSpec]) -> tuple[CommandFind
 
 def _empty_registry_parts() -> tuple[
     dict[str, CommandSpec],
-    dict[str, list[str]],
-    dict[tuple[str, str], list[str]],
+    dict[Realm, list[str]],
+    dict[tuple[Realm, str], list[str]],
 ]:
-    return {}, {realm: [] for realm in REALM_IDS}, {}
+    return {}, {realm: [] for realm in Realm}, {}
 
 
 def _add_specs(
     specs: list[CommandSpec],
     commands: dict[str, CommandSpec],
-    by_realm: dict[str, list[str]],
-    by_domain: dict[tuple[str, str], list[str]],
+    by_realm: dict[Realm, list[str]],
+    by_domain: dict[tuple[Realm, str], list[str]],
 ) -> None:
     for spec in specs:
         if spec.id in commands:
@@ -209,8 +224,8 @@ def _add_specs(
 
 def _build_registry(
     commands: dict[str, CommandSpec],
-    by_realm: dict[str, list[str]],
-    by_domain: dict[tuple[str, str], list[str]],
+    by_realm: dict[Realm, list[str]],
+    by_domain: dict[tuple[Realm, str], list[str]],
 ) -> CommandRegistry:
     return CommandRegistry(
         commands=commands,
@@ -222,10 +237,10 @@ def _build_registry(
 
 def _load_registry_from_resource_root(root: Traversable, source_prefix: str) -> CommandRegistry:
     commands, by_realm, by_domain = _empty_registry_parts()
-    for realm in REALM_IDS:
+    for realm in Realm:
         realm_dir = root.joinpath(realm)
         if not realm_dir.is_dir():
-            raise ValueError(f"{source_prefix}: missing realm directory {realm!r}")
+            raise ValueError(f"{source_prefix}: missing realm directory {realm.value!r}")
         for resource in sorted(realm_dir.iterdir(), key=lambda item: item.name):
             if not resource.name.endswith(".yaml") or not resource.is_file():
                 continue
@@ -240,24 +255,15 @@ def load_registry_from_directory(directory: Path | str) -> CommandRegistry:
     root = Path(directory)
     commands, by_realm, by_domain = _empty_registry_parts()
 
-    for realm in REALM_IDS:
+    for realm in Realm:
         realm_dir = root / realm
         if not realm_dir.is_dir():
-            raise ValueError(f"{root}: missing realm directory {realm!r}")
+            raise ValueError(f"{root}: missing realm directory {realm.value!r}")
         for path in sorted(realm_dir.glob("*.yaml")):
             domain = path.stem
             _add_specs(_load_domain_file(path, realm, domain), commands, by_realm, by_domain)
 
     return _build_registry(commands, by_realm, by_domain)
-
-
-def _try_directory(path: Path) -> CommandRegistry | None:
-    if not path.is_dir():
-        return None
-    try:
-        return load_registry_from_directory(path)
-    except (OSError, ValueError, yaml.YAMLError):
-        return None
 
 
 def _try_package_registry() -> CommandRegistry | None:
@@ -305,28 +311,10 @@ def _try_config_root(root: Path | Traversable, source_prefix: str) -> CommandReg
         return None
 
 
-def resolve_commands_config_dirs() -> list[Path]:
-    out: list[Path] = []
-    seen: set[Path] = set()
+def load_command_registry() -> CommandRegistry:
     env = os.environ.get("LLMB_COMMANDS_DIR", "").strip()
     if env:
-        path = Path(env).expanduser().resolve()
-        seen.add(path)
-        out.append(path)
-    repo_config = (Path(__file__).resolve().parents[2] / "configs" / "commands").resolve()
-    if repo_config not in seen:
-        out.append(repo_config)
-    return out
-
-
-def load_command_registry() -> CommandRegistry:
-    checked_dirs = resolve_commands_config_dirs()
-    if os.environ.get("LLMB_COMMANDS_DIR", "").strip():
-        return load_registry_from_directory(checked_dirs[0])
-    for directory in checked_dirs:
-        loaded = _try_directory(directory)
-        if loaded is not None:
-            return loaded
+        return load_registry_from_directory(Path(env).expanduser().resolve())
     for index, root in enumerate(discover_entrypoint_config_roots()):
         loaded = _try_config_root(root, f"{ENTRY_POINT_GROUP} entry point #{index + 1}")
         if loaded is not None:
@@ -334,10 +322,8 @@ def load_command_registry() -> CommandRegistry:
     packaged = _try_package_registry()
     if packaged is not None:
         return packaged
-    dirs_hint = ", ".join(str(path) for path in checked_dirs) if checked_dirs else "(none)"
     raise RuntimeError(
         "Collector command registry must come from realm/domain YAML files. "
         "Provide system/, network/, and container/ directories under LLMB_COMMANDS_DIR, "
-        "use a repo checkout with configs/commands/, or install bundled package data. "
-        f"Directories checked: {dirs_hint}"
+        "or install bundled package data."
     )

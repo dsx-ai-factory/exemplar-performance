@@ -20,6 +20,7 @@ from llmb_collector.capabilities import (
     _LazyImmutableMapping,
 )
 from llmb_collector.collect import CollectConfig
+from llmb_collector.command_loader import Realm
 
 
 class TestRegistryShape:
@@ -53,21 +54,15 @@ class TestSystemCollectCapability:
 
         called: dict[str, bool] = {}
 
-        def _stub_section(key: str):
-            def _impl(data: dict, *_args, **_kwargs) -> None:
-                called[key] = True
-                data[key] = {}
+        def _stub_realm(realm: Realm, *_args, **_kwargs) -> dict:
+            called[realm] = True
+            return {}
 
-            return _impl
-
-        monkeypatch.setattr(collect_module, "_collect_system_info", _stub_section("system"))
-        monkeypatch.setattr(collect_module, "_collect_network_info", _stub_section("network"))
-        monkeypatch.setattr(collect_module, "_collect_container_info", _stub_section("container"))
-
-        def _stub_env(data: dict, *_args, **_kwargs) -> None:
+        def _stub_env(*_args, **_kwargs) -> dict:
             called["env"] = True
-            data["env"] = {}
+            return {}
 
+        monkeypatch.setattr(collect_module, "_collect_realm", _stub_realm)
         monkeypatch.setattr(collect_module, "_collect_env", _stub_env)
 
         result = SYSTEM_COLLECT.invoke(None)
@@ -120,12 +115,7 @@ class TestSystemCollectCapability:
 
             return _impl
 
-        for fn_name in (
-            "_collect_system_info",
-            "_collect_network_info",
-            "_collect_container_info",
-            "_collect_env",
-        ):
+        for fn_name in ("_collect_realm", "_collect_env"):
             monkeypatch.setattr(collect_module, fn_name, _forbid(fn_name))
 
         config = CollectConfig(host=False, network=False, container=False, env=False)

@@ -131,7 +131,7 @@ def _occ_candidates(output_dir, runtime=None, _docker_root_cache=None):
         # because the tasktrace-capture process env usually doesn't carry it.
         ("harbor_cache", os.environ.get("HARBOR_ENROOT_CACHE") or (str(cwd / ".enroot" / "cache") if cwd else None)),
     ]
-    if runtime == "docker":
+    if runtime in ("docker", "openshell"):
         if not _docker_root_cache:
             _docker_root_cache.append(_docker_data_root())
         candidates.append(("docker_root", _docker_root_cache[0]))

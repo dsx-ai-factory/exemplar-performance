@@ -12,6 +12,7 @@ from tasktrace_capture.runtimes import (
     SUPPORTED_RUNTIMES,
     _docker_bridge_network_check,
     _parse_apptainer_version,
+    new_invocation_owner,
     runtime_cleanup,
     runtime_import_path,
     runtime_preflight_checks,
@@ -44,6 +45,10 @@ def test_runtime_import_path_docker():
 
 def test_runtime_import_path_apptainer():
     assert runtime_import_path("apptainer") == ("tasktrace_capture.apptainer_env:ApptainerEnvironment")
+
+
+def test_runtime_import_path_openshell():
+    assert runtime_import_path("openshell") == "tasktrace_capture.openshell_env:OpenShellEnvironment"
 
 
 def test_runtime_import_path_current():
@@ -428,6 +433,12 @@ def test_cleanup_docker_swallows_exceptions():
         runtime_cleanup("docker", "rt123")  # must not raise
 
 
+def test_invocation_owners_are_unique_compose_safe_ids():
+    owners = {new_invocation_owner() for _ in range(5)}
+    assert len(owners) == 5
+    assert all(owner.isalnum() and owner == owner.lower() for owner in owners)
+
+
 def test_cleanup_enroot_delegates_to_cli_helper():
     with mock.patch("tasktrace_capture.cli._cleanup_containers") as helper:
         runtime_cleanup("enroot")
@@ -530,7 +541,9 @@ def test_supported_runtimes_contains_all_implemented_runtimes():
     assert "docker" in SUPPORTED_RUNTIMES
     assert "apptainer" in SUPPORTED_RUNTIMES
     assert "opensandbox" in SUPPORTED_RUNTIMES
+    assert "openshell" in SUPPORTED_RUNTIMES
     assert "current" in SUPPORTED_RUNTIMES
+    assert SUPPORTED_RUNTIMES[0] == "enroot"
 
 
 def test_preflight_current_checks_workdir_logs_root_and_image_ref(tmp_path, monkeypatch):

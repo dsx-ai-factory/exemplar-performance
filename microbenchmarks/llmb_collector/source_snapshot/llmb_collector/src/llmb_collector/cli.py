@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,11 +33,19 @@ from llmb_collector.collect import (
     _serialize,
     _write_to_dir,
     collect,
+    collect_report,
 )
 from llmb_collector.command_loader import (
     CommandFinding,
+    CommandSpec,
     load_command_registry,
 )
+from llmb_collector.consolidate import (
+    NoValidReportsError,
+    ReportLoadError,
+    consolidate_files,
+)
+from llmb_collector.parsers import PARSERS, UnknownParserError
 
 
 def _str_to_bool(value: str) -> bool:
@@ -53,7 +61,7 @@ def _str_to_bool(value: str) -> bool:
 
 def _infer_format_from_path(path: str) -> Literal["json", "yaml", "text"]:
     p = path.lower()
-    if p.endswith(".yaml") or p.endswith(".yml"):
+    if p.endswith((".yaml", ".yml")):
         return "yaml"
     if p.endswith(".txt"):
         return "text"
@@ -221,6 +229,13 @@ def _add_collect_arguments(parser: argparse.ArgumentParser) -> None:
         help="Output format for file or stdout (default: json).",
     )
     output_family.add_argument(
+        "--schema-version",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Report schema version for JSON or YAML output (default: 1).",
+    )
+    output_family.add_argument(
         "--compact",
         action="store_true",
         default=True,
@@ -246,27 +261,35 @@ def _parse_csv(value: str) -> list[str] | None:
     return items or None
 
 
-def _write_output(data: dict, out_path: str | None, fmt: str, compact: bool) -> None:
+def _output_kind(out_path: str | None, fmt: str) -> Literal["json", "yaml", "text", "dir"]:
+    """Return how output is written: a file or stdout format, or a directory layout."""
     if out_path is None or out_path == "-":
-        sys.stdout.write(_serialize(data, fmt, compact))
+        return fmt
+    path = Path(out_path)
+    if path.is_dir():
+        return "dir"
+    if path.suffix.lower() in (".json", ".yaml", ".yml", ".txt"):
+        return _infer_format_from_path(out_path)
+    # No extension or unknown: treat as directory.
+    return "dir"
+
+
+def _write_output(data: dict, out_path: str | None, fmt: str, compact: bool) -> None:
+    kind = _output_kind(out_path, fmt)
+    if kind == "dir":
+        _write_to_dir(data, Path(out_path))
+        return
+
+    text = _serialize(data, kind, compact)
+    if out_path is None or out_path == "-":
+        sys.stdout.write(text)
         sys.stdout.write("\n")
         sys.stdout.flush()
         return
 
     path = Path(out_path)
-    if path.is_dir():
-        _write_to_dir(data, path)
-        return
-
-    if path.suffix.lower() in (".json", ".yaml", ".yml", ".txt"):
-        file_fmt = _infer_format_from_path(out_path)
-        text = _serialize(data, file_fmt, compact)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-        return
-
-    # No extension or unknown: treat as directory.
-    _write_to_dir(data, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
 
 
 def _format_validation_finding(finding: CommandFinding) -> str:
@@ -281,12 +304,42 @@ def _format_validation_finding(finding: CommandFinding) -> str:
     )
 
 
+def _format_unknown_parser(spec: CommandSpec) -> str:
+    return f"- [error] unknown_parser: {spec.id}\n" f"  {spec.id}: {UnknownParserError(spec.parser)} ({spec.source})"
+
+
 def _validation_report() -> str:
     registry = load_command_registry()
-    if not registry.findings:
-        return "Command config OK: no duplicate or near-duplicate commands found.\n"
-    body = "\n".join(_format_validation_finding(finding) for finding in registry.findings)
+    entries = [_format_validation_finding(finding) for finding in registry.findings]
+    entries += [
+        _format_unknown_parser(spec)
+        for spec in registry.commands.values()
+        if spec.parser is not None and spec.parser not in PARSERS
+    ]
+    if not entries:
+        return "Command config OK: no duplicate or near-duplicate commands " "and no unknown parsers found.\n"
+    body = "\n".join(entries)
     return f"Command config findings:\n{body}\n"
+
+
+def _collection_summary(data: dict, schema_version: int) -> str:
+    commands = []
+    for realm_name in ("system", "network", "container"):
+        realm = data.get(realm_name) or {}
+        if schema_version == 2:
+            for domain in realm.get("domains", {}).values():
+                commands.extend(domain["commands"].items())
+        else:
+            commands.extend(realm.items())
+    exit_code_key = "exit_code" if schema_version == 2 else "returncode"
+    failed = [
+        name
+        for name, result in commands
+        if result[exit_code_key] != 0 or result.get("exception") is not None or result.get("timed_out")
+    ]
+    total = len(commands)
+    details = f" ({', '.join(failed)})" if failed else ""
+    return f"Collection complete: {total} commands, {total - len(failed)} succeeded, " f"{len(failed)} failed{details}"
 
 
 def _run_collect(args: argparse.Namespace) -> None:
@@ -325,9 +378,79 @@ def _run_collect(args: argparse.Namespace) -> None:
         container_collect=container_collect,
         container_exclude=container_exclude,
     )
-    data = collect(config)
+    if args.schema_version == 1:
+        data = collect(config)
+    else:
+        data = collect_report(config, version=2).model_dump()
 
     _write_output(data, args.output, config.format, config.compact)
+    if sys.stderr is not None:
+        print(_collection_summary(data, args.schema_version), file=sys.stderr)
+
+
+def _add_consolidate_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "reports",
+        nargs="+",
+        metavar="REPORT",
+        help=("Schema v2 report files or wildcard patterns, one file per node; " "each node is named after its file."),
+    )
+    parser.add_argument(
+        "--per-node",
+        action="store_true",
+        help="Keep every node's full results instead of storing shared results once.",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Output .json, .yaml or .yml file, or '-' for stdout. If omitted, print to screen.",
+    )
+    parser.add_argument(
+        "--format",
+        "-f",
+        choices=["json", "yaml"],
+        default="json",
+        help="Output format for stdout (default: json).",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        default=True,
+        help="JSON: no indent (default).",
+    )
+    parser.add_argument(
+        "--no-compact",
+        action="store_false",
+        dest="compact",
+        help="JSON: indent for readability.",
+    )
+
+
+def _skipped_warning(skipped: list[ReportLoadError]) -> str:
+    lines = [f"  {e}" for e in skipped]
+    return (
+        f"llmb-collector consolidate: warning: skipped {len(skipped)} "
+        f"input(s) that are not valid reports:\n" + "\n".join(lines) + "\n"
+    )
+
+
+def _run_consolidate(args: argparse.Namespace) -> None:
+    try:
+        report, skipped = consolidate_files(args.reports, per_node=args.per_node)
+    except NoValidReportsError as e:
+        if e.skipped:
+            sys.stderr.write(_skipped_warning(e.skipped))
+        sys.stderr.write(f"llmb-collector consolidate: error: {e}\n")
+        sys.exit(2)
+    except ReportLoadError as e:
+        sys.stderr.write(f"llmb-collector consolidate: error: {e}\n")
+        sys.exit(2)
+    _write_output(report.model_dump(), args.output, args.format, args.compact)
+    if skipped:
+        sys.stderr.write(_skipped_warning(skipped))
 
 
 def _run_list(_: argparse.Namespace) -> None:
@@ -352,6 +475,7 @@ def _run_validate_config(_: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
+        prog="llmb-collector",
         description="Scrape cluster and hardware info; output JSON, YAML, text, or directory layout.",
     )
     subparsers = parser.add_subparsers(dest="command")
@@ -388,8 +512,23 @@ def main() -> None:
     )
     validate_config_parser.set_defaults(handler=_run_validate_config)
 
+    consolidate_parser = subparsers.add_parser(
+        "consolidate",
+        help="Combine schema v2 reports from the nodes of one job into one report.",
+    )
+    _add_consolidate_arguments(consolidate_parser)
+    consolidate_parser.set_defaults(handler=_run_consolidate)
+
     args = parser.parse_args()
     if not hasattr(args, "handler"):
         parser.print_help()
         return
+    if args.handler is _run_consolidate:
+        if _output_kind(args.output, args.format) not in ("json", "yaml"):
+            consolidate_parser.error("--output must be a .json, .yaml or .yml file, or '-'")
+    if getattr(args, "schema_version", 1) == 2:
+        kind = _output_kind(args.output, args.format)
+        if kind in ("text", "dir"):
+            target = "text output" if kind == "text" else "directory output"
+            collect_parser.error(f"--schema-version 2 supports JSON and YAML output only, not {target}")
     args.handler(args)

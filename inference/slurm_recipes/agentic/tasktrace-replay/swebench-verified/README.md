@@ -73,6 +73,7 @@ llmb-run submit -w inference_tasktrace_replay -s nemotron-3-ultra_miniswe_django
 - `summary.json`: outcome verdict, replay summary, and the replay's tool time (`comparison.tool_busy_replay_sec`).
 - `profile/pipeline_report.json`: image identity, runtime, replay outcome.
 - `profile/replay/replay_report.json`: per-action status, return codes, wall times and `outcome_matches_source`.
+- `llmb_launch.json`: the LLMB commit the launch ran (for an install made without `-d`, the commit its copy of the repository was made from) and the recipe folder's digest.
 - `slurm-<jobid>.out`: job log.
 
 ## Viewing results

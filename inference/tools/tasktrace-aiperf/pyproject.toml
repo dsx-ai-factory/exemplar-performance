@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[project]
+name = "tasktrace-aiperf"
+version = "0.1.0"
+description = "Replays a TaskTrace trajectory's LLM calls through AIPerf, in step with its tool replay"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = ["aiperf==0.13.0"]
+
+[project.scripts]
+tasktrace-aiperf = "tasktrace_aiperf.cli:main"
+
+[project.entry-points."aiperf.plugins"]
+tasktrace = "tasktrace_aiperf:plugins.yaml"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["tasktrace_aiperf"]

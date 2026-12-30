@@ -46,9 +46,14 @@ from opensandbox.models import NetworkPolicy, NetworkRule
 from opensandbox.models.execd import RunCommandOpts
 
 from tasktrace_capture.runtimes._shared import (
+    AGENT_SETUP_HOSTS,
     apply_api_key_rotation,
+    configured_inference_urls,
     forward_env_vars,
     is_agent_command,
+    needs_setup_network,
+    parse_inference_url,
+    positive_int_env,
     wait_at_barrier,
 )
 
@@ -59,52 +64,6 @@ _DEFAULT_CPU_REQUEST = "0.25"
 _DEFAULT_MEMORY_REQUEST = "512Mi"
 _DEFAULT_CPU_LIMIT = "4"
 _DEFAULT_MEMORY_LIMIT = "4Gi"
-_INFERENCE_BASE_URL_ENV_NAMES = (
-    "AGENT_API_BASE",
-    "INFERENCE_BASE_URL",
-    "OPENAI_BASE_URL",
-    "OPENAI_API_BASE",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_API_BASE",
-)
-_SETUP_NETWORK_AGENTS = ("claude-code", "codex", "mini-swe-agent", "terminus")
-_DEFAULT_SETUP_ALLOWED_HOSTS = (
-    # OS packages needed by Harbor's agent installers.
-    "archive.ubuntu.com",
-    "security.ubuntu.com",
-    "ports.ubuntu.com",
-    "deb.debian.org",
-    "security.debian.org",
-    # Some task images retain NodeSource as an apt source. Codex also installs
-    # Node through nvm when the image is not Alpine-based.
-    "deb.nodesource.com",
-    "nodejs.org",
-    "dl-cdn.alpinelinux.org",
-    # uv and Python packages used by mini-swe-agent and Terminus.
-    "astral.sh",
-    "releases.astral.sh",
-    "pypi.org",
-    "files.pythonhosted.org",
-    # Release artifacts used by uv and other supported agent installers.
-    "github.com",
-    "objects.githubusercontent.com",
-    "raw.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    # Claude Code's native installer and npm fallback.
-    "downloads.claude.ai",
-    "registry.npmjs.org",
-)
-
-
-def _positive_int_env(name: str, default: int) -> int:
-    raw = os.environ.get(name, str(default)).strip()
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
-    if value <= 0:
-        raise ValueError(f"{name} must be positive, got {value}")
-    return value
 
 
 def _connection_config() -> ConnectionConfig:
@@ -128,7 +87,7 @@ def _connection_config() -> ConnectionConfig:
         headers={"OPEN-SANDBOX-API-KEY": api_key},
         protocol=parsed.scheme,
         request_timeout=timedelta(
-            seconds=_positive_int_env(
+            seconds=positive_int_env(
                 "TASKTRACE_CAPTURE_OPENSANDBOX_REQUEST_TIMEOUT_SECONDS",
                 _DEFAULT_REQUEST_TIMEOUT_SECONDS,
             )
@@ -168,30 +127,11 @@ def _inference_endpoint_host() -> str | None:
     that might happen to be present in the process environment.
     """
 
-    source_name: str | None = None
-    raw_url = ""
-    for name in _INFERENCE_BASE_URL_ENV_NAMES:
-        candidate = os.environ.get(name, "").strip()
-        if candidate:
-            source_name, raw_url = name, candidate
-            break
-    if source_name is None:
+    configured = configured_inference_urls(os.environ)
+    if not configured:
         return None
-
-    parsed = urlsplit(raw_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"{source_name} must be an absolute http:// or https:// URL")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError(f"{source_name} must not contain credentials")
-    if parsed.fragment:
-        raise ValueError(f"{source_name} must not contain a fragment")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise ValueError(f"{source_name} contains an invalid port") from exc
-    if parsed.hostname is None:
-        raise ValueError(f"{source_name} must contain a host")
-    return parsed.hostname.lower()
+    host, _ = parse_inference_url(*configured[0])
+    return host
 
 
 def _network_policy(policy: HarborNetworkPolicy) -> NetworkPolicy:
@@ -209,11 +149,11 @@ def _network_policy(policy: HarborNetworkPolicy) -> NetworkPolicy:
 
 
 def _setup_allowed_hosts(agent: str) -> list[str]:
-    if not any(agent == name or agent.startswith(f"{name}-") for name in _SETUP_NETWORK_AGENTS):
+    if not needs_setup_network(agent):
         return []
     raw_override = os.environ.get("TASKTRACE_CAPTURE_OPENSANDBOX_SETUP_ALLOWED_HOSTS")
     if raw_override is None:
-        return list(_DEFAULT_SETUP_ALLOWED_HOSTS)
+        return list(AGENT_SETUP_HOSTS)
     return list(dict.fromkeys(host.strip().lower() for host in raw_override.split(",") if host.strip()))
 
 
@@ -262,10 +202,10 @@ class OpenSandboxEnvironment(BaseEnvironment):
         self._workdir_from_dockerfile: str | None = None
         self._barrier_passed = False
         self._ttl = timedelta(
-            seconds=_positive_int_env("TASKTRACE_CAPTURE_OPENSANDBOX_TTL_SECONDS", _DEFAULT_TTL_SECONDS)
+            seconds=positive_int_env("TASKTRACE_CAPTURE_OPENSANDBOX_TTL_SECONDS", _DEFAULT_TTL_SECONDS)
         )
         self._ready_timeout = timedelta(
-            seconds=_positive_int_env(
+            seconds=positive_int_env(
                 "TASKTRACE_CAPTURE_OPENSANDBOX_READY_TIMEOUT_SECONDS",
                 _DEFAULT_READY_TIMEOUT_SECONDS,
             )

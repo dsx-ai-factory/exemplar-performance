@@ -10,17 +10,22 @@ correctly before delegation.
 """
 
 import asyncio
+import json
 import os
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 from harbor.environments.docker.docker import DockerEnvironment
-from tasktrace_capture.docker_env import TasktraceCaptureDockerEnv
+from tasktrace_capture import docker_env
+from tasktrace_capture.docker_env import TasktraceCaptureDockerEnv, task_image_record
+from tasktrace_capture.runtimes import OWNER_ENV
 from tasktrace_capture.runtimes import _shared as _shared_mod
 from tasktrace_capture.shell_capture import (
     CAPTURE_CONTAINER_SCRIPT,
     CAPTURE_SCRIPT_NAME,
+    TASK_IMAGE_NAME,
+    TRACE_ENABLE_ENV,
 )
 
 
@@ -80,14 +85,14 @@ def test_only_profile_lifecycle_and_exec_are_overridden():
 
 
 def test_invocation_owner_scopes_compose_project(monkeypatch):
-    monkeypatch.setenv("_TASKTRACE_CAPTURE_DOCKER_OWNER", "rt123")
+    monkeypatch.setenv(OWNER_ENV, "rt123")
     with mock.patch.object(DockerEnvironment, "__init__") as init:
         TasktraceCaptureDockerEnv(session_id="task__trial")
     assert init.call_args.kwargs["session_id"] == "rt123--task__trial"
 
 
 def test_session_id_is_unchanged_without_owner(monkeypatch):
-    monkeypatch.delenv("_TASKTRACE_CAPTURE_DOCKER_OWNER", raising=False)
+    monkeypatch.delenv(OWNER_ENV, raising=False)
     with mock.patch.object(DockerEnvironment, "__init__") as init:
         TasktraceCaptureDockerEnv(session_id="task__trial")
     assert init.call_args.kwargs["session_id"] == "task__trial"
@@ -475,3 +480,279 @@ def test_exec_installs_trace_hook_before_terminus_login_shell(monkeypatch, tmp_p
     assert ".bash_profile" in super_exec.await_args_list[0].kwargs["command"]
     assert "tmux new-session" in super_exec.await_args_list[1].kwargs["command"]
     assert (tmp_path / CAPTURE_SCRIPT_NAME).exists()
+
+
+# -- task image record for the shell-command trace ------------------------------
+
+DIGEST = "sha256:" + "a" * 64
+
+
+def test_task_image_record_pins_the_matching_registry_digest_and_platform():
+    inspect = {
+        "Os": "linux",
+        "Architecture": "amd64",
+        "RepoDigests": [f"other/image@{DIGEST}", f"org/task@sha256:{'b' * 64}"],
+    }
+    assert task_image_record("org/task:20251031", inspect) == {
+        "platform": "linux/amd64",
+        "image": f"org/task@sha256:{'b' * 64}",
+    }
+
+
+def test_task_image_record_matches_docker_hub_and_registry_port_names():
+    hub = {"Os": "linux", "Architecture": "arm64", "RepoDigests": [f"ubuntu@{DIGEST}"]}
+    assert task_image_record("docker.io/library/ubuntu:24.04", hub)["image"] == f"ubuntu@{DIGEST}"
+    registry = {"Os": "linux", "Architecture": "amd64", "RepoDigests": [f"registry.example:5005/team/task@{DIGEST}"]}
+    assert task_image_record("registry.example:5005/team/task:v1", registry)["image"] == (
+        f"registry.example:5005/team/task@{DIGEST}"
+    )
+
+
+def test_task_image_record_of_a_local_build_has_only_the_platform():
+    inspect = {"Os": "linux", "Architecture": "amd64", "RepoDigests": []}
+    assert task_image_record("hb__task", inspect) == {"platform": "linux/amd64"}
+
+
+CONTAINER = "c" * 64
+IMAGE_ID = "sha256:" + "d" * 64
+
+
+def _image_env(tmp_path, session_id="trial-abc", listed=f"{CONTAINER}\n", main_service=None):
+    """A Docker env whose compose ``ps`` lists one running main container and whose resolved config has *main_service*."""
+    env = _make_env(session_id)
+    env.task_env_config = SimpleNamespace(docker_image="ubuntu:24.04")
+    env.trial_paths = SimpleNamespace(trial_dir=tmp_path)
+    main_service = {"image": "org/task:1"} if main_service is None else main_service
+
+    async def compose(command, **kwargs):
+        """Answer ``ps`` with *listed*, and write ``config`` to its --output file as Compose does."""
+        if command[0] == "config":
+            output = command[command.index("--output") + 1]
+            with open(output, "w") as file:
+                json.dump({"services": {"main": main_service}}, file)
+        return SimpleNamespace(stdout=listed, return_code=0)
+
+    env._run_docker_compose_command = mock.AsyncMock(side_effect=compose)
+    return env
+
+
+def _fake_inspect(monkeypatch, container, image, returncode=0):
+    """Replace subprocess creation with fake ``docker container|image inspect``; return the recorded calls."""
+    calls = []
+
+    class Process:
+        """A finished process with fixed output and exit status."""
+
+        def __init__(self, payload):
+            self.payload = payload
+            self.returncode = returncode
+
+        async def communicate(self):
+            """Return the inspect JSON and a fixed error message."""
+            return json.dumps([self.payload]).encode(), b"no such object"
+
+    async def create_subprocess_exec(*args, **kwargs):
+        """Record the command and return the fake process for its object kind."""
+        calls.append(args)
+        return Process(container if args[1] == "container" else image)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    return calls
+
+
+def _running(reference):
+    """``docker container inspect`` output for a main container created from *reference*."""
+    return {"Image": IMAGE_ID, "Config": {"Image": reference}}
+
+
+def test_start_records_the_running_container_image_not_the_configured_one(monkeypatch, tmp_path):
+    """A task's docker-compose.yaml can run main from another image than task.toml configures."""
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    monkeypatch.setattr(docker_env, "live_cpu_enabled", lambda: False)
+    env = _image_env(tmp_path)
+    calls = _fake_inspect(
+        monkeypatch,
+        _running("python:3.12-slim"),
+        {"Os": "linux", "Architecture": "amd64", "RepoDigests": [f"python@{DIGEST}"]},
+    )
+    with mock.patch.object(DockerEnvironment, "start", new_callable=mock.AsyncMock):
+        asyncio.run(env.start(force_build=False))
+
+    compose_calls = env._run_docker_compose_command.await_args_list
+    assert compose_calls[0].args[0] == ["ps", "--quiet", "main"]
+    assert compose_calls[1].args[0][:3] == ["config", "--format", "json"]
+    assert all(call.kwargs["timeout_sec"] == docker_env._DOCKER_QUERY_TIMEOUT_SEC for call in compose_calls)
+    assert calls == [("docker", "container", "inspect", CONTAINER), ("docker", "image", "inspect", IMAGE_ID)]
+    assert json.loads((tmp_path / TASK_IMAGE_NAME).read_text()) == {
+        "platform": "linux/amd64",
+        "image": f"python@{DIGEST}",
+    }
+
+
+def test_live_cpu_start_records_the_task_image_for_the_trace(monkeypatch, tmp_path):
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    env = _image_env(tmp_path)
+    env.task_env_config = SimpleNamespace(docker_image="org/task:1")
+    env.trial_paths.agent_dir = tmp_path / "agent"
+    env._is_windows_container = False
+    env.extra_docker_compose_paths = []
+    env._write_mounts_compose_file = lambda: tmp_path / "mounts.yaml"
+    env._write_resources_compose_file = lambda: None
+    env._validate_daemon_mode = lambda: None
+    env._validate_image_os = mock.AsyncMock()
+    env.ensure_dirs = mock.AsyncMock()
+    env._mount_targets = lambda writable_only=False: []
+
+    class Profiler:
+        """A live CPU profiler stand-in that only supplies a compose override."""
+
+        windows = set()
+
+        def __init__(self, **kwargs):
+            pass
+
+        async def prepare_scope(self):
+            """Return the cgroup compose override path."""
+            return tmp_path / "cgroup.yaml"
+
+        async def cleanup(self):
+            """Nothing to clean up."""
+
+    monkeypatch.setattr(docker_env, "live_cpu_enabled", lambda: True)
+    monkeypatch.setattr(docker_env, "DockerLiveCpuProfiler", Profiler)
+    calls = _fake_inspect(
+        monkeypatch,
+        _running("org/task:1"),
+        {"Os": "linux", "Architecture": "amd64", "RepoDigests": [f"org/task@{DIGEST}"]},
+    )
+    asyncio.run(env.start(force_build=False))
+
+    env._run_docker_compose_command.assert_any_await(["up", "--detach", "--wait"])
+    env._run_docker_compose_command.assert_any_await(
+        ["ps", "--quiet", "main"], timeout_sec=docker_env._DOCKER_QUERY_TIMEOUT_SEC
+    )
+    assert calls == [("docker", "container", "inspect", CONTAINER), ("docker", "image", "inspect", IMAGE_ID)]
+    assert json.loads((tmp_path / TASK_IMAGE_NAME).read_text()) == {
+        "platform": "linux/amd64",
+        "image": f"org/task@{DIGEST}",
+    }
+
+
+@pytest.mark.parametrize(
+    "repo_digests",
+    [[], [f"hb__task-main@{DIGEST}"]],
+    ids=["classic-image-store", "containerd-image-store"],
+)
+def test_a_locally_built_main_image_records_only_the_platform(monkeypatch, tmp_path, repo_digests):
+    """The containerd image store lists a repository digest even for an image built locally and never pushed."""
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    env = _image_env(tmp_path, main_service={"build": {"context": "/task/environment"}, "image": "hb__task-main"})
+    _fake_inspect(
+        monkeypatch,
+        _running("hb__task-main"),
+        {"Os": "linux", "Architecture": "arm64", "RepoDigests": repo_digests},
+    )
+    asyncio.run(env._record_task_image())
+
+    assert json.loads((tmp_path / TASK_IMAGE_NAME).read_text()) == {"platform": "linux/arm64"}
+
+
+def test_an_unreadable_compose_config_records_no_task_image(monkeypatch, tmp_path):
+    """Without the resolved config the image might be a local build, so nothing is recorded."""
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    env = _image_env(tmp_path, main_service={})
+    env._run_docker_compose_command = mock.AsyncMock(
+        side_effect=[SimpleNamespace(stdout=f"{CONTAINER}\n"), RuntimeError("config failed")]
+    )
+    _fake_inspect(
+        monkeypatch,
+        _running("org/task:1"),
+        {"Os": "linux", "Architecture": "amd64", "RepoDigests": [f"org/task@{DIGEST}"]},
+    )
+    asyncio.run(env._record_task_image())
+
+    assert not (tmp_path / TASK_IMAGE_NAME).exists()
+
+
+@pytest.mark.parametrize("session_id, capture", [("trial-abc", None), ("trial-abc__verifier__", "1")])
+def test_task_image_is_not_recorded_without_shell_capture_or_for_the_verifier(
+    monkeypatch, tmp_path, session_id, capture
+):
+    if capture:
+        monkeypatch.setenv(TRACE_ENABLE_ENV, capture)
+    else:
+        monkeypatch.delenv(TRACE_ENABLE_ENV, raising=False)
+    env = _image_env(tmp_path, session_id=session_id)
+    calls = _fake_inspect(monkeypatch, _running("org/task:1"), {"Os": "linux", "Architecture": "amd64"})
+    asyncio.run(env._record_task_image())
+
+    env._run_docker_compose_command.assert_not_awaited()
+    assert calls == []
+    assert not (tmp_path / TASK_IMAGE_NAME).exists()
+
+
+@pytest.mark.parametrize("listed", ["", f"{CONTAINER}\n{'e' * 64}\n", "WARN[0000] no running container\n"])
+def test_task_image_needs_exactly_one_running_main_container(monkeypatch, tmp_path, listed):
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    env = _image_env(tmp_path, listed=listed)
+    calls = _fake_inspect(monkeypatch, _running("org/task:1"), {"Os": "linux", "Architecture": "amd64"})
+    asyncio.run(env._record_task_image())
+
+    assert calls == []
+    assert not (tmp_path / TASK_IMAGE_NAME).exists()
+
+
+def test_failed_task_image_inspection_does_not_fail_the_trial(monkeypatch, tmp_path):
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    env = _image_env(tmp_path)
+    _fake_inspect(monkeypatch, {}, {}, returncode=1)
+    asyncio.run(env._record_task_image())
+
+    assert not (tmp_path / TASK_IMAGE_NAME).exists()
+
+
+def test_a_stalled_docker_inspect_is_killed_and_does_not_hold_up_the_trial(monkeypatch, tmp_path):
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    monkeypatch.setattr(docker_env, "_DOCKER_QUERY_TIMEOUT_SEC", 0.01)
+    env = _image_env(tmp_path)
+    killed = []
+
+    class StalledProcess:
+        """A ``docker inspect`` that never answers until it is killed."""
+
+        returncode = None
+
+        async def communicate(self):
+            """Wait far longer than the time limit."""
+            await asyncio.sleep(3600)
+
+        def kill(self):
+            """Record the kill."""
+            killed.append(True)
+
+        async def wait(self):
+            """Reap the killed process."""
+            return -9
+
+    async def create_subprocess_exec(*args, **kwargs):
+        """Start the stalled fake process."""
+        return StalledProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    asyncio.run(asyncio.wait_for(env._record_task_image(), timeout=5))
+
+    assert killed == [True]
+    assert not (tmp_path / TASK_IMAGE_NAME).exists()
+
+
+def test_failed_task_image_save_does_not_fail_the_trial(monkeypatch, tmp_path):
+    monkeypatch.setenv(TRACE_ENABLE_ENV, "1")
+    env = _image_env(tmp_path / "missing")
+    _fake_inspect(
+        monkeypatch,
+        _running("org/task:1"),
+        {"Os": "linux", "Architecture": "amd64", "RepoDigests": [f"org/task@{DIGEST}"]},
+    )
+    asyncio.run(env._record_task_image())
+
+    assert not (tmp_path / "missing" / TASK_IMAGE_NAME).exists()

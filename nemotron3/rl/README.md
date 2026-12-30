@@ -79,7 +79,7 @@ Prepared assets are stored under the workload directory:
 
 # Run RL Training
 
-Once the environment has been prepared, run the benchmark using the launch script. Log files, code snapshots, and results are stored under `${LLMB_WORKLOAD}/experiments/` (see [Output Locations](#output-locations)).
+Once the environment has been prepared, run the benchmark using the launch script. See [Output Locations](#output-locations) for logs, code snapshots, and results.
 
 ## Using llmb-run (Recommended)
 
@@ -95,43 +95,28 @@ llmb-run submit -w rl_nemotron_3 -s 120b --dtype bf16 --scale 72
 
 ## Direct Method
 
-Alternatively, you can run training directly using the launch script. This method provides more control over individual parameters and environment variables.
-
-**Important:**
-
-- Ensure your virtual environment is activated before running the commands below. If you used the installer with conda, run `conda activate $LLMB_INSTALL/venvs/<env_name>`. If you used the installer with python venv, run `source $LLMB_INSTALL/venvs/<env_name>/bin/activate`.
-- Run the launch script from the installed recipe directory: `cd $LLMB_INSTALL/llmb_repo/nemotron3/rl/`
-
-### Command Template
-
-```shell
-JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> ./launch.sh
-```
-
-### Environment Variables
+Submit from the installed recipe directory with `sbatch` (see [Slurm](#slurm) for account and partition settings).
 
 **Required:**
 
-- `JOB_TOTAL_GPUS`: Number of GPUs to use
-- `GPU_TYPE`: Type of GPU hardware
-  - `gb200` - NVIDIA GB200 GPUs
-  - `b200` - NVIDIA B200 GPUs
+- `LLMB_INSTALL`: Absolute path to the shared installation directory.
+- `LLMB_EXPERIMENT_DIR`: Absolute path to the experiment directory on shared storage.
+- `JOB_TOTAL_GPUS`: Total GPU count for the allocation.
+- `GPU_TYPE`: `gb200` or `b200`.
 
 **Optional:**
 
-- `WANDB_API_KEY`: If set, enables Weights & Biases logging
+- `WANDB_API_KEY`: Enables Weights & Biases logging.
 
-### Example Commands
-
-Train Nemotron 3 Super on 72 B200 GPUs:
+**Example:**
 
 ```shell
-JOB_TOTAL_GPUS=72 GPU_TYPE=b200 ./launch.sh
+LLMB_EXPERIMENT_DIR=/path/to/experiment JOB_TOTAL_GPUS=72 GPU_TYPE=b200 sbatch --nodes=9 --ntasks-per-node=8 ./launch.sh
 ```
 
 # Output Locations
 
-All benchmark results are saved under `$LLMB_WORKLOAD/experiments/` with the following structure:
+Direct submissions write run artifacts under the supplied `LLMB_EXPERIMENT_DIR`. Runs submitted with `llmb-run` use the managed directory structure below.
 
 ```text
 experiments/

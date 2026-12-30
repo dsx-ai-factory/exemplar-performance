@@ -18,6 +18,7 @@ from offline_replayer.adapters.atif_replay import (
     _claude_glob,
     _claude_grep,
     _claude_read,
+    _codex_empty_poll_yield_sec,
     _recorded_tool_wall_sec,
     _workload_environment,
     read_trajectory,
@@ -191,8 +192,31 @@ def test_read_trajectory_extracts_literal_promise_all_without_replaying_it(tmp_p
         "step-1-call-1:outer-call:promise_all:1",
     ]
     assert all(action.observation is None for action in trajectory.actions)
-    with pytest.raises(ReplayError, match="not supported in release 26.10"):
+    with pytest.raises(ReplayError, match="cannot be safely sequentialized"):
         validate_supported_actions(trajectory)
+
+
+def test_replay_literal_map_promise_all_sequentializes_safe_execs(tmp_path: Path) -> None:
+    trajectory = read_trajectory(
+        _write_code_mode_cell(
+            tmp_path / "parallel-map.json",
+            'const commands = [["first", "printf first > first.txt"], '
+            '["second", "printf second > second.txt"]]; '
+            'const results = await Promise.all(commands.map(async ([name, cmd]) => { '
+            'const result = await tools.exec_command({cmd}); '
+            "return `${name}:${result.output}`; })); results.forEach(text);",
+        )
+    )
+
+    validate_supported_actions(trajectory)
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+
+    assert [action["parallel_execution"] for action in report["actions"]] == [
+        "sequentialized_for_per_command_cpu",
+        "sequentialized_for_per_command_cpu",
+    ]
+    assert (tmp_path / "first.txt").read_text() == "first"
+    assert (tmp_path / "second.txt").read_text() == "second"
 
 
 def test_promise_all_group_ids_are_unique_and_never_inherit_outer_outcomes(
@@ -363,8 +387,7 @@ def test_codex_exec_direct_coordination_is_metadata_only(tmp_path: Path) -> None
         ],
     )
 
-    with pytest.raises(ReplayError, match="not supported in release 26.10"):
-        validate_supported_actions(code_mode)
+    validate_supported_actions(code_mode)
     with pytest.raises(ReplayError, match="spawn_agent"):
         validate_supported_actions(generic)
 
@@ -605,7 +628,7 @@ def test_tty_eof_and_poll_preserve_terminal_input_semantics(tmp_path):
             ],
         )
     )
-    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=3)
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=10)
     assert [action["status"] for action in report["actions"]] == ["running", "running", "running", "ok"]
     assert (tmp_path / "terminal-input").read_text() == "hello\n"
 
@@ -883,6 +906,136 @@ def test_replay_trajectory_does_not_accept_bare_bash_as_generic_atif(tmp_path: P
         replay_trajectory(trajectory, cwd=tmp_path)
 
 
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize(
+    "settings,expected",
+    [
+        ({}, "nonlogin"),
+        ({"login": False}, "nonlogin"),
+        ({"login": True}, "login"),
+    ],
+)
+def test_claude_code_bash_login_matches_native_default_and_overrides(
+    tmp_path: Path,
+    background: bool,
+    settings: dict[str, object],
+    expected: str,
+) -> None:
+    command = "if shopt -q login_shell; then printf login; else printf nonlogin; fi > actual"
+    arguments = {"command": command, **settings}
+    bash_result = {"source_call_id": "bash", "content": "", "is_error": False}
+    if background:
+        arguments["run_in_background"] = True
+        bash_result["extra"] = {"tool_result_metadata": {"tool_use_result": {"backgroundTaskId": "task-login"}}}
+    steps = [
+        {
+            "timestamp": "2026-07-08T03:15:01Z",
+            "tool_calls": [{"tool_call_id": "bash", "function_name": "Bash", "arguments": arguments}],
+            "observation": {"results": [bash_result]},
+        }
+    ]
+    if background:
+        steps.append(
+            {
+                "timestamp": "2026-07-08T03:15:02Z",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "output",
+                        "function_name": "TaskOutput",
+                        "arguments": {"task_id": "task-login", "block": True, "timeout": 1000},
+                    }
+                ],
+                "observation": {"results": [{"source_call_id": "output", "content": "", "is_error": False}]},
+            }
+        )
+    path = tmp_path / "claude-login.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": steps,
+            }
+        )
+    )
+    trajectory = read_trajectory(path)
+    assert trajectory.actions[0].source_agent_original_format == "claude-code"
+    assert trajectory.actions[0].source_tool == "Bash"
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+    assert (tmp_path / "actual").read_text() == expected
+    assert report["summary"]["actions_failed"] == 0
+    assert report["actions"][-1]["outcome_matches_source"] is True
+
+
+def test_claude_code_replays_bash_write_edit_and_pairs_results_by_call_id(tmp_path: Path) -> None:
+    path = tmp_path / "trajectory.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "bash",
+                                "function_name": "Bash",
+                                "arguments": {"command": "printf bash > bash.txt"},
+                            },
+                            {
+                                "tool_call_id": "write",
+                                "function_name": "Write",
+                                "arguments": {"file_path": "state.txt", "content": "seed\n"},
+                            },
+                            {
+                                "tool_call_id": "edit",
+                                "function_name": "Edit",
+                                "arguments": {
+                                    "file_path": "state.txt",
+                                    "old_string": "seed",
+                                    "new_string": "ready",
+                                    "replace_all": False,
+                                },
+                            },
+                            {"tool_call_id": "read", "function_name": "Read", "arguments": {"file_path": "state.txt"}},
+                        ],
+                        "observation": {
+                            "results": [
+                                {"source_call_id": "edit", "content": "done", "extra": {"tool_result_is_error": False}},
+                                {"source_call_id": "read", "content": "ready"},
+                                {
+                                    "source_call_id": "bash",
+                                    "content": "",
+                                    "extra": {"tool_result_metadata": {"raw_tool_result": {"is_error": False}}},
+                                },
+                                {
+                                    "source_call_id": "write",
+                                    "content": "done",
+                                    "extra": {"tool_result_is_error": False},
+                                },
+                            ]
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    trajectory = read_trajectory(path)
+    assert [(a.tool, a.observation_text) for a in trajectory.actions] == [
+        ("exec_command", ""),
+        ("claude_write", "done"),
+        ("claude_edit", "done"),
+        ("claude_read", "ready"),
+    ]
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+    assert (tmp_path / "bash.txt").read_text() == "bash"
+    assert (tmp_path / "state.txt").read_text() == "ready\n"
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
+    assert report["actions"][-1]["status"] == "ok"
+
+
 def test_claude_read_honors_window_and_rejects_symlink_escape(tmp_path: Path) -> None:
     (tmp_path / "state.txt").write_text("first\nsecond\nthird\n")
     action = AtifAction(
@@ -946,6 +1099,56 @@ def test_claude_grep_modes_offsets_and_invalid_regex(tmp_path: Path) -> None:
     assert _claude_grep(action, cwd=tmp_path, patch_roots=())["status"] == "failed"
 
 
+def test_claude_grep_only_reproduces_exact_input_validation_failures(tmp_path: Path) -> None:
+    (tmp_path / "code.py").write_text("needle\n")
+    validation_error = (
+        "<tool_use_error>InputValidationError: Grep failed due to the following issue:\n"
+        "An unexpected parameter `-rn` was provided</tool_use_error>\n\n[error] tool reported failure"
+    )
+    trajectory = AtifTrajectory(
+        tmp_path / "trajectory.json",
+        "ATIF-v1.7",
+        {"name": "claude-code"},
+        "claude-code",
+        None,
+        [
+            AtifAction(
+                1,
+                1,
+                0.0,
+                "claude_grep",
+                "Grep",
+                "claude-code",
+                {"pattern": "needle", "-rn": True},
+                None,
+                validation_error,
+            ),
+            AtifAction(
+                2,
+                2,
+                1.0,
+                "claude_grep",
+                "Grep",
+                "claude-code",
+                {"pattern": "needle", "path": "code.py"},
+                None,
+                "[error] tool reported failure",
+            ),
+        ],
+    )
+
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+
+    assert report["actions"][0]["command_executed"] is False
+    assert report["actions"][0]["source_input_validation_reproduced"] is True
+    assert report["actions"][0]["unsupported_arguments"] == ["-rn"]
+    assert report["actions"][1]["status"] == "ok"
+    assert report["summary"]["actions_executed"] == 1
+    assert report["summary"]["tool_actions_replayed"] == 2
+    assert report["summary"]["tool_actions_reproduced_without_execution"] == 1
+    assert report["summary"]["source_outcome_mismatch_count"] == 1
+
+
 def test_claude_grep_case_insensitive_option_is_applied_and_typed(tmp_path: Path) -> None:
     (tmp_path / "code.txt").write_text("HELLO\n")
     action = AtifAction(
@@ -965,6 +1168,334 @@ def test_claude_grep_case_insensitive_option_is_applied_and_typed(tmp_path: Path
     action.arguments["-i"] = "true"
     with pytest.raises(ReplayError, match="-i must be a boolean"):
         _claude_grep(action, cwd=tmp_path, patch_roots=())
+
+
+def test_claude_code_replays_glob_and_grep(tmp_path: Path) -> None:
+    (tmp_path / "code.py").write_text("needle\n")
+    path = tmp_path / "search.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {"tool_call_id": "glob", "function_name": "Glob", "arguments": {"pattern": "*.py"}},
+                            {
+                                "tool_call_id": "grep",
+                                "function_name": "Grep",
+                                "arguments": {"pattern": "needle", "glob": "*.py"},
+                            },
+                        ],
+                        "observation": {
+                            "results": [
+                                {"source_call_id": "glob", "content": "", "is_error": False},
+                                {"source_call_id": "grep", "content": "", "is_error": False},
+                            ]
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert [(action["tool"], action["status"]) for action in report["actions"]] == [
+        ("claude_glob", "ok"),
+        ("claude_grep", "ok"),
+    ]
+    assert report["summary"]["metadata_actions_ignored"] == 0
+
+
+def test_claude_code_ignores_planning_and_question_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "metadata.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {"tool_call_id": "todo", "function_name": "TodoWrite", "arguments": {"todos": []}},
+                            {
+                                "tool_call_id": "question",
+                                "function_name": "AskUserQuestion",
+                                "arguments": {"questions": []},
+                            },
+                            {
+                                "tool_call_id": "bash",
+                                "function_name": "Bash",
+                                "arguments": {"command": "printf replayed > state.txt"},
+                            },
+                        ],
+                        "observation": {
+                            "results": [
+                                {"source_call_id": "todo", "content": "", "is_error": False},
+                                {"source_call_id": "question", "content": "", "is_error": False},
+                                {"source_call_id": "bash", "content": "", "is_error": False},
+                            ]
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert [(action["tool"], action["status"]) for action in report["actions"]] == [
+        ("TodoWrite", "ignored_metadata"),
+        ("AskUserQuestion", "ignored_metadata"),
+        ("exec_command", "ok"),
+    ]
+    assert report["summary"]["metadata_actions_ignored"] == 2
+    assert (tmp_path / "state.txt").read_text() == "replayed"
+
+
+def test_claude_code_fails_closed_for_unpaired_or_unknown_executable_tool(tmp_path: Path) -> None:
+    def payload(tool: str, call_id: str = "actual") -> dict[str, object]:
+        return {
+            "schema_version": "ATIF-v1.7",
+            "agent": {"name": "claude-code"},
+            "steps": [
+                {
+                    "timestamp": "2026-07-08T03:15:01Z",
+                    "tool_calls": [{"tool_call_id": call_id, "function_name": tool, "arguments": {}}],
+                    "observation": {"results": [{"source_call_id": "other", "content": ""}]},
+                }
+            ],
+        }
+
+    path = tmp_path / "unpaired.json"
+    path.write_text(json.dumps(payload("Bash")))
+    with pytest.raises(ReplayError, match="exact observation binding"):
+        read_trajectory(path)
+    path.write_text(json.dumps(payload("UnknownStateful", "actual")))
+    payload_data = json.loads(path.read_text())
+    payload_data["steps"][0]["observation"]["results"][0]["source_call_id"] = "actual"
+    path.write_text(json.dumps(payload_data))
+    with pytest.raises(ReplayError, match="unsupported Claude Code tool"):
+        replay_trajectory(read_trajectory(path), cwd=tmp_path)
+
+
+def test_claude_code_rejects_alias_collision_and_task_lifecycle_control(tmp_path: Path) -> None:
+    def payload(tool: str) -> dict[str, object]:
+        return {
+            "schema_version": "ATIF-v1.7",
+            "agent": {"name": "claude-code"},
+            "steps": [
+                {
+                    "timestamp": "2026-07-08T03:15:01Z",
+                    "tool_calls": [{"tool_call_id": "call", "function_name": tool, "arguments": {}}],
+                    "observation": {"results": [{"source_call_id": "call", "content": ""}]},
+                }
+            ],
+        }
+
+    path = tmp_path / "unsafe-claude-tools.json"
+    for tool, message in (("exec_command", "unsupported Claude Code tool"), ("TaskStop", "has no string task_id")):
+        path.write_text(json.dumps(payload(tool)))
+        with pytest.raises(ReplayError, match=message):
+            replay_trajectory(read_trajectory(path), cwd=tmp_path)
+
+
+def test_claude_code_uses_recorded_bash_timeout(tmp_path: Path) -> None:
+    path = tmp_path / "timeout.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "bash",
+                                "function_name": "Bash",
+                                "arguments": {"command": "sleep 1", "timeout": 10},
+                            }
+                        ],
+                        "observation": {"results": [{"source_call_id": "bash", "content": "", "is_error": False}]},
+                    }
+                ],
+            }
+        )
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert report["actions"][0]["status"] == "timed_out"
+    assert report["actions"][0]["source_status"] == "ok"
+
+
+def test_claude_code_honors_top_level_result_is_error(tmp_path: Path) -> None:
+    path = tmp_path / "top-level-is-error.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "write",
+                                "function_name": "Write",
+                                "arguments": {"file_path": "state.txt", "content": "written"},
+                            }
+                        ],
+                        "observation": {"results": [{"source_call_id": "write", "content": "", "is_error": True}]},
+                    }
+                ],
+            }
+        )
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert report["actions"][0]["source_status"] == "failed"
+    assert report["actions"][0]["outcome_matches_source"] is False
+
+
+def _claude_step(step_id: int, cwd: Path | str, tool: str, arguments: dict, result: dict) -> dict:
+    call_id = f"call-{step_id}"
+    return {
+        "step_id": step_id,
+        "timestamp": float(step_id),
+        "extra": {"cwd": str(cwd)},
+        "tool_calls": [{"tool_call_id": call_id, "function_name": tool, "arguments": arguments}],
+        "observation": {"results": [{**result, "source_call_id": call_id}]},
+    }
+
+
+def _claude_bash_step(step_id: int, cwd: Path | str, command: str, result: dict) -> dict:
+    return _claude_step(step_id, cwd, "Bash", {"command": command}, result)
+
+
+def _write_claude_steps(path: Path, steps: list[dict]) -> Path:
+    path.write_text(
+        json.dumps(
+            {"schema_version": "ATIF-v1.5", "session_id": "session", "agent": {"name": "claude-code"}, "steps": steps}
+        )
+    )
+    return path
+
+
+def test_claude_code_bash_and_glob_start_in_recorded_step_cwd(tmp_path: Path) -> None:
+    src = tmp_path / "pkg" / "src"
+    ok = {"content": "", "extra": {"tool_result_is_error": False}}
+    failed = {"content": "Exit code 1", "extra": {"tool_result_is_error": True}}
+    path = _write_claude_steps(
+        tmp_path / "trajectory.json",
+        [
+            _claude_bash_step(1, tmp_path, "mkdir -p pkg/src && touch pkg/src/tool && cd pkg/src", ok),
+            _claude_bash_step(2, src, "test -f pkg/src/tool", failed),
+            _claude_bash_step(3, src, "test -f tool", ok),
+            _claude_step(4, src, "Glob", {"pattern": "tool"}, {"content": "tool"}),
+            _claude_step(5, src, "Glob", {"pattern": "tool", "path": "."}, {"content": "tool"}),
+            _claude_step(6, src, "Grep", {"pattern": "needle", "path": "."}, {"content": "No files found"}),
+        ],
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert [action["outcome_matches_source"] for action in report["actions"]] == [True] * 6
+    assert [action["path"] for action in report["actions"][3:]] == [str(src.resolve())] * 3
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
+
+
+def test_claude_code_grep_invalid_pattern_replays_the_recorded_claude_reply(tmp_path: Path) -> None:
+    (tmp_path / "haystack").write_text("word\\{\n")
+    # Shaped like the recorded patterns: an unopened group, and a bare `{` after an
+    # escaped backslash, which Python's `re` would accept.
+    parentheses, brace, none = "alpha)beta|gamma)delta", r"word\\{", "No matches found"
+    exported = {
+        "content": none + '\n\n[metadata] {"numLines": 0}',
+        "extra": {"tool_result_metadata": {"raw_tool_result": {"content": none}}},
+    }
+    count = {"content": none + "\n\nFound 0 total occurrences across 0 files."}
+    error = {"content": "Search failed", "extra": {"tool_result_is_error": True}}
+    # (arguments, recorded result, replayed status, outcome matches, reported as empty)
+    cases = [
+        # Before 2.1.208, Claude Code replied with an empty search in each mode.
+        ({"pattern": parentheses, "output_mode": "content"}, {"content": none}, "ok", True, True),
+        ({"pattern": brace}, {"content": "No files found"}, "ok", True, True),
+        ({"pattern": brace, "output_mode": "count"}, count, "ok", True, True),
+        ({"pattern": parentheses, "output_mode": "content"}, exported, "ok", True, True),
+        # 2.1.208 and later reply with a tool error.
+        ({"pattern": brace}, error, "failed", True, False),
+        # Another reply or a missing path still fails.
+        ({"pattern": brace}, {"content": "haystack"}, "failed", False, False),
+        ({"pattern": brace, "path": "missing"}, {"content": "No files found"}, "failed", False, False),
+    ]
+    steps = [_claude_step(index, tmp_path, "Grep", case[0], case[1]) for index, case in enumerate(cases, 1)]
+    path = _write_claude_steps(tmp_path / "trajectory.json", steps)
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    for action, (_, _, status, matches, empty) in zip(report["actions"], cases, strict=True):
+        assert (action["status"], action["outcome_matches_source"]) == (status, matches)
+        assert action.get("invalid_pattern_reported_as_no_matches", False) is empty
+        if empty:
+            assert (action["returncode"], action["matches"]) == (1, 0)
+    assert [action["total_matches"] for action in report["actions"][:3]] == [None, None, 0]
+
+
+def test_claude_code_missing_recorded_cwd_is_a_launch_failure(tmp_path: Path) -> None:
+    missing = tmp_path / "missing"
+    path = _write_claude_steps(
+        tmp_path / "trajectory.json",
+        [
+            _claude_bash_step(1, missing, "true", {"content": "", "extra": {"tool_result_is_error": False}}),
+            _claude_step(2, missing, "Grep", {"pattern": "needle"}, {"content": ""}),
+            _claude_step(3, missing, "Glob", {"pattern": "*"}, {"content": ""}),
+            _claude_step(4, missing, "Grep", {"pattern": "needle", "path": "."}, {"content": ""}),
+        ],
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    for action in report["actions"]:
+        assert action["launch_failed"] is True
+        assert action["command_executed"] is False
+        assert action["outcome_matches_source"] is None
+
+
+def test_claude_code_rejects_relative_recorded_cwd(tmp_path: Path) -> None:
+    step = _claude_bash_step(1, "/", "true", {"content": ""})
+    step["extra"]["cwd"] = "relative/dir"
+    path = _write_claude_steps(tmp_path / "trajectory.json", [step])
+    with pytest.raises(ReplayError, match="extra.cwd is not an absolute path"):
+        read_trajectory(path)
+
+
+def test_claude_code_interpreted_exit_matches_only_that_exit(tmp_path: Path) -> None:
+    (tmp_path / "haystack").write_text("hay\n")
+
+    def interpreted(reading: str) -> dict:
+        return {
+            "content": "(Bash completed with no output)",
+            "extra": {
+                "tool_result_is_error": False,
+                "tool_result_metadata": {"tool_use_result": {"returnCodeInterpretation": reading}},
+            },
+        }
+
+    path = _write_claude_steps(
+        tmp_path / "trajectory.json",
+        [
+            _claude_bash_step(1, tmp_path, "grep needle haystack", interpreted("No matches found")),
+            _claude_bash_step(2, tmp_path, "grep hay haystack", interpreted("No matches found")),
+            _claude_bash_step(3, tmp_path, "grep needle missing", interpreted("No matches found")),
+            _claude_bash_step(4, tmp_path, "exit 3", interpreted("Unrecognized reading")),
+        ],
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    no_match = report["actions"][0]
+    assert no_match["source_status"] == "failed"
+    assert no_match["source_returncode"] == 1
+    assert no_match["source_returncode_interpretation"] == "No matches found"
+    assert no_match["returncode"] == 1
+    assert no_match["outcome_matches_source"] is True
+    assert report["actions"][1]["status"] == "ok"
+    assert report["actions"][1]["outcome_matches_source"] is False
+    assert report["actions"][2]["returncode"] == 2
+    assert report["actions"][2]["outcome_matches_source"] is False
+    assert report["actions"][3]["source_returncode"] is None
+    assert report["actions"][3]["outcome_matches_source"] is True
 
 
 def test_claude_code_background_bash_requires_structured_task_id(tmp_path: Path) -> None:
@@ -994,10 +1525,198 @@ def test_claude_code_background_bash_requires_structured_task_id(tmp_path: Path)
         read_trajectory(path)
 
 
+def test_claude_code_replays_structured_background_bash(tmp_path: Path) -> None:
+    path = tmp_path / "background.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "background",
+                                "function_name": "Bash",
+                                "arguments": {
+                                    "command": "printf ready > ready.txt; sleep 2",
+                                    "run_in_background": True,
+                                },
+                            }
+                        ],
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": "background",
+                                    "content": "Command running in background with ID: task-1",
+                                    "extra": {
+                                        "tool_result_metadata": {
+                                            "tool_use_result": {"backgroundTaskId": "task-1"},
+                                            "raw_tool_result": {"is_error": False},
+                                        }
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "timestamp": "2026-07-08T03:15:02Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "foreground",
+                                "function_name": "Bash",
+                                "arguments": {"command": "sleep 0.1; test -f ready.txt"},
+                            }
+                        ],
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": "foreground",
+                                    "content": "",
+                                    "extra": {"tool_result_is_error": False},
+                                }
+                            ]
+                        },
+                    },
+                ],
+            }
+        )
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert (tmp_path / "ready.txt").read_text() == "ready"
+    assert report["actions"][0]["status"] == "running"
+    assert report["actions"][0]["session_id"] == "task-1"
+    assert report["summary"]["sessions_terminated_at_end"] == ["task-1"]
+
+
 @pytest.fixture
 def claude_tmp_path():
     with tempfile.TemporaryDirectory(prefix="claude-", dir="/tmp") as directory:
         yield Path(directory)
+
+
+def test_claude_code_replays_timed_background_bash_at_recorded_output_path(claude_tmp_path: Path) -> None:
+    tmp_path = claude_tmp_path
+    task_output = tmp_path / "tasks" / "timed-1.output"
+    path = tmp_path / "timed-background.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "background",
+                                "function_name": "Bash",
+                                "arguments": {"command": "printf ready; sleep 2", "timeout": 500},
+                            }
+                        ],
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": "background",
+                                    "content": f"Command running in background with ID: timed-1. Output is being written to: {task_output}",
+                                    "extra": {
+                                        "tool_result_metadata": {
+                                            "tool_use_result": {"backgroundTaskId": "timed-1"},
+                                            "raw_tool_result": {"is_error": False},
+                                        }
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "timestamp": "2026-07-08T03:15:02Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "foreground",
+                                "function_name": "Bash",
+                                "arguments": {"command": f"sleep 0.1; test \"$(cat {task_output})\" = ready"},
+                            }
+                        ],
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": "foreground",
+                                    "content": "",
+                                    "extra": {"tool_result_is_error": False},
+                                }
+                            ]
+                        },
+                    },
+                ],
+            }
+        )
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert report["actions"][0]["status"] == "running"
+    assert report["actions"][1]["status"] == "ok"
+    assert task_output.is_symlink()
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
+
+
+def test_claude_code_reconstructs_auto_backgrounded_bash_for_task_output(tmp_path: Path) -> None:
+    path = tmp_path / "auto-background.json"
+    background_result = {
+        "source_call_id": "background",
+        "content": "Command running in background with ID: task-1",
+        "extra": {
+            "tool_result_metadata": {
+                "tool_use_result": {"backgroundTaskId": "task-1"},
+                "raw_tool_result": {"is_error": False},
+            }
+        },
+    }
+    task_output_result = {
+        "source_call_id": "output",
+        "content": "",
+        "extra": {
+            "tool_result_metadata": {
+                "tool_use_result": {"task": {"task_id": "task-1", "status": "completed", "exitCode": 0}}
+            }
+        },
+    }
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "agent": {"name": "claude-code"},
+                "steps": [
+                    {
+                        "timestamp": "2026-07-08T03:15:01Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "background",
+                                "function_name": "Bash",
+                                "arguments": {"command": "printf ready > ready.txt"},
+                            }
+                        ],
+                        "observation": {"results": [background_result]},
+                    },
+                    {
+                        "timestamp": "2026-07-08T03:15:02Z",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "output",
+                                "function_name": "TaskOutput",
+                                "arguments": {"task_id": "task-1", "block": True, "timeout": 1000},
+                            }
+                        ],
+                        "observation": {"results": [task_output_result]},
+                    },
+                ],
+            }
+        )
+    )
+    report = replay_trajectory(read_trajectory(path), cwd=tmp_path, pacing="unpaced")
+    assert (tmp_path / "ready.txt").read_text() == "ready"
+    assert report["actions"][0]["session_id"] == "task-1"
+    assert report["actions"][1]["status"] == "ok"
 
 
 def test_claude_code_rejects_dangerously_unsandboxed_bash(tmp_path: Path) -> None:
@@ -1025,6 +1744,230 @@ def test_claude_code_rejects_dangerously_unsandboxed_bash(tmp_path: Path) -> Non
     )
     with pytest.raises(ReplayError, match="dangerouslyDisableSandbox"):
         read_trajectory(path)
+
+
+def test_claude_code_accepts_only_provenance_complete_agent_and_monitor_metadata(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "auxiliary.json"
+    document = {
+        "schema_version": "ATIF-v1.7",
+        "agent": {"name": "claude-code"},
+        "steps": [
+            {
+                "source": "agent",
+                "timestamp": "2026-07-08T03:15:01Z",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "agent",
+                        "function_name": "Agent",
+                        "arguments": {
+                            "description": "inspect",
+                            "prompt": "find the code",
+                            "subagent_type": "Explore",
+                        },
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "agent",
+                            "extra": {
+                                "tool_result_metadata": {
+                                    "tool_use_result": {
+                                        "status": "completed",
+                                        "prompt": "find the code",
+                                        "agentType": "Explore",
+                                        "content": [{"type": "text", "text": "found it"}],
+                                    }
+                                }
+                            },
+                        }
+                    ]
+                },
+            },
+            {
+                "source": "user",
+                "message": "find the code",
+                "extra": {"is_sidechain": True},
+            },
+            {
+                "source": "agent",
+                "message": "working",
+                "timestamp": "2026-07-08T03:15:02Z",
+                "extra": {"is_sidechain": True},
+                "tool_calls": [
+                    {
+                        "tool_call_id": "child",
+                        "function_name": "Bash",
+                        "arguments": {"command": "true"},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "child",
+                            "extra": {"tool_result_is_error": False},
+                        }
+                    ]
+                },
+            },
+            {
+                "source": "agent",
+                "message": "found it",
+                "extra": {"is_sidechain": True},
+            },
+            {
+                "source": "agent",
+                "timestamp": "2026-07-08T03:15:03Z",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "background",
+                        "function_name": "Bash",
+                        "arguments": {"command": "sleep 1", "run_in_background": True},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "background",
+                            "extra": {
+                                "tool_result_metadata": {
+                                    "tool_use_result": {"backgroundTaskId": "task-1"},
+                                    "raw_tool_result": {"is_error": False},
+                                }
+                            },
+                        }
+                    ]
+                },
+            },
+            {
+                "source": "agent",
+                "timestamp": "2026-07-08T03:15:04Z",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "monitor",
+                        "function_name": "Monitor",
+                        "arguments": {
+                            "command": "tail -f /tmp/claude-0/-testbed/run/tasks/task-1.output | grep -E --line-buffered 'done'",
+                            "description": "wait",
+                            "persistent": False,
+                            "timeout_ms": 5000,
+                        },
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "monitor",
+                            "extra": {
+                                "tool_result_metadata": {
+                                    "tool_use_result": {
+                                        "taskId": "monitor-1",
+                                        "timeoutMs": 5000,
+                                        "persistent": False,
+                                    }
+                                }
+                            },
+                        }
+                    ]
+                },
+            },
+        ],
+    }
+
+    def load(value: object):
+        path.write_text(json.dumps(value))
+        return read_trajectory(path)
+
+    trajectory = load(document)
+    validate_supported_actions(trajectory)
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+    assert [action["status"] for action in report["actions"]] == [
+        "ignored_metadata",
+        "ok",
+        "running",
+        "ignored_metadata",
+    ]
+    assert report["summary"]["metadata_actions_ignored"] == 2
+    assert report["summary"]["actions_recorded"] == 4
+
+    for pointer, value, message in [
+        ((0, "arguments", "description"), "", "Agent parent"),
+        ((3, "message"), "not terminal", "sidechain is incomplete"),
+        ((5, "arguments", "description"), "", "Monitor"),
+        ((5, "arguments", "timeout_ms"), True, "Monitor"),
+        ((5, "arguments", "command"), "touch changed", "Monitor command"),
+    ]:
+        invalid = json.loads(json.dumps(document))
+        step = invalid["steps"][pointer[0]]
+        if pointer[1] == "arguments":
+            step["tool_calls"][0]["arguments"][pointer[2]] = value
+        else:
+            step[pointer[1]] = value
+        with pytest.raises(ReplayError, match=message):
+            load(invalid)
+
+    invalid = json.loads(json.dumps(document))
+    result = invalid["steps"][0]["observation"]["results"][0]
+    result["is_error"] = True
+    result["extra"]["tool_result_metadata"]["raw_tool_result"] = {"is_error": False}
+    with pytest.raises(ReplayError, match="conflicting error flags"):
+        load(invalid)
+
+    invalid = json.loads(json.dumps(document))
+    invalid["steps"][5]["tool_calls"][0]["tool_call_id"] = "agent"
+    invalid["steps"][5]["observation"]["results"][0]["source_call_id"] = "agent"
+    with pytest.raises(ReplayError, match="reuses a tool_call_id"):
+        load(invalid)
+
+
+def test_claude_code_edit_without_replace_all_replaces_one_match(tmp_path: Path) -> None:
+    (tmp_path / "state.txt").write_text("x")
+    action = AtifAction(
+        1,
+        1,
+        0.0,
+        "claude_edit",
+        "Edit",
+        "claude-code",
+        {"file_path": "state.txt", "old_string": "x", "new_string": "y"},
+        None,
+        "",
+    )
+    report = replay_trajectory(
+        AtifTrajectory(tmp_path / "input", "ATIF-v1.7", {}, "claude-code", None, [action]),
+        cwd=tmp_path,
+        action_output_dir=tmp_path / "outputs",
+    )
+    assert report["actions"][0]["status"] == "ok"
+    assert (tmp_path / "state.txt").read_text() == "y"
+
+
+@pytest.mark.parametrize("old,replace_all", [("", False), ("x", "false"), ("x", None)])
+def test_claude_code_edit_rejects_invalid_replacement_contract(tmp_path: Path, old: str, replace_all: object) -> None:
+    (tmp_path / "state.txt").write_text("x")
+    action = AtifAction(
+        1,
+        1,
+        0.0,
+        "claude_edit",
+        "Edit",
+        "claude-code",
+        {"file_path": "state.txt", "old_string": old, "new_string": "y", "replace_all": replace_all},
+        None,
+        "",
+    )
+    report = replay_trajectory(
+        AtifTrajectory(tmp_path / "input", "ATIF-v1.7", {}, "claude-code", None, [action]),
+        cwd=tmp_path,
+        action_output_dir=tmp_path / "outputs",
+    )
+    assert report["actions"][0]["status"] == "failed"
+    assert (
+        "empty" in report["actions"][0]["stderr_preview"]
+        or "invalid arguments" in report["actions"][0]["stderr_preview"]
+    )
 
 
 @pytest.mark.parametrize("argument_name", ["input", "patch"])
@@ -1454,6 +2397,72 @@ def test_replay_finalizer_kills_term_ignoring_session_descendant(
                 pass
 
 
+def test_codex_exec_one_to_one_outcomes_preserve_interactive_sessions(
+    tmp_path: Path,
+) -> None:
+    path = _write_trajectory(
+        tmp_path / "trajectory.json",
+        [
+            (
+                "exec",
+                {
+                    "input": "const r = await tools.exec_command({cmd: \"read value; printf '%s' \\\"$value\\\" > interactive.txt\", yield_time_ms: 1}); text(r.output);"
+                },
+                "Process running with session ID 44",
+            ),
+            (
+                "exec",
+                {"input": "const r = await tools.write_stdin({session_id: 44, chars: \"done\\n\"}); text(r.output);"},
+                "Process exited with code 0",
+            ),
+        ],
+        agent={"name": "codex", "extra": {"originator": "codex_exec"}},
+    )
+    payload = json.loads(path.read_text())
+    payload["extra"] = {
+        "riptide_normalization": {
+            "kind": "codex-native-sessions-flattened",
+            "native_session_count": 1,
+            "normalized_session_count": 1,
+            "native_executable_event_count": 2,
+            "extracted_executable_event_count": 2,
+            "outcome_bound_executable_event_count": 2,
+            "outcome_unavailable_executable_event_count": 0,
+            "unaccounted_executable_events": 0,
+        }
+    }
+    outcomes = [
+        {"status": "running", "returncode": None, "session_id": "44"},
+        {"status": "ok", "returncode": 0, "session_id": "44"},
+    ]
+    tools = ["exec_command", "write_stdin"]
+    arguments = [
+        {"cmd": "read value; printf '%s' \"$value\" > interactive.txt", "yield_time_ms": 1},
+        {"session_id": 44, "chars": "done\n"},
+    ]
+    for index, step in enumerate(payload["steps"]):
+        step["extra"] = {"riptide_source_trajectory_id": "session"}
+        step["tool_calls"][0]["extra"] = {
+            "riptide_nested_invocations": [
+                {
+                    "index": 0,
+                    "tool": tools[index],
+                    "arguments": arguments[index],
+                    "source_item_id": f"item-{index}",
+                    "outcome": outcomes[index],
+                }
+            ]
+        }
+    path.write_text(json.dumps(payload))
+    trajectory = read_trajectory(path)
+
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=2)
+
+    assert (tmp_path / "interactive.txt").read_text() == "done"
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
+    assert report["summary"]["source_outcome_comparison_unavailable_count"] == 0
+
+
 def test_codex_authoritative_parallel_polls_require_distinct_sessions(
     tmp_path: Path,
 ) -> None:
@@ -1490,8 +2499,7 @@ def test_codex_authoritative_parallel_polls_require_distinct_sessions(
     payload["steps"][0]["tool_calls"][0]["extra"] = {"riptide_nested_invocations": [poll(0, 41), poll(1, 42)]}
     path.write_text(json.dumps(payload))
     trajectory = read_trajectory(path)
-    with pytest.raises(ReplayError, match="not supported in release 26.10"):
-        validate_supported_actions(trajectory)
+    validate_supported_actions(trajectory)
 
     payload["steps"][0]["tool_calls"][0]["extra"] = {"riptide_nested_invocations": [poll(0, 41), poll(1, 41)]}
     path.write_text(json.dumps(payload))
@@ -1521,6 +2529,31 @@ def test_codex_authoritative_parallel_polls_require_distinct_sessions(
     path.write_text(json.dumps(payload))
     with pytest.raises(ReplayError, match="unsafe parallel group"):
         read_trajectory(path)
+
+
+def test_codex_exec_multi_call_cell_preserves_state_but_not_source_outcomes(
+    tmp_path: Path,
+) -> None:
+    trajectory = _load_actions(
+        tmp_path / "trajectory.json",
+        [
+            (
+                "exec",
+                {
+                    "input": "const patch = `*** Begin Patch\n*** Update File: state.txt\n@@\n-seed\n+ready\n*** End Patch`; const r = await tools.exec_command({cmd: \"printf 'seed\\n' > state.txt\"}); text(r.output); text(await tools.apply_patch(patch));"
+                },
+                "Process exited with code 0",
+            )
+        ],
+        agent={"name": "codex", "extra": {"originator": "codex_exec"}},
+    )
+
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=2)
+
+    assert (tmp_path / "state.txt").read_text() == "ready\n"
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
+    assert report["summary"]["source_outcome_comparison_unavailable_count"] == 2
+    assert report["summary"]["source_outcome_comparison_unavailable_action_indexes"] == [1, 2]
 
 
 def test_plain_command_without_exit_evidence_is_comparison_unavailable(tmp_path: Path) -> None:
@@ -1595,7 +2628,7 @@ def test_terminal_write_stdin_poll_expiry_is_running_and_replay_continues(
         [
             (
                 "exec_command",
-                {"cmd": "sleep 0.05", "yield_time_ms": 1},
+                {"cmd": "sleep 30", "yield_time_ms": 1},
                 "Process running with session ID 44",
             ),
             (
@@ -1611,7 +2644,7 @@ def test_terminal_write_stdin_poll_expiry_is_running_and_replay_continues(
         ],
     )
 
-    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=2)
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=10)
 
     assert report["actions"][1]["status"] == "running"
     assert report["actions"][1]["outcome_matches_source"] is False
@@ -1693,7 +2726,7 @@ def test_running_write_stdin_retains_single_poll_behavior(tmp_path: Path) -> Non
         [
             (
                 "exec_command",
-                {"cmd": "sleep 0.05", "yield_time_ms": 1},
+                {"cmd": "read -r line", "yield_time_ms": 1},
                 "Process running with session ID 44",
             ),
             (
@@ -1703,17 +2736,109 @@ def test_running_write_stdin_retains_single_poll_behavior(tmp_path: Path) -> Non
             ),
             (
                 "write_stdin",
-                {"session_id": 44, "chars": ""},
+                {"session_id": 44, "chars": "done\n"},
                 "Process exited with code 0",
             ),
         ],
     )
 
-    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=2)
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=10)
 
     assert report["actions"][1]["status"] == "running"
     assert report["actions"][2]["status"] == "ok"
     assert report["summary"]["source_outcome_mismatch_count"] == 0
+
+
+def test_empty_write_stdin_poll_waits_codex_minimum_not_recorded_yield(tmp_path: Path) -> None:
+    # Codex asked for 1 s but waited up to 5 s, so the 2 s command had exited
+    # by the time the poll returned.
+    trajectory = _load_actions(
+        tmp_path / "trajectory.json",
+        [
+            (
+                "exec_command",
+                {"cmd": "sleep 2", "yield_time_ms": 1},
+                "Process running with session ID 44",
+            ),
+            (
+                "write_stdin",
+                {"session_id": 44, "chars": "", "yield_time_ms": 1000},
+                "Process exited with code 0",
+            ),
+        ],
+    )
+
+    started = time.monotonic()
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+
+    assert report["actions"][1]["status"] == "ok"
+    assert report["actions"][1]["outcome_matches_source"] is True
+    # Like Codex, the poll returns when the command exits, not at 5 s.
+    assert time.monotonic() - started < 4.5
+
+
+def _recorded_exit_actions(command: str, recorded_poll_wall_sec: float) -> list[tuple[str, dict[str, object], object]]:
+    # The poll starts 1 s after the command and saw it exit after the given
+    # wall time. The last action shows whether replay went on.
+    return [
+        ("exec_command", {"cmd": command, "yield_time_ms": 1000}, "Process running with session ID 44"),
+        (
+            "write_stdin",
+            {"session_id": 44, "chars": "", "yield_time_ms": 1000},
+            f"Wall time: {recorded_poll_wall_sec} seconds\nProcess exited with code 0",
+        ),
+        ("exec_command", {"cmd": "touch continued-after-poll"}, "Process exited with code 0"),
+    ]
+
+
+def test_unpaced_empty_poll_waits_for_the_exit_the_recording_saw(tmp_path: Path) -> None:
+    # Codex's 5 s ends at about 6 s, before the 6.5 s command exits.
+    trajectory = _load_actions(tmp_path / "trajectory.json", _recorded_exit_actions("sleep 6.5", 6.0))
+
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+
+    poll = report["actions"][1]
+    assert poll["status"] == "ok"
+    assert poll["outcome_matches_source"] is True
+    assert poll["completion_timing_drift"] == "waited_for_recorded_exit"
+    assert poll["wait_beyond_codex_sec"] > 0
+    assert report["summary"]["actions_waited_for_recorded_exit"] == 1
+
+
+@pytest.mark.parametrize(("pacing", "wait_sec"), [("unpaced", 7.0), ("recorded", 5.0), ("llm-gaps", 5.0)])
+def test_recorded_exit_wait_is_unpaced_only_and_limited(tmp_path: Path, pacing: str, wait_sec: float) -> None:
+    # A 4 s recorded run gives unpaced replay until 8 s; other pacing waits 5 s.
+    trajectory = _load_actions(tmp_path / "trajectory.json", _recorded_exit_actions("sleep 30", 3.0))
+
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing=pacing)
+
+    poll = report["actions"][1]
+    assert poll["status"] == "running"
+    assert poll["outcome_matches_source"] is False
+    assert abs(poll["wall_time_sec"] - wait_sec) < 0.5
+    assert ("wait_beyond_codex_sec" in poll) == (pacing == "unpaced")
+
+
+def test_timeout_inside_the_exit_wait_reports_running_and_replay_continues(tmp_path: Path) -> None:
+    # The 6 s timeout falls after Codex's 5 s, before the exit wait ends at about 7 s.
+    trajectory = _load_actions(tmp_path / "trajectory.json", _recorded_exit_actions("sleep 30", 3.0))
+
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=6)
+
+    poll = report["actions"][1]
+    assert poll["status"] == "running"
+    assert poll["completion_timing_drift"] == "waited_for_recorded_exit"
+    assert abs(poll["wall_time_sec"] - 6.0) < 0.5
+    assert report["summary"]["actions_timed_out"] == 0
+    assert report["summary"]["aborted_after_timeout_action_index"] is None
+    assert (tmp_path / "continued-after-poll").is_file()
+
+
+def test_codex_empty_poll_yield_uses_codex_bounds() -> None:
+    # json.loads accepts NaN and Infinity; like a missing yield, they get the 5 s floor.
+    nan, inf = json.loads("[NaN, Infinity]")
+    for value, expected in [(None, 5.0), (1000, 5.0), (10_000, 10.0), (600_000, 300.0), (nan, 5.0), (inf, 5.0)]:
+        assert _codex_empty_poll_yield_sec({"yield_time_ms": value}) == expected
 
 
 def test_replay_trajectory_accepts_generic_source_failure_code(tmp_path: Path) -> None:
@@ -1849,6 +2974,39 @@ def test_replay_trajectory_preserves_source_argument_parse_failure(
     assert report["summary"]["source_outcome_mismatch_count"] == 0
 
 
+def test_successful_command_with_parse_failure_text_still_runs(tmp_path: Path) -> None:
+    path = _write_trajectory(
+        tmp_path / "trajectory.json",
+        [
+            (
+                "Bash",
+                {"command": "printf ran > result.txt"},
+                None,
+            )
+        ],
+        agent={"name": "claude-code"},
+    )
+    payload = json.loads(path.read_text())
+    payload["steps"][0]["tool_calls"][0]["tool_call_id"] = "bash"
+    payload["steps"][0]["observation"] = {
+        "results": [
+            {
+                "source_call_id": "bash",
+                "content": "failed to parse function arguments",
+                "extra": {"tool_result_is_error": False},
+            }
+        ]
+    }
+    path.write_text(json.dumps(payload))
+    trajectory = read_trajectory(path)
+
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+
+    assert (tmp_path / "result.txt").read_text() == "ran"
+    assert report["actions"][0]["status"] == "ok"
+    assert report["summary"]["actions_source_argument_parse_failed"] == 0
+
+
 def test_replay_trajectory_matches_expected_patch_verification_failure(tmp_path: Path) -> None:
     patch = """*** Begin Patch
 *** Update File: missing.txt
@@ -1890,6 +3048,52 @@ def _printed_results(*values: object) -> dict[str, object]:
             *({"type": "input_text", "text": json.dumps(value)} for value in values),
         ]
     }
+
+
+def test_trajectory_results_bind_indexed_all_settled_and_python_repr(tmp_path: Path) -> None:
+    source = "const r = await Promise.allSettled([tools.exec_command({cmd:'printf first'}),tools.exec_command({cmd:'exit 7'}),tools.web__run({open:[]})]); for(let i=0;i<r.length;i++) text({i,...r[i]});"
+    observation = _printed_results(
+        {"i": 2, "status": "fulfilled", "value": "web metadata"},
+        {"i": 1, "status": "fulfilled", "value": {"exit_code": 7, "output": ""}},
+        {"i": 0, "status": "fulfilled", "value": {"exit_code": 0, "output": "first"}},
+    )
+    for representation in (observation, {"content": repr(observation["content"])}):
+        trajectory = _load_actions(
+            tmp_path / "trajectory.json",
+            [("exec", {"input": source}, representation)],
+            agent={"name": "codex", "extra": {"originator": "codex_exec"}},
+        )
+        assert trajectory.actions[0].observation_text == "first"
+        assert all(":promise_all_settled:" in a.parallel_group_id for a in trajectory.actions)
+        report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+        assert report["summary"]["source_outcome_mismatch_count"] == 0
+        assert report["summary"]["source_outcome_comparison_unavailable_count"] == 0
+        assert report["actions"][1]["source_returncode"] == 7
+
+
+def test_trajectory_results_preserve_interactive_session_and_direct_binding(tmp_path: Path) -> None:
+    trajectory = _load_actions(
+        tmp_path / "trajectory.json",
+        [
+            (
+                "exec",
+                {
+                    "input": "text(await tools.exec_command({cmd:'read value; printf %s \"$value\" > actual',yield_time_ms:1}));"
+                },
+                _printed_results({"session_id": 44, "output": ""}),
+            ),
+            (
+                "exec",
+                {"input": "let r = await tools.write_stdin({session_id:44,chars:'done\\n'}); text(r);"},
+                _printed_results({"exit_code": 0, "output": ""}),
+            ),
+        ],
+        agent={"name": "codex", "extra": {"originator": "codex_exec"}},
+    )
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced", timeout_sec=2)
+    assert (tmp_path / "actual").read_text() == "done"
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
+    assert report["summary"]["source_outcome_comparison_unavailable_count"] == 0
 
 
 @pytest.mark.parametrize("indices", [[0, 0], [0, 2], [0], [-1, 1], [False, 1]])
@@ -1936,6 +3140,21 @@ def test_trajectory_result_data_is_not_executable(tmp_path: Path, content: str) 
             [("exec", {"input": "text(await tools.exec_command({cmd:'true'}));"}, {"content": content})],
             agent={"name": "codex", "extra": {"originator": "codex_exec"}},
         )
+
+
+def test_rejected_tool_promise_does_not_certify_replayed_failure(tmp_path: Path) -> None:
+    source = "const r = await Promise.allSettled([tools.exec_command({cmd:'printf attempted > actual; exit 7'})]); for(let i=0;i<r.length;i++) text({i,...r[i]});"
+    trajectory = _load_actions(
+        tmp_path / "trajectory.json",
+        [("exec", {"input": source}, _printed_results({"i": 0, "status": "rejected", "reason": "tool unavailable"}))],
+        agent={"name": "codex", "extra": {"originator": "codex_exec"}},
+    )
+    report = replay_trajectory(trajectory, cwd=tmp_path, pacing="unpaced")
+    assert (tmp_path / "actual").read_text() == "attempted"
+    assert report["actions"][0]["source_status"] == "unknown"
+    assert report["actions"][0]["returncode"] == 7
+    assert report["actions"][0]["outcome_matches_source"] is None
+    assert report["summary"]["source_outcome_comparison_unavailable_count"] == 1
 
 
 @pytest.mark.parametrize("kind", ["outside", "traversal", "symlink", "wrong-session", "relative"])
@@ -2001,31 +3220,3 @@ def test_task_output_wait_is_bounded(tmp_path, block, timeout, limit, expected):
     else:
         process.wait.assert_not_called()
         process.poll.assert_called_once_with()
-
-
-def test_claude_replay_is_rejected_before_execution(tmp_path: Path) -> None:
-    path = tmp_path / "trajectory.json"
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": "ATIF-v1.5",
-                "agent": {"name": "claude-code"},
-                "steps": [
-                    {
-                        "step_id": 1,
-                        "timestamp": 0,
-                        "tool_calls": [
-                            {"tool_call_id": "a", "function_name": "Bash", "arguments": {"command": "touch actual"}}
-                        ],
-                        "observation": {"results": [{"source_call_id": "a", "content": "ok"}]},
-                    }
-                ],
-            }
-        )
-    )
-    trajectory = read_trajectory(path)
-    artifacts = tmp_path / "artifacts"
-    with pytest.raises(ReplayError, match="not supported in release 26.10"):
-        replay_trajectory(trajectory, cwd=tmp_path, artifacts_dir=artifacts)
-    assert not (tmp_path / "actual").exists()
-    assert not artifacts.exists()

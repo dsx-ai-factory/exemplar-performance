@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Python half of the agentic (TaskTrace) recipes' launch scripts.
+"""Python half of the agentic (TaskTrace) recipes' launch scripts and of tasktrace_steps.sh (the gpu
+recipes on Slurm, the Kubernetes cells).
 
-The launch scripts are bash; everything that needs JSON, hashing or HTTP lives
-here as a subcommand so it can be unit-tested and shared by both recipes:
+Those are bash; everything that needs JSON, hashing or HTTP lives here as a
+subcommand so it can be unit-tested and shared by the recipes:
 
   cpuset            expand a taskset range list and pick the first N CPUs
+  pin               the CPUs one tool-side step pins (a slice per replay, or named) and the rest
+  cpu-regime        write cpu_regime.json: the CPUs a step had, and whether they were its own
   image-cache-key   the file name tasktrace-capture's enroot image cache expects
   resolve-trace     map a selector (MODEL_SIZE) to a trajectory's trace.json and
                     print the shell variables the launch scripts need
@@ -19,13 +22,10 @@ here as a subcommand so it can be unit-tested and shared by both recipes:
   summarize-replay  write summary.json for the replay-only recipe
   verdict           styled PASS/FAIL report (plus the reasons on FAIL) for one run, or a
                     table for every run under a directory; exits non-zero on any FAIL
-  image-file-name   the .sqsh name llmb-install gives a container.images entry
-  server-info       write server.json describing the vLLM server a *-gpu run brought up
+  server-info       write server.json describing the vLLM server of a *-gpu run
                     (inputs from $TT_SERVER_* variables)
-  llm-replay        replay the LLM side of a trajectory against a live OpenAI-compatible
-                    server with synthetic prompts of the recorded token shapes (*-gpu recipes)
 
-Standard library only; it runs with the compute node's python3.
+Standard library only; it runs with the compute node's python3, or the task image's.
 """
 
 import argparse
@@ -33,14 +33,12 @@ import hashlib
 import json
 import os
 import pathlib
-import random
 import re
 import shlex
 import shutil
 import struct
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 
@@ -408,7 +406,7 @@ def tool_time_ratio(comparison):
 
 
 def llm_time_comparison(report, compare=True):
-    """Summed per-call wall time over the LLM calls the llm-replay completed, with the call counts: the
+    """Summed per-call wall time over the LLM calls the replay completed, with the call counts: the
     replay's and, with compare, the recording's and their ratio (see tool_time_comparison)."""
     summary = (report or {}).get("summary") or {}
     if not compare:
@@ -452,7 +450,7 @@ def llm_calls_diagnostic(summary):
     if comparison.get("calls_failed"):
         return (
             f"llm calls: {comparison['calls_failed']} of the replayed LLM calls failed "
-            f"(see llm-replay/{LLM_REPLAY_REPORT} in the run directory)"
+            f"(see llm/{LLM_REPLAY_REPORT} in the run directory)"
         )
     return (
         f"llm calls: {comparison['calls_skipped']} recorded LLM calls carry no token counts and were not "
@@ -498,41 +496,107 @@ def write_json(path, data):
 # --------------------------------------------------------------------------- cpuset
 
 
-def cmd_cpuset(args):
-    """stdin: taskset's allowed list, e.g. "0-3,8-11". Prints the first --count CPUs after skipping the
-    first --skip, comma-separated; with --all-remaining, every CPU after the first --skip (at least --min
-    of them: the gpu recipes give the replay the first CPUs and the model server the rest)."""
-    text = sys.stdin.read().strip()
+def parse_cpu_list(text):
+    """The CPUs of a list such as "0-3,8-11", in order."""
     cpus = []
-    for part in text.split(","):
+    for part in (text or "").split(","):
         part = part.strip()
         if not part:
             continue
         a, _, b = part.partition("-")
         cpus.extend(range(int(a), int(b or a) + 1))
-    if args.skip < 0:
-        sys.exit("[launch] ERROR: cpuset --skip must be 0 or more.")
-    if args.all_remaining and args.min < 1:
-        sys.exit("[launch] ERROR: cpuset --min must be at least 1 with --all-remaining.")
-    rest = cpus[args.skip :]
-    if args.all_remaining:
-        if len(rest) < args.min:
-            sys.exit(
-                f"[launch] ERROR: allocation exposes {len(cpus)} CPUs; after the {args.skip} pinned for the replay, "
-                f"{len(rest)} are left for the server, need at least {args.min}. Raise the request with "
-                f"--slurm-arg cpus-per-task=N on 'llmb-run submit', or lower RUN_CONF_TASKTRACE_CPUS."
-            )
-        print(",".join(str(c) for c in rest))
-        return 0
+    return cpus
+
+
+def cmd_cpuset(args):
+    """stdin: taskset's allowed list, e.g. "0-3,8-11". Prints the first --count CPUs, comma-separated."""
+    cpus = parse_cpu_list(sys.stdin.read().strip())
     if args.count <= 0:
-        sys.exit("[launch] ERROR: cpuset needs --count N or --all-remaining.")
-    if len(rest) < args.count:
+        sys.exit("[launch] ERROR: cpuset --count must be 1 or more.")
+    if len(cpus) < args.count:
         sys.exit(
-            f"[launch] ERROR: allocation exposes {len(cpus)} CPUs, need {args.count + args.skip}. The launch script asks "
+            f"[launch] ERROR: allocation exposes {len(cpus)} CPUs, need {args.count}. The launch script asks "
             f"for {DEFAULT_CPUS_PER_TASK} per task (#SBATCH --cpus-per-task); raise it with "
             f"--slurm-arg cpus-per-task=N on 'llmb-run submit', or lower RUN_CONF_TASKTRACE_CPUS."
         )
-    print(",".join(str(c) for c in rest[: args.count]))
+    print(",".join(str(c) for c in cpus[: args.count]))
+    return 0
+
+
+def cmd_pin(args):
+    """stdin: this step's CPU affinity (taskset's list). Prints, as shell assignments, TOOL_CPUSET: the
+    --cpus CPUs the capture or a tool-side replay pins (--fixed when given; else slice --index of the
+    affinity, so --replays replays side by side keep off each other's CPUs; else, on cores shared through
+    a CPU quota, the first ones), and REST_CPUSET: every other CPU of the affinity, for the model calls
+    (in the serving container, for the server). Both are empty when the affinity is unknown (no taskset),
+    and nothing is pinned."""
+    affinity = parse_cpu_list(sys.stdin.read().strip())
+    fixed = parse_cpu_list(args.fixed)
+    want = args.cpus
+    if want < 1 or not 0 <= args.index < args.replays:
+        sys.exit("[tasktrace] ERROR: pin needs --cpus of 1 or more and 0 <= --index < --replays.")
+    shown = ",".join(str(c) for c in affinity) or "unknown"
+    if fixed:
+        if len(fixed) != want:
+            sys.exit(f"[tasktrace] ERROR: TT_CPUSET names {len(fixed)} CPUs but TT_CPUS is {want}.")
+        if args.replays > 1:
+            sys.exit(f"[tasktrace] ERROR: TT_CPUSET pins one replay; {args.replays} replays at once would share it.")
+        outside = sorted(set(fixed) - set(affinity))
+        if outside:
+            sys.exit(f"[tasktrace] ERROR: TT_CPUSET CPUs {outside} are not among this container's CPUs ({shown}).")
+        chosen = fixed
+    elif not affinity:
+        chosen = []
+    elif len(affinity) < want:
+        sys.exit(
+            f"[tasktrace] ERROR: this container may use {len(affinity)} CPUs ({shown}), fewer than TT_CPUS={want}."
+        )
+    elif len(affinity) >= want * (args.index + 1):
+        chosen = affinity[want * args.index : want * (args.index + 1)]
+    else:
+        chosen = affinity[:want]
+    rest = [c for c in affinity if c not in set(chosen)]
+    print(f"TOOL_CPUSET={shlex.quote(','.join(str(c) for c in chosen))}")
+    print(f"REST_CPUSET={shlex.quote(','.join(str(c) for c in rest))}")
+    return 0
+
+
+def cmd_cpu_regime(args):
+    """cpu_regime.json for one step: whether the cgroup it sees holds fewer CPUs than the node (cores of
+    its own: the kubelet's static CPU manager, a Slurm allocation) or all of them (cores shared through a
+    CPU quota), next to what the step pinned. Recorded, never required."""
+    cgroup = pathlib.Path(args.cgroup)
+
+    def read(path):
+        try:
+            return path.read_text().strip()
+        except OSError:
+            return None
+
+    effective = read(cgroup / "cpuset.cpus.effective")
+    node_cpus = os.cpu_count()
+    if effective is None or node_cpus is None:
+        regime = "unknown"
+    elif len(parse_cpu_list(effective)) < node_cpus:
+        regime = "exclusive-cores"
+    else:
+        regime = "shared-cores"
+    write_json(
+        args.out,
+        {
+            "regime": regime,
+            "cpuset_cpus_effective": effective,
+            "cpu_max": read(cgroup / "cpu.max"),
+            "process_affinity": args.affinity or None,
+            "pinned_cpuset": args.pinned or None,
+            "requested_cpus": args.cpus,
+            "container_cpu_limit": args.container_cpu or None,
+            "node_cpu_count": node_cpus,
+            "hostname": os.uname().nodename,
+            "arch": os.uname().machine,
+        },
+    )
+    print(f"[tasktrace] cpu regime: {regime}, pinned {args.pinned or 'nothing'} ({args.out})")
     return 0
 
 
@@ -614,17 +678,12 @@ def image_file_name(image_ref):
     return f"{parent}+{name}+{version}.sqsh"
 
 
-def cmd_image_file_name(args):
-    print(image_file_name(args.image_ref))
-    return 0
-
-
 # --------------------------------------------------------------------------- server info (the *-gpu recipes)
 
 
 def cmd_server_info(args):
-    """server.json for a *-gpu run: the vLLM server the launch script brought up, from the TT_SERVER_*
-    variables common/tasktrace_gpu_lib.sh exports. Read back by `stage` (into provenance.json) and by
+    """server.json for a *-gpu run: the vLLM server the job ran, from the TT_SERVER_* variables
+    common/tasktrace_steps.sh sets. Read back by `stage` (into provenance.json) and by
     summarize-* (the summary's `server` block and the verdict's Server row)."""
     env = os.environ
 
@@ -885,7 +944,7 @@ def cmd_trace_timed(args):
 def cmd_stage(args):
     """Copy the captured trajectory into the trajectories-tree layout with its checksum and a
     provenance record, validate the header, and extract the live run's metrics.
-    Inputs beyond the paths arrive as TT_* environment variables (set by launch.sh).
+    Inputs beyond the paths arrive as TT_* environment variables (set by the calling script).
     Exits non-zero when the trace cannot be replayed."""
     env = os.environ
     staged = pathlib.Path(args.staged_dir)
@@ -1137,447 +1196,14 @@ def cmd_secret_scan(args):
     return 0
 
 
-# --------------------------------------------------------------------------- llm replay (the *-gpu recipes)
+# --------------------------------------------------------------------------- llm side (the *-gpu recipes)
 
-# Synthetic prompts are token ids, not text: the completions API accepts them directly, so a request
-# carries exactly the recorded number of prompt tokens. Ids in this range are ordinary vocabulary entries
-# for every tokenizer the recipes serve (special tokens sit below it, vocabularies extend far beyond it).
-LLM_TOKEN_ID_LOW, LLM_TOKEN_ID_HIGH = 1000, 30000
+# AIPerf sends a *-gpu replay's LLM calls, from the venv common/install_tasktrace_aiperf.sh builds, through the
+# tasktrace-loop-order transport (inference/tools/tasktrace-aiperf), which holds each request until its place in the
+# recorded run. That package's `tasktrace-aiperf trace` writes what AIPerf sends, and `tasktrace-aiperf report` turns
+# AIPerf's per-request export back into llm_replay_report.json, the report summarize-* and the verdict read.
+
 LLM_REPLAY_REPORT = "llm_replay_report.json"
-
-
-# Untimed requests issued before the timed phases: a fresh server spends tens of seconds compiling
-# kernels on its first prefills, which is a cold-start cost, not a property of the workload. Prompt
-# lengths in tokens, each with a short completion; the trajectory's largest prompt is added when it
-# is longer. Smaller one-off compiles (up to about 1.5 s) can still happen the first time some other
-# prompt size appears; no fixed list of sizes avoids them, and they hit the live run the same way.
-WARMUP_PROMPT_TOKENS = (2048, 8192, 32768)
-WARMUP_COMPLETION_TOKENS = 16
-WARMUP_TIMEOUT_SEC = 600  # a warm-up that takes longer than this is a broken server, not a slow compile
-ALIGN_POLL_SEC = 0.01
-
-
-def synthetic_prompt(previous, prompt_tokens, rng):
-    """Token ids for one call: the previous call's prompt as the prefix, fresh ids for the rest. An
-    agent conversation only ever grows (the last prompt plus the model's answer plus the tool output),
-    so this is the recorded structure, and the server under test gets the prefix-cache hits that
-    structure gives it. A prompt that shrank (the agent truncated) keeps only what still fits."""
-    reuse = max(0, min(len(previous), prompt_tokens))
-    ids = list(previous[:reuse])
-    ids.extend(rng.randrange(LLM_TOKEN_ID_LOW, LLM_TOKEN_ID_HIGH) for _ in range(prompt_tokens - reuse))
-    return ids
-
-
-class StreamEndedEarlyError(OSError):
-    """The completion stream closed without its final usage record: the server gave up mid-request."""
-
-
-def _post_completion(api_base, model, ids, max_tokens, timeout, urlopen, clock):
-    """One streamed completion of exactly `max_tokens` tokens (ignore_eos). Returns the client-side wall
-    time, the time to the first generated token, and the server's usage record from the final chunk.
-    A stream that ends without that record (an engine that died mid-request) is a failure."""
-    body = {
-        "model": model,
-        "prompt": ids,
-        "max_tokens": max_tokens,
-        "ignore_eos": True,
-        "temperature": 0,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    req = urllib.request.Request(
-        api_base.rstrip("/") + "/completions",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    t0 = clock()
-    ttft = usage = None
-    with urlopen(req, timeout=timeout) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[len("data:") :].strip()
-            if payload == "[DONE]":
-                break
-            try:
-                chunk = json.loads(payload)
-            except ValueError:
-                continue
-            if not isinstance(chunk, dict):
-                continue
-            if ttft is None and any(c.get("text") for c in chunk.get("choices") or [] if isinstance(c, dict)):
-                ttft = clock() - t0
-            if isinstance(chunk.get("usage"), dict):
-                usage = chunk["usage"]
-    if usage is None:
-        raise StreamEndedEarlyError(f"stream ended after {clock() - t0:.1f}s without a usage record (server gave up)")
-    return {"wall_time_sec": clock() - t0, "ttft_sec": ttft, "usage": usage}
-
-
-def _percentile(values, fraction):
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(round(fraction * (len(ordered) - 1))))]
-
-
-def llm_replay_summary(rows, pacing, wall):
-    ok = [r for r in rows if r["status"] == "ok"]
-    failed = [r for r in rows if r["status"] == "failed"]
-    # a trajectory written without its timings recorded no call times: the live wait is unknown, not zero
-    untimed = any(r.get("source_wall_time_sec") is None for r in ok)
-    live = None if untimed else sum(r["source_wall_time_sec"] for r in ok)
-    replay = sum(r.get("wall_time_sec") or 0.0 for r in ok)
-    generated = sum(r.get("completion_tokens") or 0 for r in ok)
-    ttfts = [r["ttft_sec"] for r in ok if isinstance(r.get("ttft_sec"), (int, float))]
-    lags = [r["schedule_lag_sec"] for r in rows if isinstance(r.get("schedule_lag_sec"), (int, float))]
-    return {
-        "calls_recorded": len(rows),
-        "calls_replayed": len(ok),
-        "calls_failed": len(failed),
-        "calls_skipped": len(rows) - len(ok) - len(failed),
-        "llm_wait_live_sec": round(live, 3) if live is not None else None,
-        "llm_wait_replay_sec": round(replay, 3),
-        "replay_to_live_llm_ratio": round(replay / live, 4) if live and ok else None,
-        "prompt_tokens_recorded": sum(r.get("source_prompt_tokens") or 0 for r in ok),
-        "prompt_tokens_replayed": sum(r.get("prompt_tokens") or 0 for r in ok),
-        "cached_tokens_recorded": sum(r.get("source_cached_tokens") or 0 for r in ok),
-        "cached_tokens_replayed": sum(r.get("cached_tokens") or 0 for r in ok),
-        "completion_tokens_recorded": sum(r.get("source_completion_tokens") or 0 for r in ok),
-        "completion_tokens_replayed": generated,
-        "generation_tokens_per_sec": round(generated / replay, 2) if replay > 0 else None,
-        "ttft_p50_sec": round(_percentile(ttfts, 0.5), 4) if ttfts else None,
-        "ttft_max_sec": round(max(ttfts), 4) if ttfts else None,
-        "schedule_lag_max_sec": round(max(lags), 3) if lags else None,
-        "pacing": pacing,
-        "wall_time_sec": round(wall, 3),
-    }
-
-
-def _call_row(call):
-    """The recorded side of one LLM call's report row."""
-    prompt_tokens = int(_num(call.get("prompt_tokens")) or 0)
-    completion_tokens = int(_num(call.get("completion_tokens")) or 0)
-    return {
-        "llm_index": call.get("llm_index"),
-        "source_prompt_tokens": prompt_tokens or None,
-        "source_cached_tokens": int(_num(call.get("cached_prompt_tokens")) or 0),
-        "source_completion_tokens": completion_tokens or None,
-        "source_wall_time_sec": _num(call.get("wall_time_sec")),
-        "status": "skipped",
-    }
-
-
-def _health_url(api_base):
-    base = api_base.rstrip("/")
-    return (base[: -len("/v1")] if base.endswith("/v1") else base) + "/health"
-
-
-def _server_alive(api_base, urlopen, timeout=20):
-    try:
-        with urlopen(_health_url(api_base), timeout=timeout):
-            return True
-    except Exception:  # any failure to answer /health is "not alive" for the caller
-        return False
-
-
-def _first_start(records):
-    for record in records:
-        value = _num(record.get("started_at_epoch"))
-        if value is not None:
-            return value
-    return None
-
-
-def _print_start_offset(calls, actions):
-    """--lead-only: seconds from the recording's first tool action to its first LLM call (negative when
-    the LLM call came first), the --start-delay that lines the LLM side up with the tool side."""
-    origin = _first_start(calls)
-    first_action = _first_start([a for a in actions if a.get("exception_info") != NOT_EXECUTED])
-    offset = (origin - first_action) if origin is not None and first_action is not None else 0.0
-    print(f"LLM_START_OFFSET={offset:.3f}")
-    return 0
-
-
-def _process_alive(pid):
-    """False once `pid` has exited (gone, or a zombie its parent has not reaped yet)."""
-    try:
-        return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-    except (OSError, IndexError):
-        return False
-
-
-def _wait_for_start(path, pid, timeout, sleep, clock):
-    """--align-file: the clock reading at which the tool replay wrote `path` (its task container does so as
-    its first action starts), or None when the tool replay (`pid`) ended first or `timeout` passed."""
-    marker, deadline = pathlib.Path(path), clock() + timeout
-    while clock() < deadline:
-        if marker.is_file() and marker.stat().st_size > 0:
-            return clock()
-        if pid and not _process_alive(pid):
-            return None
-        sleep(ALIGN_POLL_SEC)
-    return None
-
-
-class _LoopHandoff:
-    """--loop-sync-dir: llm-replay's half of a loop-order replay, for a trajectory without recorded timings.
-    The tool replay (`tasktrace profile trace --loop-order`) creates the directory, writes the index of each
-    action it finished to `tool_done` and `tool_end` when done; this side waits, before each LLM call, until
-    every action recorded before that call has run, and writes the call's index to `llm_done` after it and
-    `llm_end` when done. Each side stops waiting once the other has ended, so neither can hang the other."""
-
-    def __init__(self, directory, actions, pid, sleep, clock):
-        self.dir = pathlib.Path(directory)
-        self.actions = [(a.get("after_llm_index"), int(a["action_index"])) for a in actions]
-        self.pid, self.sleep, self.clock = pid, sleep, clock
-
-    def _tool_side_gone(self):
-        return (self.dir / "tool_end").exists() or bool(self.pid and not _process_alive(self.pid))
-
-    def started(self, timeout):
-        """Wait for the tool replay to create the directory; False when it ended first or `timeout` passed."""
-        deadline = self.clock() + timeout
-        while self.clock() < deadline:
-            if self.dir.is_dir():
-                return True
-            if self.pid and not _process_alive(self.pid):
-                return False
-            self.sleep(ALIGN_POLL_SEC)
-        return False
-
-    def before(self, llm_index):
-        """Wait until the tool side has run every action recorded before LLM call `llm_index`; returns the
-        seconds waited."""
-        needed = max((index for after, index in self.actions if after is None or after < llm_index), default=0)
-        waited_from = self.clock()
-        while not self._tool_side_gone():
-            try:
-                if int((self.dir / "tool_done").read_text().strip()) >= needed:
-                    break
-            except (OSError, ValueError):
-                if needed <= 0:
-                    break
-            self.sleep(ALIGN_POLL_SEC)
-        return self.clock() - waited_from
-
-    def done(self, llm_index):
-        partial = self.dir / ".llm_done.partial"
-        partial.write_text(f"{llm_index}\n")
-        partial.replace(self.dir / "llm_done")
-
-    def end(self):
-        if self.dir.is_dir():
-            (self.dir / "llm_end").write_bytes(b"")
-
-
-def _warm_up(args, calls, rng, urlopen, clock):
-    """--warmup-only: the untimed requests, the fixed shapes plus the trajectory's largest prompt."""
-    largest = max((int(_num(c.get("prompt_tokens")) or 0) for c in calls), default=0)
-    shapes = list(WARMUP_PROMPT_TOKENS) + ([largest] if largest > WARMUP_PROMPT_TOKENS[-1] else [])
-    for prompt_tokens in shapes:
-        ids = synthetic_prompt([], prompt_tokens, rng)
-        try:
-            result = _post_completion(
-                args.api_base,
-                args.model,
-                ids,
-                WARMUP_COMPLETION_TOKENS,
-                min(args.timeout_sec, WARMUP_TIMEOUT_SEC),
-                urlopen,
-                clock,
-            )
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            detail = (
-                exc.read()[:300].decode("utf-8", errors="replace") if isinstance(exc, urllib.error.HTTPError) else exc
-            )
-            print(
-                f"[llm-replay] ERROR: warm-up request of {prompt_tokens} prompt tokens failed: {detail}",
-                file=sys.stderr,
-            )
-            return 1
-        print(
-            f"[llm-replay] warm-up: prompt {prompt_tokens} completion {WARMUP_COMPLETION_TOKENS} took "
-            f"{_fmt_sec(result['wall_time_sec'])} (ttft {_fmt_sec(result['ttft_sec'])})",
-            flush=True,
-        )
-    return 0
-
-
-def cmd_llm_replay(args, urlopen=urllib.request.urlopen, sleep=time.sleep, clock=time.monotonic):
-    """Replay the LLM side of a trajectory against a live OpenAI-compatible server (the gpu recipes).
-
-    Every recorded call is re-issued in order with a synthetic prompt of the recorded prompt length
-    (the previous call's prompt as its prefix, as in the recorded conversation) and an output forced
-    to the recorded completion length, so the server sees the recorded token shapes; the text is
-    not reproduced. `recorded` pacing issues each call at its recorded offset from the first one, never
-    before the previous call returned; `unpaced` issues them back to back. Writes a report
-    with one row per call and the summed LLM wait, live vs replay. Exits 1 when any call failed.
-
-    --lead-only prints LLM_START_OFFSET, the seconds from the recording's first tool action to its first
-    LLM call. The launch script starts the tool replay first and passes that offset as --start-delay with
-    --align-file, the file the tool replay's task container writes as its first action starts: the LLM
-    timeline is then counted from that moment, so container setup does not shift one side against the
-    other. --align-pid is the tool replay's process; when it ends before the file appears, no call is
-    attempted and all count as failed. --warmup-only
-    sends the untimed warm-up requests (WARMUP_PROMPT_TOKENS plus the trajectory's largest prompt) and
-    exits. After a failed call the server's /health is probed; an unresponsive server aborts the
-    remaining calls (they count as failed) instead of waiting out one timeout per call."""
-    try:
-        _, actions, llm_calls, _ = read_trajectory(args.trace)
-    except (OSError, ValueError) as exc:
-        print(f"[llm-replay] ERROR: {exc}", file=sys.stderr)
-        return 2
-    calls = sorted(llm_calls, key=lambda c: (_num(c.get("started_at_epoch")) or 0.0, c.get("llm_index") or 0))
-    origin = _first_start(calls)
-    if args.lead_only:
-        return _print_start_offset(calls, actions)
-    if not (args.api_base and args.model and (args.output or args.warmup_only)):
-        print("[llm-replay] ERROR: --api-base, --model and --output are required.", file=sys.stderr)
-        return 2
-    if args.warmup_only:
-        # its own token stream: a warm-up prompt that began like the first timed prompt would prime the
-        # server's prefix cache for it, a hit the recorded call did not get
-        return _warm_up(args, calls, random.Random(args.seed + 1), urlopen, clock)
-    loop = None
-    if args.loop_sync_dir:
-        if args.pacing != "unpaced":
-            print(
-                "[llm-replay] ERROR: --loop-sync-dir keeps the recorded order, not the schedule; use --pacing unpaced.",
-                file=sys.stderr,
-            )
-            return 2
-        missing = [a.get("action_index") for a in actions if "after_llm_index" not in a]
-        if missing:
-            print(
-                f"[llm-replay] ERROR: trajectory action {missing[0]} has no after_llm_index; loop order needs a "
-                "trajectory written with tasktrace-capture --trajectory-timings omit.",
-                file=sys.stderr,
-            )
-            return 2
-        loop = _LoopHandoff(args.loop_sync_dir, actions, args.align_pid, sleep, clock)
-    rng = random.Random(args.seed)
-    rows, replay = [], calls
-    started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    t_start = clock()
-    if args.align_file:
-        t_start = _wait_for_start(args.align_file, args.align_pid, args.align_timeout_sec, sleep, clock)
-        if t_start is None:
-            reason = f"not attempted: the tool replay ended or timed out before its first action ({args.align_file})"
-            print(f"[llm-replay] ERROR: {reason}", file=sys.stderr, flush=True)
-            rows, replay, t_start = [dict(_call_row(c), status="failed", error=reason) for c in calls], [], clock()
-    if loop is not None and replay and not loop.started(args.align_timeout_sec):
-        reason = f"not attempted: the tool replay ended or timed out before it started ({args.loop_sync_dir})"
-        print(f"[llm-replay] ERROR: {reason}", file=sys.stderr, flush=True)
-        rows, replay = [dict(_call_row(c), status="failed", error=reason) for c in calls], []
-    try:
-        return _replay_llm_calls(
-            args, calls, replay, rows, origin, t_start, started_at, rng, loop, urlopen, sleep, clock
-        )
-    finally:
-        if loop is not None:
-            loop.end()
-
-
-def _replay_llm_calls(args, calls, replay, rows, origin, t_start, started_at, rng, loop, urlopen, sleep, clock):
-    """cmd_llm_replay's timed part: issue the calls (paced, or in loop order), then write the report."""
-    previous = []
-    if args.pacing == "recorded" and replay:
-        t_start += args.start_delay  # negative: the recording's first LLM call came before its first tool action
-        if t_start > clock():
-            sleep(t_start - clock())
-    for position, call in enumerate(replay):
-        llm_index = call.get("llm_index")
-        waited = loop.before(int(llm_index)) if loop is not None and llm_index is not None else None
-        prompt_tokens = int(_num(call.get("prompt_tokens")) or 0)
-        completion_tokens = int(_num(call.get("completion_tokens")) or 0)
-        row = _call_row(call)
-        if waited is not None:
-            row["loop_wait_sec"] = round(waited, 3)
-        if prompt_tokens <= 0 or completion_tokens <= 0:
-            row["reason"] = "no recorded token counts"
-            rows.append(row)
-            if loop is not None:
-                loop.done(llm_index)
-            continue
-        start = _num(call.get("started_at_epoch"))
-        if args.pacing == "recorded" and origin is not None and start is not None:
-            wait = t_start + (start - origin) - clock()
-            row["schedule_lag_sec"] = round(max(0.0, -wait), 3)
-            if wait > 0:
-                sleep(wait)
-        ids = synthetic_prompt(previous, prompt_tokens, rng)
-        previous = ids
-        row["offset_sec"] = round(clock() - t_start, 3)
-        try:
-            result = _post_completion(
-                args.api_base, args.model, ids, completion_tokens, args.timeout_sec, urlopen, clock
-            )
-        except urllib.error.HTTPError as exc:
-            detail = exc.read()[:300].decode("utf-8", errors="replace").replace("\n", " ")
-            row.update(status="failed", error=f"HTTP {exc.code}: {detail}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            row.update(status="failed", error=str(exc)[:300])
-        else:
-            usage = result["usage"] or {}
-            details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
-            row.update(
-                status="ok",
-                wall_time_sec=round(result["wall_time_sec"], 4),
-                ttft_sec=round(result["ttft_sec"], 4) if result["ttft_sec"] is not None else None,
-                prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"),
-                cached_tokens=details.get("cached_tokens"),
-            )
-            if usage.get("completion_tokens") != completion_tokens:
-                row.update(
-                    status="failed",
-                    error=f"the server generated {usage.get('completion_tokens')} of {completion_tokens} completion tokens",
-                )
-        rows.append(row)
-        if loop is not None:
-            loop.done(llm_index)
-        print(
-            f"[llm-replay] call {row['llm_index']}: {row['status']}  prompt {prompt_tokens}  completion "
-            f"{completion_tokens}  live {_fmt_sec(row['source_wall_time_sec'])}  replay {_fmt_sec(row.get('wall_time_sec'))}"
-            + (f"  {row['error']}" if row.get("error") else ""),
-            flush=True,
-        )
-        if row["status"] == "failed" and not _server_alive(args.api_base, urlopen):
-            reason = f"not attempted: the server stopped answering /health after call {row['llm_index']} failed"
-            print(f"[llm-replay] ERROR: {reason}; aborting the remaining calls", file=sys.stderr, flush=True)
-            for later in calls[position + 1 :]:
-                rows.append(dict(_call_row(later), status="failed", error=reason))
-            break
-    summary = llm_replay_summary(rows, args.pacing, clock() - t_start)
-    pathlib.Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    report = {
-        "schema_version": 1,
-        "kind": "tasktrace-llm-replay",
-        "trace": args.trace,
-        "api_base": args.api_base,
-        "model": args.model,
-        "pacing": args.pacing,
-        "seed": args.seed,
-        # CLOCK_MONOTONIC, the clock of the tool replay's replay_start_monotonic_ns: a call went out at
-        # timeline_start_monotonic_sec + offset_sec, so the two sides' alignment can be checked
-        "timeline_start_monotonic_sec": round(t_start, 6),
-        "aligned_to": args.align_file or None,
-        "loop_sync_dir": args.loop_sync_dir or None,
-        "started_at_utc": started_at,
-        "finished_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "summary": summary,
-        "calls": rows,
-    }
-    write_json(args.output, report)
-    print(
-        f"[llm-replay] {summary['calls_replayed']}/{summary['calls_recorded']} calls replayed, "
-        f"{summary['calls_failed']} failed; llm wait replay {_fmt_sec(summary['llm_wait_replay_sec'])} vs live "
-        f"{_fmt_sec(summary['llm_wait_live_sec'])} (ratio {_fmt_ratio(summary['replay_to_live_llm_ratio'])}); "
-        f"report: {args.output}",
-        flush=True,
-    )
-    return 1 if summary["calls_failed"] else 0
 
 
 # --------------------------------------------------------------------------- summaries
@@ -1641,7 +1267,8 @@ def image_identity_check(capture_sha, pipeline, replay_image_sha256=None):
 
 def _llm_side(args, compare=True):
     """The LLM side of a gpu run for the summary: (llm_replay block, llm_comparison, server), from the
-    llm-replay report and server.json. (None, None, None) for the CPU recipes, which pass no --llm-report.
+    LLM side's report (tasktrace-aiperf report) and server.json. (None, None, None) for the CPU recipes, which pass no
+    --llm-report.
     """
     if not args.llm_report:
         return None, None, None
@@ -1650,7 +1277,6 @@ def _llm_side(args, compare=True):
         "ran": bool(report),
         "exit_status": int(args.llm_exit) if args.llm_exit != "" else None,
         "pacing": report.get("pacing"),
-        "api_base": report.get("api_base"),
         "model": report.get("model"),
         "report": args.llm_report,
         "summary": report.get("summary", {}),
@@ -2022,26 +1648,6 @@ def launch_cause(errors):
                 "cause: the model id is not served at this endpoint; "
                 "check the trajectory's model against GET <base>/models"
             )
-    if "[launch] ERROR: server" in text:
-        if "exposes" in text and "GPUs" in text:
-            return (
-                "cause: the allocation exposes fewer GPUs than the server's tensor parallelism; submit the gpu "
-                "recipe with --scale 4 (one node) on the GPU partition"
-            )
-        if "serving image missing" in text:
-            return "cause: the vLLM image is not installed; re-run llmb-install for the gpu workload"
-        if "model snapshot missing" in text:
-            return (
-                "cause: the model weights are not installed; re-run llmb-install for the gpu workload "
-                "(downloads.huggingface.repos)"
-            )
-        if "did not become ready" in text or "exited before it became ready" in text:
-            return (
-                "cause: the vLLM server did not come up; read server/vllm.log in the run directory "
-                "(model load, GPU memory, or a flag the serving image does not support)"
-            )
-        if "already in use" in text:
-            return "cause: another process holds the server port on this node; set RUN_CONF_SERVER_PORT"
     if "allocation exposes" in text:
         return (
             "cause: the Slurm allocation has fewer CPUs than RUN_CONF_TASKTRACE_CPUS asks for (typical on a CPU "
@@ -2166,7 +1772,7 @@ def verdict_rows(summary, path):
     """`Key : value` rows describing the run; the Outcome row comes first."""
     ok = summary_ok(summary)
     rows = [("Outcome", "PASS" if ok else "FAIL"), ("Task", summary.get("trace_id") or "?")]
-    job = _job_id(path.parent)
+    job = _job_id(run_root(path))
     if job:
         rows.append(("Job", job))
     if summary.get("server"):
@@ -2261,12 +1867,30 @@ def render_verdict(rows, diagnostics, style, path=None, why_title="Why it failed
     return "\n".join(lines)
 
 
+# The gpu recipes run through srt-slurm, whose output directory (the run directory llmb-run reports) holds the
+# steps' logs under logs/; their client writes its outputs to logs/tasktrace there.
+SRT_SLURM_SUMMARY = pathlib.Path("logs", "tasktrace", "summary.json")
+
+
+def summary_file(run_dir):
+    """A run's summary.json: in the run directory, or under it where the srt-slurm recipes write it."""
+    nested = run_dir / SRT_SLURM_SUMMARY
+    return nested if nested.is_file() else run_dir / "summary.json"
+
+
+def run_root(summary_path):
+    """The run directory a summary.json belongs to, where its job's files are: the srt-slurm recipes write
+    theirs under logs/tasktrace."""
+    path = pathlib.Path(summary_path)
+    return path.parents[2] if path.parts[-3:] == SRT_SLURM_SUMMARY.parts else path.parent
+
+
 def locate_summary(target, style=None, oneline=False):
     """Accept the experiment directory (what `llmb-run jobs log <id> --dir` prints) or summary.json itself."""
     style = style or _Style(False)
     path = pathlib.Path(target)
     if path.is_dir():
-        path = path / "summary.json"
+        path = summary_file(path)
     elif path.name != "summary.json":
         sys.exit(
             f"[verdict] {path} is neither an experiment directory nor a summary.json "
@@ -2274,9 +1898,9 @@ def locate_summary(target, style=None, oneline=False):
         )
     summary = read_json(path) if path.is_file() else None
     if not summary:
-        job = _job_id(path.parent)
+        job = _job_id(run_root(path))
         state = slurm_states([job]).get(job)
-        errors = launch_errors(path.parent)
+        errors = launch_errors(run_root(path))
         if summary is not None:  # the file exists but is empty, truncated or not a JSON object
             if state in OPEN_STATES:
                 outcome, code = "RUNNING", EXIT_NOT_FINISHED
@@ -2291,7 +1915,7 @@ def locate_summary(target, style=None, oneline=False):
             if cause:
                 diagnostics.append(cause)
         else:
-            outcome, reason = unfinished_status(path.parent, job, state)
+            outcome, reason = unfinished_status(run_root(path), job, state)
             code = 1 if outcome == "FAIL" else EXIT_NOT_FINISHED
             diagnostics = [reason]
             if errors:  # the job is still running; the lines may be benign, so they are notes, not a verdict
@@ -2389,7 +2013,7 @@ def run_row(run_dir, states=None):
     """One table row for a run: (job, outcome, mode, llm wait, tool busy, replay, tool time, llm time, notes).
 
     `states` is the sacct job-id -> state map from `slurm_states`, when available."""
-    summary_path = run_dir / "summary.json"
+    summary_path = summary_file(run_dir)
     job = _job_id(run_dir) or run_dir.name
     mode = run_mode(run_dir)
     state = (states or {}).get(job)
@@ -2432,7 +2056,7 @@ def run_row(run_dir, states=None):
         ratio = f"{_fmt_ratio(ratio_value)} (live)" if ratio_value is not None else "-"
         llm_ratio_value, _ = llm_time_ratio(summary.get("llm_comparison"))
         llm_ratio = f"{_fmt_ratio(llm_ratio_value)} (live)" if llm_ratio_value is not None else "-"
-    diagnostics = run_diagnostics(summary, run_dir)
+    diagnostics = run_diagnostics(summary, summary_path.parent)
     reason = ""
     if not ok:
         first = next((d.strip() for d in diagnostics if not d.lstrip().startswith(("cause:", "fix:"))), "")
@@ -2521,8 +2145,10 @@ def _add_gpu_args(parser, workload):
     parser.add_argument(
         "--workload", default=workload, help="general.workload of the recipe (the gpu recipes pass theirs)"
     )
-    parser.add_argument("--llm-report", default="", help="llm-replay report; the summary then carries the LLM side")
-    parser.add_argument("--llm-exit", default="", help="llm-replay exit status")
+    parser.add_argument(
+        "--llm-report", default="", help="`tasktrace-aiperf report`'s report; the summary then carries the LLM side"
+    )
+    parser.add_argument("--llm-exit", default="", help="the LLM side's exit status")
     parser.add_argument("--server-info", default="", help="server.json written by server-info")
 
 
@@ -2533,50 +2159,30 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("cpuset")
-    s.add_argument("--count", type=int, default=0, help="CPUs to print (after --skip)")
-    s.add_argument("--skip", type=int, default=0, help="CPUs at the front of the list to leave out")
-    s.add_argument("--all-remaining", action="store_true", help="print every CPU after the first --skip")
-    s.add_argument("--min", type=int, default=1, help="with --all-remaining: fail below this many")
+    s.add_argument("--count", type=int, required=True, help="CPUs to print")
     s.set_defaults(fn=cmd_cpuset)
+    s = sub.add_parser(
+        "pin", help="the CPUs one tool-side step pins, and the rest (tasktrace_steps.sh, tasktrace_vllm_serve.sh)"
+    )
+    s.add_argument("--cpus", type=int, required=True, help="CPUs to pin")
+    s.add_argument("--index", type=int, default=0, help="this replay's index among --replays")
+    s.add_argument("--replays", type=int, default=1, help="replays sharing the affinity, each on its own slice")
+    s.add_argument("--fixed", default="", help="the CPUs to pin, named (one replay only)")
+    s.set_defaults(fn=cmd_pin)
+    s = sub.add_parser("cpu-regime", help="cpu_regime.json: the CPUs one step had (tasktrace_steps.sh)")
+    s.add_argument("--out", required=True)
+    s.add_argument("--pinned", default="", help="the cpuset the step pinned")
+    s.add_argument("--affinity", default="", help="the step's CPU affinity")
+    s.add_argument("--cpus", type=int, required=True, help="the CPUs the step asked for (TT_CPUS)")
+    s.add_argument("--container-cpu", default="", help="the container's CPU limit, when the launcher sets one")
+    s.add_argument("--cgroup", default="/sys/fs/cgroup", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_cpu_regime)
     s = sub.add_parser("image-cache-key")
     s.add_argument("--image-ref", required=True)
     s.set_defaults(fn=cmd_image_cache_key)
-    s = sub.add_parser("image-file-name")
-    s.add_argument("--image-ref", required=True)
-    s.set_defaults(fn=cmd_image_file_name)
     s = sub.add_parser("server-info")
     s.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_server_info)
-    s = sub.add_parser("llm-replay", help="replay the LLM side of a trajectory against a live server (gpu recipes)")
-    s.add_argument("--trace", required=True)
-    s.add_argument("--api-base", default="")
-    s.add_argument("--model", default="", help="the served model id")
-    s.add_argument("--pacing", choices=("recorded", "unpaced"), default="recorded")
-    s.add_argument("--output", default="", help="where to write the report (" + LLM_REPLAY_REPORT + ")")
-    s.add_argument("--timeout-sec", type=int, default=1800, help="per-call client timeout")
-    s.add_argument("--seed", type=int, default=20260921, help="seed for the synthetic prompt tokens")
-    s.add_argument(
-        "--start-delay",
-        type=float,
-        default=0.0,
-        help="seconds from the start (or from --align-file appearing) to the first call, recorded pacing; may be negative",
-    )
-    s.add_argument("--align-file", default="", help="time the replay from this file's appearance (see --lead-only)")
-    s.add_argument("--align-pid", type=int, default=0, help="stop waiting for --align-file once this process ended")
-    s.add_argument("--align-timeout-sec", type=float, default=1800.0, help="how long to wait for --align-file")
-    s.add_argument(
-        "--loop-sync-dir",
-        default="",
-        help="replay in the recorded agent loop's order with the tool replay, through this directory (unpaced; "
-        "for a trajectory without timings, see tasktrace profile trace --loop-order); --align-pid stops the wait",
-    )
-    s.add_argument(
-        "--lead-only",
-        action="store_true",
-        help="print LLM_START_OFFSET (a shell assignment), the recorded first LLM call's offset from the first tool action, and exit",
-    )
-    s.add_argument("--warmup-only", action="store_true", help="send the untimed warm-up requests and exit")
-    s.set_defaults(fn=cmd_llm_replay)
     s = sub.add_parser("elf-check")
     s.add_argument("--path", required=True)
     s.add_argument("--arch", choices=sorted(ELF_MACHINES), required=True)

@@ -41,6 +41,8 @@ def prompt_kubernetes_info(
     ui: UIInterface,
     defaults: Optional[Dict[str, Any]] = None,
     express_mode: bool = False,
+    *,
+    record_mode: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Prompt for Kubernetes settings for a WorkloadRun install.
 
@@ -48,6 +50,7 @@ def prompt_kubernetes_info(
         ui: UI interface for user interaction.
         defaults: Optional prior values ({'namespace', 'kubeconfig', 'image_pull_secrets', 'workdir_pvc'}).
         express_mode: Reserved for parity with other prompts (unused here).
+        record_mode: Whether to collect explicit consent for later headless NVCRE setup.
 
     Returns:
         {'kubernetes': {'namespace', 'kubeconfig'?, 'image_pull_secrets'?, 'workdir_pvc'?}} or None if cancelled.
@@ -106,23 +109,14 @@ def prompt_kubernetes_info(
         return None
     workdir_pvc = workdir_pvc.strip()
 
-    run_nvcrectl_init = ui.prompt_confirm(
-        "Run 'nvcrectl setup init' to install/upgrade the nvcre operator? "
-        "(say No if it is already installed on the cluster)",
-        default=False,
-    )
-    if run_nvcrectl_init is None:
-        return None
-
-    nvcrectl_chart_version = ''
-    if run_nvcrectl_init:
-        nvcrectl_chart_version = ui.prompt_text(
-            "nvcrectl chart version to install (leave blank to let nvcrectl auto-detect):",
-            default=str(defaults.get('nvcrectl_chart_version') or ''),
+    run_nvcrectl_init = False
+    if record_mode:
+        run_nvcrectl_init = ui.prompt_confirm(
+            "Allow 'nvcrectl setup init' during playback if the cluster is not ready (requires admin access)?",
+            default=False,
         )
-        if nvcrectl_chart_version is None:
+        if run_nvcrectl_init is None:
             return None
-        nvcrectl_chart_version = nvcrectl_chart_version.strip()
 
     kubernetes: Dict[str, Any] = {'namespace': namespace, 'gang_scheduler_name': 'kai-scheduler'}
     if kubeconfig:
@@ -135,7 +129,7 @@ def prompt_kubernetes_info(
         kubernetes['ngc_api_key'] = ngc_api_key
     if run_nvcrectl_init:
         kubernetes['run_nvcrectl_init'] = True
-    if nvcrectl_chart_version:
+    if nvcrectl_chart_version := defaults.get('nvcrectl_chart_version'):
         kubernetes['nvcrectl_chart_version'] = nvcrectl_chart_version
 
     return {'kubernetes': kubernetes}

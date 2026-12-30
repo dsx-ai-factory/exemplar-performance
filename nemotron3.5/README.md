@@ -2,7 +2,18 @@
 
 This recipe contains information and scripts to produce performance results for the Nemotron 3.5 Lightning **30b** (30B-A3B) pre-training workload. The model uses the Nemotron 3 Nano hybrid Mamba-Transformer mixture-of-experts architecture (52 layers) with 2 additional multi-token prediction (MTP) layers. The scripts help perform environment setup and launch benchmark jobs. Configurations use weak scaling methodology (global batch size scales proportionally with GPU count).
 
-FP8 runs use the MXFP8 recipe. H100 supports BF16 only.
+FP8 runs use the MXFP8 recipe.
+
+## VR
+
+"VR" in these docs refers to VR NVL72, the only VR system these recipes have been validated on.
+
+| Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
+| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
+| FP8/BF16  |  8   |  8192  |   52   |  1  |  1  |  1  |  8  |  8  | N/A |  4  | 512  | 16  |
+| FP8/BF16  |  16  |  8192  |   52   |  1  |  1  |  1  |  8  | 16  | N/A |  4  | 1024 | 16  |
+| FP8/BF16  |  32  |  8192  |   52   |  1  |  1  |  1  |  8  | 32  | N/A |  4  | 2048 | 16  |
+| FP8/BF16  |  64  |  8192  |   52   |  1  |  1  |  1  |  8  | 64  | N/A |  4  | 4096 | 16  |
 
 ## GB300
 
@@ -39,14 +50,6 @@ FP8 runs use the MXFP8 recipe. H100 supports BF16 only.
 | FP8/BF16  |  16  |  8192  |   52   |  1  |  1  |  1  |  8  | 16  | N/A |  2  | 1024 | 32  |
 | FP8/BF16  |  32  |  8192  |   52   |  1  |  1  |  1  |  8  | 32  | N/A |  2  | 2048 | 32  |
 | FP8/BF16  |  64  |  8192  |   52   |  1  |  1  |  1  |  8  | 64  | N/A |  2  | 4096 | 32  |
-
-## H100
-
-| Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
-| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
-| BF16      |  16  |  8192  |   52   |  1  |  1  |  1  |  8  | 16  | N/A |  1  | 512  | 32  |
-| BF16      |  32  |  8192  |   52   |  1  |  1  |  1  |  8  | 32  | N/A |  1  | 1024 | 32  |
-| BF16      |  64  |  8192  |   52   |  1  |  1  |  1  |  8  | 64  | N/A |  1  | 2048 | 32  |
 
 # Performance Measurement and Analysis
 
@@ -198,25 +201,26 @@ Alternatively, you can run training directly using the launch script. This metho
 ### Command Template
 
 ```shell
-JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
+JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> MBRIDGE_GPU_TYPE=<type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
 ```
 
 ### Environment Variables
 
 **Required:**
 
-- `JOB_TOTAL_GPUS`: Number of GPUs to use. Supported scales: 8, 16, 32, 64 (16, 32, 64 on H100).
+- `JOB_TOTAL_GPUS`: Number of GPUs to use. Supported scales: 8, 16, 32, 64.
 - `GPU_TYPE`: Type of GPU hardware
+  - `vr` - NVIDIA VR GPUs (Slurm only)
   - `gb300` - NVIDIA GB300 GPUs
   - `gb200` - NVIDIA GB200 GPUs
   - `b300` - NVIDIA B300 GPUs
   - `b200` - NVIDIA B200 GPUs
-  - `h100` - NVIDIA H100 GPUs
+- `MBRIDGE_GPU_TYPE`: Megatron-Bridge GPU name (`vr200` for `GPU_TYPE=vr`; otherwise the same as `GPU_TYPE`). Exported automatically by `llmb-run`.
 - `SBATCH_ACCOUNT` and `SBATCH_PARTITION`: Slurm account and partition ([see Slurm](#slurm)).
 
 **Optional:**
 
-- `DTYPE`: Precision format (default: `bf16`). Supported: `bf16`, `fp8` (`bf16` only on H100).
+- `DTYPE`: Precision format (default: `bf16`). Supported: `bf16`, `fp8`.
 
 - `FP8_RECIPE`: FP8 recipe when `DTYPE=fp8` (default: `mx`). Only `mx` is supported.
 
@@ -231,19 +235,19 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [FP8_RECIPE=<recipe>
 Train Nemotron 3.5 Lightning with BF16 precision on 8 GB300 GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=8 GPU_TYPE=gb300 DTYPE=bf16 ./launch.sh
+JOB_TOTAL_GPUS=8 GPU_TYPE=gb300 MBRIDGE_GPU_TYPE=gb300 DTYPE=bf16 ./launch.sh
+```
+
+Train Nemotron 3.5 Lightning with FP8 MX precision on 8 VR GPUs:
+
+```shell
+JOB_TOTAL_GPUS=8 GPU_TYPE=vr MBRIDGE_GPU_TYPE=vr200 DTYPE=fp8 ./launch.sh
 ```
 
 Train Nemotron 3.5 Lightning with FP8 MX precision on 16 B200 GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=16 GPU_TYPE=b200 DTYPE=fp8 ./launch.sh
-```
-
-Train Nemotron 3.5 Lightning with BF16 precision on 16 H100 GPUs:
-
-```shell
-JOB_TOTAL_GPUS=16 GPU_TYPE=h100 DTYPE=bf16 ./launch.sh
+JOB_TOTAL_GPUS=16 GPU_TYPE=b200 MBRIDGE_GPU_TYPE=b200 DTYPE=fp8 ./launch.sh
 ```
 
 # Output Locations
@@ -277,7 +281,7 @@ Profiling is supported with Nsight Systems or PyTorch Profiler.
 
 To enable profiling with Nsight Systems, use the `-p` flag with `llmb-run` or set `ENABLE_PROFILE=true` when submitting your job. The job will run for a total of 50 steps where steps 45-50 will be profiled.
 
-**Note:** Nsight profiling of FP8 MX runs on GB300 and GB200 is not currently functional, so the launch script exits with an error for that combination. BF16 runs can be profiled on all supported GPUs, and FP8 MX runs can be profiled on B300 and B200.
+**Note:** With the Nsight Systems 2026.6.1 pin, profiling is supported on all GPUs and precisions, including FP8 MX on GB300 and GB200.
 
 To view the resulting profiles, ensure you have the latest version of Nsight Systems installed. For more information, visit [Nsight Systems](https://docs.nvidia.com/nsight-systems/).
 
@@ -306,9 +310,9 @@ llmb-run submit -w pretrain_nemotron3.5 -s 30b --dtype bf16 --scale 8 -p
     - Default: all ranks
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 

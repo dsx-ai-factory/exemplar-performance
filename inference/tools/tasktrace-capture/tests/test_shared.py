@@ -15,10 +15,17 @@ from unittest import mock
 
 import pytest
 from tasktrace_capture.runtimes._shared import (
+    DEFAULT_CLAUDE_CODE_VERSION,
     _reset_barrier_for_tests,
+    agent_matches,
     apply_api_key_rotation,
+    configured_inference_urls,
     forward_env_vars,
     is_agent_command,
+    is_claude_code_install_command,
+    needs_setup_network,
+    parse_inference_url,
+    positive_int_env,
     wait_at_barrier,
 )
 
@@ -278,3 +285,67 @@ def test_barrier_timeout_logs_and_proceeds(monkeypatch, caplog):
         assert any("timed out" in rec.message.lower() for rec in caplog.records), "expected timeout warning"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("version", [None, DEFAULT_CLAUDE_CODE_VERSION])
+def test_claude_install_detect_matches_the_pinned_harbor_install_command(version, harbor_install_calls):
+    calls = harbor_install_calls("claude-code", version=version)
+    detected = [(user, command) for user, command in calls if is_claude_code_install_command(command)]
+    assert len(detected) == 1
+    user, command = detected[0]
+    assert user is None and command.endswith("claude --version")
+
+
+def test_positive_int_env(monkeypatch):
+    monkeypatch.delenv("TT_TEST_SECONDS", raising=False)
+    assert positive_int_env("TT_TEST_SECONDS", 30) == 30
+    monkeypatch.setenv("TT_TEST_SECONDS", " 45 ")
+    assert positive_int_env("TT_TEST_SECONDS", 30) == 45
+    for bad, message in (("soon", "must be an integer"), ("0", "must be positive")):
+        monkeypatch.setenv("TT_TEST_SECONDS", bad)
+        with pytest.raises(ValueError, match=f"TT_TEST_SECONDS {message}"):
+            positive_int_env("TT_TEST_SECONDS", 30)
+
+
+@pytest.mark.parametrize(
+    "agent,name,expected",
+    [
+        ("terminus", "terminus", True),
+        ("terminus-2", "terminus", True),
+        ("claude-codex", "claude-code", False),
+        ("", "claude-code", False),
+        (None, "claude-code", False),
+    ],
+)
+def test_agent_matches_names_and_variants(agent, name, expected):
+    assert agent_matches(agent, name) is expected
+
+
+def test_setup_network_is_for_installer_agents_only():
+    assert all(needs_setup_network(agent) for agent in ("claude-code", "codex", "mini-swe-agent", "terminus-2"))
+    assert not any(needs_setup_network(agent) for agent in (None, "", "oracle", "openhands"))
+
+
+def test_inference_urls_are_read_most_specific_first():
+    environ = {
+        "ANTHROPIC_BASE_URL": "https://anthropic.example.test",
+        "OPENAI_API_BASE": "  ",
+        "AGENT_API_BASE": " https://agent.example.test/v1 ",
+    }
+    assert configured_inference_urls(environ) == [
+        ("AGENT_API_BASE", "https://agent.example.test/v1"),
+        ("ANTHROPIC_BASE_URL", "https://anthropic.example.test"),
+    ]
+    assert configured_inference_urls({}) == []
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://Inference.Example.test/v1", ("inference.example.test", 443)),
+        ("http://models.example.test", ("models.example.test", 80)),
+        ("https://proxy.example.test:8443/api", ("proxy.example.test", 8443)),
+    ],
+)
+def test_parse_inference_url_defaults_the_port(url, expected):
+    assert parse_inference_url("INFERENCE_BASE_URL", url) == expected

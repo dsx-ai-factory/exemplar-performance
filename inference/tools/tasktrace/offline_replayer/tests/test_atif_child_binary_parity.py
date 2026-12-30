@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -18,16 +19,16 @@ def node(identity: str, timestamp: int, children: list | None = None, command: s
     return {
         "schema_version": "ATIF-v1.7",
         "trajectory_id": identity,
-        "agent": {"name": "codex"},
+        "agent": {"name": "claude-code"},
         "steps": [
             {
                 "timestamp": timestamp,
                 "tool_calls": [
                     {
                         "tool_call_id": identity,
-                        "function_name": "exec_command",
+                        "function_name": "Bash",
                         "arguments": {
-                            "cmd": command or f"printf {identity} >> order.txt",
+                            "command": command or f"printf {identity} >> order.txt",
                         },
                     }
                 ],
@@ -120,3 +121,30 @@ def test_preflattened_references_are_allowed_only_at_root() -> None:
     child["steps"][0]["observation"]["results"][0]["subagent_trajectory_ref"] = [{"trajectory_id": "flat-child"}]
     with pytest.raises(ReplayError, match="unembedded subagent"):
         _trajectory_nodes(document, {"root", "flat-child"})
+
+
+@pytest.mark.parametrize(
+    "content, offset, limit, expected, lines",
+    [
+        (b"\xff\0*", 2, 1, b"\xff\0*", None),
+        (b"first\nsecond\nthird\n", 2, 1, b"second\n", 1),
+        (b"first\rsecond\rthird\r", 2, 1, b"", 0),
+        (b"first\r\nsecond\r\n", 2, 1, b"second\r\n", 1),
+    ],
+)
+def test_read_binary_and_text_windows_match_native(
+    tmp_path: Path, content: bytes, offset: int, limit: int, expected: bytes, lines: int | None
+) -> None:
+    (tmp_path / "input.bin").write_bytes(content)
+    document = node("root", 0)
+    call = document["steps"][0]["tool_calls"][0]
+    call.update(function_name="Read", arguments={"file_path": "input.bin", "offset": offset, "limit": limit})
+    report = replay_trajectory(
+        load(tmp_path, document), cwd=tmp_path, pacing="unpaced", artifacts_dir=tmp_path / "sessions"
+    )
+    action = report["actions"][0]
+    assert action["status"] == "ok"
+    assert action["bytes_read"] == len(expected)
+    assert action["lines_read"] == lines
+    assert action["content_sha256"] == hashlib.sha256(expected).hexdigest()
+    assert action.get("binary", False) is (lines is None)

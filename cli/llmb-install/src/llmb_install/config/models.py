@@ -151,6 +151,7 @@ class KubernetesConfig(BaseModel):
     # or install state either; read it from the object when creating image pull secrets.
     ngc_api_key: Optional[str] = Field(default=None, exclude=True, repr=False)
     run_nvcrectl_init: bool = False
+    allow_unready_nvcre: bool = False
     nvcrectl_chart_version: Optional[str] = None
 
 

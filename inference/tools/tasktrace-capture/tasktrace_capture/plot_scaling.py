@@ -145,7 +145,7 @@ def _plot_cpu_bursts(results, dataset_name, output_dir):
 
     for i, r in enumerate(results):
         ax = axes[i]
-        samples = [s for s in r.get("samples", []) if s.get("n_containers", 0) > 0]
+        samples = [s for s in r.get("samples", []) if s.get("n_containers", 0) != 0]
         if not samples:
             samples = r.get("samples", [])
         t_vals = [s["t"] for s in samples]
@@ -182,7 +182,7 @@ def _plot_cores_timeline(results, dataset_name, output_dir):
 
     for i, r in enumerate(results):
         ax = axes[i]
-        samples = [s for s in r.get("samples", []) if s.get("n_containers", 0) > 0]
+        samples = [s for s in r.get("samples", []) if s.get("n_containers", 0) != 0]
         if not samples:
             samples = r.get("samples", [])
         t_vals = [s["t"] for s in samples]

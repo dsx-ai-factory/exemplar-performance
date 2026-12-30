@@ -11,7 +11,7 @@
 name: "agentic_qwen3_long_test"
 
 slurm:
-  time_limit: "01:00:00"
+  time_limit: "02:00:00"
 
 model:
   path: "qwen3-32b"
@@ -55,6 +55,11 @@ backend:
 
 benchmark:
   type: "custom"
+  # Records the dataset at /dataset: the revision metadata.yaml downloads, and its agentic_coding.zip's sha256.
+  env:
+    DATASET_REVISION: "52a9b2e46b68481ac31f72538c9460117a65d67e"
+    DATASET_SHA256: "abf01d6e198ac258044a47f49bb2d3e82f5ce5bc7e9f2020888d150a3e194a30"
+  # A fixed --random-seed makes aiperf replay the same requests on every run and every cluster.
   command: |
     set -euo pipefail
 
@@ -64,6 +69,8 @@ benchmark:
     --url "http://localhost:8000" \
     --model "Qwen/Qwen3-32B" \
     --endpoint-type chat \
+    --use-server-token-count \
+    --tokenizer /model \
     --streaming \
     --custom-dataset-type "weka_trace" \
     --input-file "/dataset" \
@@ -73,5 +80,7 @@ benchmark:
     --num-profile-runs 3 \
     --unsafe-override \
     --cache-bust first_turn_prefix \
+    --extra-inputs '{"chat_template_kwargs":{"enable_thinking":true}}' \
+    --random-seed 4185985723381335646 \
     --ui simple \
     --artifact-dir /logs/aiperf

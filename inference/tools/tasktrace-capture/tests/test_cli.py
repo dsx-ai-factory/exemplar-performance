@@ -9,6 +9,7 @@ Extracted from test_bench.py.
 """
 
 import json
+import os
 import shutil
 import subprocess
 
@@ -187,7 +188,7 @@ class TestAggregateSplits:
 class TestCLIDryRun:
     """Test the tasktrace-capture CLI --dry-run with various flags."""
 
-    def _run(self, *extra_args, expect_rc=0):
+    def _run(self, *extra_args, expect_rc=0, env=None):
         import shutil as _shutil
 
         cli = _shutil.which("tasktrace-capture") or "tasktrace-capture"
@@ -199,12 +200,17 @@ class TestCLIDryRun:
             "--dry-run",
             *extra_args,
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
         if expect_rc is not None:
             assert r.returncode == expect_rc, (
                 f"Expected rc={expect_rc}, got {r.returncode}\n" f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
             )
         return r
+
+    @staticmethod
+    def _env_without_inference_urls():
+        """This environment minus ANTHROPIC_BASE_URL, AGENT_API_BASE, and the like, which --runtime openshell checks."""
+        return {name: value for name, value in os.environ.items() if not name.endswith(("_BASE_URL", "_API_BASE"))}
 
     def test_default_hello_world(self):
         r = self._run()
@@ -238,6 +244,37 @@ class TestCLIDryRun:
     def test_agent_kwarg_shows_in_config(self):
         r = self._run("--agent-kwarg", "temperature=0.0")
         assert "temperature=0.0" in r.stdout
+
+    def test_openshell_runtime_shows_adapter(self):
+        r = self._run(
+            "--runtime", "openshell", "--openshell-gateway", "existing", env=self._env_without_inference_urls()
+        )
+        assert "OpenShellEnvironment (openshell_env.py)" in r.stdout
+        assert "Dry run" in r.stdout
+
+    def test_openshell_rejects_inference_url_the_sandbox_cannot_reach(self):
+        r = self._run(
+            "--runtime",
+            "openshell",
+            "--agent-env",
+            "ANTHROPIC_BASE_URL=http://localhost:4000",
+            expect_rc=2,
+            env=self._env_without_inference_urls(),
+        )
+        assert "--runtime openshell: ANTHROPIC_BASE_URL" in r.stderr
+        assert "loopback" in r.stderr
+
+    def test_openshell_rejects_docker_only_live_cpu_profile(self):
+        r = self._run("--runtime", "openshell", "--profile-live-cpu", expect_rc=2)
+        assert "--profile-live-cpu currently supports --runtime docker only" in r.stderr
+
+    def test_openshell_gateway_mode_requires_openshell_runtime(self):
+        r = self._run("--runtime", "docker", "--openshell-gateway", "existing", expect_rc=2)
+        assert "--openshell-gateway existing requires --runtime openshell" in r.stderr
+
+    def test_openshell_rejects_parallel_docker_flag(self):
+        r = self._run("--runtime", "openshell", "--allow-parallel-docker", expect_rc=2)
+        assert "--allow-parallel-docker requires --runtime docker" in r.stderr
 
     def test_suite_mode(self):
         r = self._run("--task", "terminal-bench/qemu-startup,sqlite-with-gcov", "--concurrency", "1,2")
@@ -789,6 +826,18 @@ class TestClaudeCodeValidation:
             expect_rc=None,
         )
         assert "ANTHROPIC_API_KEY" not in r.stderr
+
+    def test_bare_api_key_set_in_the_environment_counts(self, monkeypatch):
+        """A bare --agent-env ANTHROPIC_API_KEY counts when the variable is set."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        r = self._run(
+            "--agent-env",
+            "ANTHROPIC_BASE_URL=https://api.example.com",
+            "--agent-env",
+            "ANTHROPIC_API_KEY",
+            expect_rc=None,
+        )
+        assert "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN" not in r.stderr
 
     def test_both_present_passes_validation(self):
         """claude-code with both env vars should pass argument validation."""

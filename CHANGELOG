@@ -1,3 +1,46 @@
+## [v27.01.00] - 2026-12-29
+
+### Added
+
+- Vera Rubin (VR NVL72) support: pretrain recipes on NeMo 26.10.01 for GPT-OSS 120B, DeepSeek V3 671B, Nemotron 3 Super 120B, Nemotron 3 Ultra 550B (FP8 MX), and Nemotron 3.5 Lightning 30B, plus VR support for the `preflight` and `llmb-collector` microbenchmarks.
+- AgentX Slurm inference recipes: GLM-5.3 NVFP4 on VR (TensorRT-LLM), GLM-5.3 Flash NVFP4 on GB300 (SGLang), and DeepSeek-V4.1-Flash MXFP4 on GB300 and VR (vLLM + Dynamo).
+- Nemotron 3 Ultra 550B FP8 pretrain on B200 (256 and 512 GPUs) and Nemotron 3 Super 120B FP8 pretrain on B300.
+- Kubernetes (nvcre) support for GB300 MLPerf recipes: Llama 3.1 8B, GPT-OSS 20B, and Llama 2 70B LoRA (with an in-cluster checkpoint conversion Job).
+- Kubernetes (nvcre) support for microbenchmarks (`preflight`, `cpu_overhead`, `nccl`, and `llmb_collector`).
+- Spectrum-X profile for the NCCL microbenchmark on Slurm (`LLMB_NCCL_NETWORK=spx`).
+- Real dataset support (`MLPERF_DATA=c4` and `MLPERF_DATA=gov_report`) for MLPerf recipes on Slurm.
+- Profiling support for Nemotron 3.5 Lightning FP8 on GB300 and GB200.
+
+### Changed
+
+- Updated most pretrain and MLPerf recipes on GB300, GB200, B300, and B200 to NeMo 26.10.01 (Llama 3.1 Megatron-Bridge remains on NeMo 26.08.01, and H100 recipes remain on NeMo 26.06.01).
+- Updated most recipes to Nsight Systems `2026.6.1.251`.
+- Replaced `microbenchmarks/system_info` with `microbenchmarks/preflight` (host and container readiness checks) and `microbenchmarks/llmb_collector` (system inventory report, updated to v0.6.0).
+- Reorganized Kubernetes inference from `inference/k8s_recipes/` into `inference/tools/llmb-k8s/` (toolkit) and `inference/kubernetes/` (recipe cases).
+- Upgraded Slurm serving recipes to SRT-Slurm 2.66.2 and standardized benchmarking on AIPerf (`common/aiperf.sh`); TaskTrace GPU recipes now run on SRT-Slurm 2.0 with AIPerf.
+- NCCL microbenchmark runs now store artifacts in per-job experiment directories.
+- Reduced H100 scales: Llama 3.1 70B pretrain to 64–256 GPUs, and DeepSeek V3 to the FP8 proxy at 8–256 GPUs.
+- Updated repository URLs to `https://github.com/dsx-ai-factory/exemplar-performance.git`.
+- `llmb-run` now writes versioned v2 `llmb-config` metadata; installations from earlier releases cannot read runs launched with this version.
+- `llmb-install` now stages uv-managed Python 3.12 for Slurm compute architectures and verifies NVCRE readiness during Kubernetes installs.
+
+### Fixed
+
+- Nemotron 3 Super RL could stall indefinitely mid-run when a race in NeMo-RL's async trajectory collector over-filled the replay buffer. The recipe now patches the collector at launch.
+
+### Removed
+
+- H100 support from Llama 3.1 405B pretrain, Llama 3 LoRA finetune, Qwen3, Nemotron 3.5 Lightning, and GPT-OSS 120B.
+- H100 Exemplar test suite; use the `v26.10.xx` release series for H100 Exemplar.
+- Qwen3 30B pretrain recipe (Qwen3 is now 235B only).
+- Llama 3 LoRA 70B finetune recipe (last available in `v26.10.00`).
+- GPT-OSS 120B pretrain on GB300, GB200, B300, and B200 (now supported on VR only), and NVFP4 from GPT-OSS 20B MLPerf.
+- Kubernetes listing for GB200 workloads in the README (not validated on GB200).
+
+### End of Support
+
+- LLMB `v26.08.x` and earlier are no longer supported as of `v27.01.00`. These release lines will not receive further updates, fixes, or support.
+
 ## [v26.10.02] - 2026-11-04
 
 ### Fixed
@@ -11,6 +54,17 @@
 ### Fixed
 
 - TaskTrace captures failed on their first model call (`ModuleNotFoundError: No module named 'mcp'`), scoring 0 and writing no trajectory. The Slurm and Kubernetes capture recipes now pin the agent's dependencies to 2026-10-12 (litellm 1.105.0), fixing captures.
+
+## [v26.08.02] - 2026-10-22
+
+### Changed
+
+- Relicensed the repository from MIT to Apache-2.0.
+
+### Fixed
+
+- Pin `leptonai==0.27.3` in every recipe that installs NeMo-Run. leptonai 0.47 removed `leptonai.api.v1`, which all pinned NeMo-Run revisions import, so fresh installs failed before job submission.
+- `llmb-install` no longer regenerates tokenizer metadata for repos that already ship `tokenizer_config.json` (e.g. Qwen3). The rewrite into the Hugging Face cache failed with `Permission denied` on huggingface-hub 1.32 and later, which stores Xet-backed blobs read-only.
 
 ## [v26.10.00] - 2026-10-21
 
@@ -96,6 +150,14 @@
 ### End of Support
 
 - LLMB `v26.05.x` and earlier are no longer supported as of `v26.08.00`. These release lines will not receive further updates, fixes, or support.
+
+## [v26.06.01] - 2026-07-29
+
+### Fixed
+
+- Removed non-existent Nemotron 3 120B NVFP4 GB300 configuration from Exemplar.
+- Enabled MLA up-projection recomputation for DeepSeek V4 GB200 FP8 proxy runs to resolve OOM issue.
+- Nemotron 3 launch configuration now preserves externally supplied overrides.
 
 ## [v26.06.00] - 2026-06-29
 
@@ -225,6 +287,18 @@ for more details.
 - DeepSeek V3 on EFA clusters may encounter connectivity issues.
 
 ## [v25.12.02] - 2026-02-11
+
+### Fixed
+
+- Pin `uv` to `<=0.9.28` in `install.sh` to avoid strict parsing failures when installing pinned `nemo_run` commits with `uv 0.9.29+`.
+
+## [v25.10.02] - 2026-02-11
+
+### Fixed
+
+- Pin `uv` to `<=0.9.28` in `install.sh` to avoid strict parsing failures when installing pinned `nemo_run` commits with `uv 0.9.29+`.
+
+## [v25.08.02] - 2026-02-11
 
 ### Fixed
 

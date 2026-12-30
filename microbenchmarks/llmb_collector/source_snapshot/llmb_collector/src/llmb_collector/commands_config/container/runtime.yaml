@@ -16,6 +16,7 @@
 commands:
   container_python3_version:
     description: Python runtime version inside the container.
+    parser: version
     argv:
       - python3
       - --version

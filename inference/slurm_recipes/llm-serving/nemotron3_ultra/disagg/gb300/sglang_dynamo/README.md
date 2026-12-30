@@ -1,13 +1,13 @@
 # Nemotron 3 Ultra NVFP4 SGLang Dynamo on GB300
 
-This workload keeps recipes and provisioned artifacts in LLMB and uses a pinned
-SRT-Slurm release only for multi-node orchestration.
+This workload keeps recipes and provisioned artifacts in LLMB and uses a pinned SRT-Slurm release only for multi-node orchestration.
 
 ## Installed layout
 
 ```text
 $LLMB_INSTALL/
 ├── images/
+│   ├── aiperf-0.12.0.sqsh
 │   └── sglang-runtime-1.4.0-inkling-dev.1.sqsh
 └── workloads/inference_nemotron3_ultra_sglang_dynamo/
     ├── nemotron3-ultra-nvfp4/
@@ -16,10 +16,13 @@ $LLMB_INSTALL/
     └── experiments/
 ```
 
-The installer downloads `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4` at
-revision `183968f87ae4cedce3039313cac1fd43d112c578`, imports
-`nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1`, and checks out
-SRT-Slurm release `v1.0.38` (commit `c180328b98c3793ca84a1e24a030f90545eb7d5d`).
+The installer downloads `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4` at revision `183968f87ae4cedce3039313cac1fd43d112c578`, imports `nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.4.0-inkling-dev.1`, and checks out the SRT-Slurm revision pinned in the workload metadata.
+
+## FlashInfer 0.6.15
+
+The image ships FlashInfer 0.6.14, whose FP4 MoE GEMM can hang a prefill worker ([flashinfer#3971](https://github.com/flashinfer-ai/flashinfer/issues/3971)). Each config's `setup_script` installs 0.6.15 in every worker container before the server starts. At install time, `setup_srtslurm.sh` copies `install_flashinfer.sh` into SRT-Slurm's `configs/` and downloads its three hash-pinned wheels into `configs/llmb-nemotron3-ultra-flashinfer/`, so workers install them without network access. Rerun the workload's setup after updating.
+
+The two large wheels come from GitHub releases. If the install host downloads them slowly, download the three URLs listed in `setup_srtslurm.sh` on a faster machine, copy them into `configs/llmb-nemotron3-ultra-flashinfer/`, and rerun the setup; it keeps every wheel whose sha256 matches and fetches the rest.
 
 ## Submit
 
@@ -34,21 +37,17 @@ cd "$LLMB_INSTALL"
   --scale 8
 ```
 
-To select another recipe, set its path relative to the workload directory in
-LLMB's installed repository copy and use its GPU count as `--scale`:
+To select another recipe, set its path relative to the workload directory in LLMB's installed repository copy and use its GPU count as `--scale`:
 
 ```bash
 export RUN_CONF_NEMOTRON3_ULTRA_SGLANG_RECIPE=recipes/gb300/8k_64k/nemotron3-ultra-gb300-nvfp4-8k64k-1p3d.yaml
 ```
 
-Use `./llmb-run jobs` and `./llmb-run jobs log <job-id>` to monitor the
-orchestration job. Benchmark results remain in SRT-Slurm's native
-`logs/benchmark.out` and `logs/benchmark-rollup.csv` artifacts.
+Use `./llmb-run jobs` and `./llmb-run jobs log <job-id>` to monitor the orchestration job. aiperf writes each concurrency's results to `logs/aiperf/concurrency_<N>/`; `logs/benchmark.out` is its console output.
 
 ## Recipe coverage
 
-Each recipe sweeps concurrency 1, 4, 8, 16, and 32. Workers are TP4/EP4, one
-GB300 node per worker.
+Each recipe sweeps concurrency 1, 4, 8, 16, and 32. Workers are TP4/EP4, one GB300 node per worker.
 
 | ISL/OSL | Recipe under `recipes/gb300/`                          | Prefill × Decode | `--scale` |
 | ------- | ------------------------------------------------------ | ---------------- | --------- |

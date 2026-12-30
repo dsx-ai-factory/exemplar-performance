@@ -12,10 +12,17 @@ container: {}
 run:
   launcher_type: configured_sbatch
   launch_script: launch.sh
+  execution_targets: [slurm, kubernetes]  # launch.sh submits itself as a WorkloadRun on kubernetes (nvcre)
 
   # llmb-run currently models supported systems through GPU configurations even
   # though this workload only needs one allocated host.
   gpu_configs:
+    vr:
+      model_configs:
+        - model_size: system
+          dtypes: [bf16]
+          scales: [1]
+          exact_scales: true
     gb300:
       model_configs:
         - model_size: system

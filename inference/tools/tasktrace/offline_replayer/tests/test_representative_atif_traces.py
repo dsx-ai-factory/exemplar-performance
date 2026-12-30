@@ -63,22 +63,75 @@ def test_deepswe_mini_swe_fixture_replays_outcomes_and_combined_output(
     assert (output_dir / "action-0003.output.txt").read_text() == "source-failure\n"
 
 
-def test_swebenchpro_codex_fixture_is_rejected_before_execution(tmp_path: Path) -> None:
-    with pytest.raises(ReplayError, match="not supported in release 26.10"):
-        replay_trajectory(_trajectory("swebenchpro-codex__fixture"), cwd=tmp_path)
-    assert list(tmp_path.iterdir()) == []
+def test_swebenchpro_codex_fixture_replays_command_session_patch_and_metadata(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "action_outputs"
+    session_dir = tmp_path / "session_logs"
+    trajectory = _trajectory("swebenchpro-codex__fixture")
+
+    report = replay_trajectory(
+        trajectory,
+        cwd=tmp_path,
+        pacing="unpaced",
+        timeout_sec=2,
+        artifacts_dir=session_dir,
+        action_output_dir=output_dir,
+    )
+
+    assert trajectory.source_agent_original_format is None
+    assert (tmp_path / "bash-dialect.txt").read_text() == "bash-dialect\n"
+    assert (tmp_path / "patched.txt").read_text() == "representative patch\n"
+    assert (output_dir / "action-0001.stdout.txt").read_text() == "codex-stdout\n"
+    assert (output_dir / "action-0001.stderr.txt").read_text() == "codex-stderr\n"
+    assert (session_dir / "session-44.log").read_text() == ("session-start\nsession-end\n")
+    assert report["summary"]["actions_executed"] == 4
+    assert report["summary"]["metadata_actions_ignored"] == 1
+    assert report["summary"]["actions_failed"] == 1
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
 
 
-def test_terminalbench_codex_exec_fixture_is_rejected_before_execution(tmp_path: Path) -> None:
-    with pytest.raises(ReplayError, match="not supported in release 26.10"):
-        replay_trajectory(_trajectory("terminalbench-codex-exec__fixture"), cwd=tmp_path)
-    assert list(tmp_path.iterdir()) == []
+def test_terminalbench_codex_exec_fixture_replays_nested_state(tmp_path: Path) -> None:
+    report = replay_trajectory(
+        _trajectory("terminalbench-codex-exec__fixture"),
+        cwd=tmp_path,
+        pacing="unpaced",
+        timeout_sec=2,
+    )
+
+    assert (tmp_path / "state.txt").read_text() == "ready\n"
+    assert report["summary"]["actions_executed"] == 3
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
+    assert report["summary"]["source_outcome_comparison_unavailable_count"] == 3
+    assert report["summary"]["source_outcome_comparison_unavailable_action_indexes"] == [
+        1,
+        2,
+        3,
+    ]
+    assert all(
+        action["code_mode"] is True
+        and action["source_status"] == "unknown"
+        and action["outcome_matches_source"] is None
+        for action in report["actions"]
+    )
 
 
-def test_swebenchpro_malformed_call_fixture_is_rejected_before_execution(tmp_path: Path) -> None:
-    with pytest.raises(ReplayError, match="not supported in release 26.10"):
-        replay_trajectory(_trajectory("swebenchpro-malformed-call__fixture"), cwd=tmp_path)
-    assert list(tmp_path.iterdir()) == []
+def test_swebenchpro_malformed_call_fixture_preserves_failure_without_execution(
+    tmp_path: Path,
+) -> None:
+    report = replay_trajectory(
+        _trajectory("swebenchpro-malformed-call__fixture"),
+        cwd=tmp_path,
+        pacing="unpaced",
+    )
+
+    assert not (tmp_path / "malformed.txt").exists()
+    assert (tmp_path / "valid.txt").read_text() == "continued"
+    assert report["actions"][0]["command"] is None
+    assert report["actions"][0]["command_executed"] is False
+    assert report["actions"][0]["source_argument_parse_failed"] is True
+    assert report["summary"]["actions_source_argument_parse_failed"] == 1
+    assert report["summary"]["source_outcome_mismatch_count"] == 0
 
 
 def test_generic_bare_bash_fixture_remains_rejected(tmp_path: Path) -> None:

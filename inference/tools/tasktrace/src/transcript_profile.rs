@@ -93,6 +93,7 @@ struct TranscriptProfileConfig {
     workdir: String,
     memory_profile: bool,
     memory_sample_interval_sec: f64,
+    agentscry: Option<crate::process_accounting::AgentScryConfig>,
     memory_limit_bytes: Option<u64>,
     memory_swap_total_limit_bytes: Option<u64>,
     hardware_perf_binary: String,
@@ -119,6 +120,7 @@ struct TranscriptProfileConfig {
     profile_sets: Vec<String>,
     coordinated_baseline: bool,
     attach_timeout: Duration,
+    pause_on_launch: Option<String>,
 }
 
 #[derive(Default)]
@@ -143,6 +145,7 @@ struct ParsedArguments {
     workdir: String,
     memory_profile: bool,
     memory_sample_interval_sec: f64,
+    agentscry: crate::process_accounting::AgentScryArguments,
     memory_limit_bytes: Option<i64>,
     memory_swap_total_limit_bytes: Option<i64>,
     hardware_perf_binary: String,
@@ -170,6 +173,7 @@ struct ParsedArguments {
     profile_sets: Vec<String>,
     coordinated_baseline: bool,
     scheduler_attach_timeout_sec: f64,
+    pause_on_launch: Option<String>,
 }
 
 impl ParsedArguments {
@@ -352,10 +356,14 @@ fn parse_arguments(
             "--network-policy-external-network" => parsed.network_external = take()?,
             "--docker" => parsed.docker = take()?,
             "--enroot" => parsed.enroot = take()?,
+            "--agentscry-dir" => parsed.agentscry.dir = Some(take()?),
+            "--agentscry-image" => parsed.agentscry.image = Some(take()?),
+            "--agentscry-python" => parsed.agentscry.python = Some(take()?),
             "--allow-unsupported" => {
                 flag(attached)?;
                 parsed.allow_unsupported = true;
             }
+            "--pause-on-launch" => parsed.pause_on_launch = Some(take()?),
             "--profile-set" => parsed.profile_sets.push(take()?),
             "--coordinated-baseline" => {
                 flag(attached)?;
@@ -447,6 +455,11 @@ fn validate_arguments(
             "invalid choice for --runtime: {:?} (choose from 'docker', 'enroot')",
             parsed.runtime
         )));
+    }
+    if parsed.pause_on_launch.is_some() && parsed.runtime != "docker" {
+        return Err(TranscriptProfileError::new(
+            "--pause-on-launch requires --runtime docker",
+        ));
     }
     let timeout_sec = positive_finite(parsed.timeout_sec, "--timeout-sec")?;
     let allocated_cpus = parsed
@@ -653,6 +666,15 @@ fn validate_arguments(
     )
     .map_err(|error| TranscriptProfileError::new(error.to_string()))?;
     let network_policy = resolved_policy.unwrap_or_default();
+    let agentscry = parsed
+        .agentscry
+        .finish()
+        .map_err(TranscriptProfileError::new)?;
+    if agentscry.is_some() && parsed.runtime != "docker" {
+        return Err(TranscriptProfileError::new(
+            "--agentscry-dir requires --runtime docker",
+        ));
+    }
     if parsed.runtime == "enroot" {
         if parsed.network.is_some()
             || network_policy.effective_mode() != crate::network_policy::NetworkMode::Public
@@ -728,6 +750,7 @@ fn validate_arguments(
         workdir: parsed.workdir,
         memory_profile: parsed.memory_profile,
         memory_sample_interval_sec: parsed.memory_sample_interval_sec,
+        agentscry,
         memory_limit_bytes,
         memory_swap_total_limit_bytes,
         hardware_perf_binary: parsed.hardware_perf_binary,
@@ -763,6 +786,7 @@ fn validate_arguments(
         profile_sets: parsed.profile_sets,
         coordinated_baseline: parsed.coordinated_baseline,
         attach_timeout: Duration::from_secs_f64(attach_timeout),
+        pause_on_launch: parsed.pause_on_launch,
     })
 }
 
@@ -1436,6 +1460,7 @@ fn prepare_profile(
     profile.memory_swap_total_limit_bytes = config.memory_swap_total_limit_bytes;
     profile.memory_profile = config.memory_profile;
     profile.memory_sample_interval_sec = config.memory_sample_interval_sec;
+    profile.agentscry = config.agentscry.clone();
     profile.hardware_perf_binary = config.hardware_perf_binary.clone();
     profile.hardware_perf_events = config.hardware_perf_events.clone();
     profile.hardware_perf_attach_timeout = config.hardware_perf_attach_timeout;
@@ -1461,6 +1486,7 @@ fn prepare_profile(
     profile.docker = config.docker.clone();
     profile.enroot = config.enroot.clone();
     profile.attach_timeout = config.attach_timeout;
+    profile.pause_on_launch = config.pause_on_launch.clone();
     if config.coordinated_baseline {
         profile.set_coordinated_baseline();
     } else if config.profile_sets.is_empty() {
@@ -1598,6 +1624,8 @@ fn help(program: &str) {
     println!("Supported network policies: public, no-network, and exact-host allowlist.");
     println!("Native scheduler tracing supports BCC (default) and perf backends.");
     println!("Native Enroot requires --runtime enroot --strace-mode none and is wall-time-only.");
+    println!("--pause-on-launch LABEL (Docker) labels the container tasktrace.pause-on-launch=LABEL and pauses it before measurement starts; measurement starts after docker unpause.");
+    println!("--agentscry-dir DIR --agentscry-image IMAGE [--agentscry-python PATH] (Docker only) records every replay process's exit accounting with a privileged AgentScry sidecar and assigns each process to the action that started it.");
 }
 
 fn cli_error(program: &str, message: impl fmt::Display) -> i32 {
@@ -1729,6 +1757,7 @@ mod tests {
             shell: "/bin/bash".to_owned(),
             workdir: "/workspace".to_owned(),
             memory_profile: false,
+            agentscry: None,
             memory_sample_interval_sec: 0.1,
             memory_limit_bytes: None,
             memory_swap_total_limit_bytes: None,
@@ -1759,6 +1788,7 @@ mod tests {
             profile_sets: vec!["cpu-average".to_owned()],
             coordinated_baseline: false,
             attach_timeout: Duration::from_secs(20),
+            pause_on_launch: None,
         }
     }
 

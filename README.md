@@ -61,7 +61,7 @@ Depending on your cluster's job scheduler, make sure the following requirements 
 - **Kubernetes Clusters (nvcre)**
 
   - `kubectl` on PATH with a valid kubeconfig
-  - `nvcrectl` on PATH
+  - [NVIDIA Cluster Readiness Engine (NVCRE)](https://github.com/NVIDIA/cluster-readiness-engine) operator on the cluster and `nvcrectl` on the launch host (`llmb-install` downloads it if missing)
   - A gang scheduler for multi-node jobs — [KAI Scheduler](https://github.com/kai-scheduler/KAI-Scheduler) is the default and must be installed on the cluster (see [Install the KAI Scheduler](#install-the-kai-scheduler))
   - A Hugging Face token — pods download gated model files at runtime
 
@@ -82,8 +82,9 @@ Allocate more storage if you enable profiling, keep many profiled runs, or insta
    cd exemplar-performance
    ```
 
-2. Set up Hugging Face access (required):
-   Most recipes fetch model metadata, such as tokenizers and configs, from the Hugging Face Hub during installation. Unauthenticated access is heavily rate-limited and commonly causes installation failures.
+   Before installing, choose a tag from [published releases](https://github.com/dsx-ai-factory/exemplar-performance/releases) and check it out with `git checkout <tag>` so you can reproduce the benchmark from the same revision.
+
+2. Set up Hugging Face access (required): Most recipes fetch model metadata, such as tokenizers and configs, from the Hugging Face Hub during installation. Unauthenticated access is heavily rate-limited and commonly causes installation failures.
 
    - Create a Hugging Face account if you do not have one.
    - Create an access token in [Hugging Face settings](https://huggingface.co/settings/tokens).
@@ -110,8 +111,7 @@ Allocate more storage if you enable profiling, keep many profiled runs, or insta
 
    **environ.d**
 
-   Set cluster-specific environment variables needed inside containers in `/etc/enroot/environ.d/*.env`.
-   A common issue is a missing `NCCL_IB_HCA`, which can cause multi-node NCCL jobs to fail or pick the wrong HCAs.
+   Set cluster-specific environment variables needed inside containers in `/etc/enroot/environ.d/*.env`. A common issue is a missing `NCCL_IB_HCA`, which can cause multi-node NCCL jobs to fail or pick the wrong HCAs.
 
    **Home mounts**
 
@@ -129,7 +129,7 @@ Allocate more storage if you enable profiling, keep many profiled runs, or insta
    ./install.sh
    ```
 
-   To reuse container images across multiple installs on the same system, pass a writable shared image folder (in case of Slurm):
+   To reuse container images across multiple installs on the same system, pass a writable shared image folder (for Slurm clusters):
 
    ```bash
    ./install.sh -i /shared/llmb-images
@@ -148,18 +148,18 @@ Allocate more storage if you enable profiling, keep many profiled runs, or insta
 
 5. Validate your cluster configuration:
 
-   Before running your first benchmark, we recommend running the system info recipe to collect basic system information and check for common cluster configuration issues (applicable for Slurm clusters only):
+   Before running your first benchmark, we recommend running the preflight recipe to check for common node and cluster configuration issues. On Kubernetes it runs the host checks inside a WorkloadRun pod (see the [preflight recipe](microbenchmarks/preflight/README.md)):
 
    ```bash
    cd $LLMB_INSTALL
-   llmb-run submit -w microbenchmark_system_info --scale <num_gpus_per_node>
+   llmb-run submit -w microbenchmark_preflight --scale <num_gpus_per_node>
    ```
 
-   This recipe collects host and container diagnostics, including `lscpu`, NUMA information, `enroot.conf`, `environ.d`, and a basic container startup check.
+   This recipe validates host and container readiness, including CPU power/idle states, GPU/NVLink health, InfiniBand/IBGDA readiness, Slurm/Enroot configuration (`enroot.conf`, `environ.d`), and in-container GPU, PyTorch hook, and IMEX checks.
 
 6. Try the system collector (recommended):
 
-   The collector is opt-in for this initial release. If you installed the `microbenchmark_llmb_collector` workload, run it during initial testing to capture a system report:
+   The collector is opt-in. If you installed the `microbenchmark_llmb_collector` workload, run it during initial testing to capture a system report:
 
    ```bash
    cd "$LLMB_INSTALL"
@@ -180,7 +180,7 @@ Allocate more storage if you enable profiling, keep many profiled runs, or insta
 
    To run one workload/model-size target, use `-w <workload> -s <model-size>`. For target lists, omit `-s` and pass comma-separated `-w` entries: `pretrain_llama3.1_70b,pretrain_deepseek-v3` selects one Llama 3.1 model size plus DeepSeek V3, while `pretrain_llama3.1,pretrain_deepseek-v3` includes all installed Llama 3.1 model sizes plus DeepSeek V3.
 
-8. (Optional) (For Slurm clusters only) Package results for sharing:
+8. (Optional) Package results for sharing:
 
    When you're ready to share results — for example, as part of [Exemplar Cloud certification](Exemplar_training_validation.md) — bundle all experiment data into a single archive:
 
@@ -188,11 +188,11 @@ Allocate more storage if you enable profiling, keep many profiled runs, or insta
    llmb-run archive
    ```
 
-   See the [llmb-run README](cli/llmb-run/README.md#archive-command) for details and options.
+   On Kubernetes, run `llmb-run jobs` after completion to download pod logs before creating the archive. See the [llmb-run README](cli/llmb-run/README.md#archive-command) for details and options.
 
 ### Kubernetes (nvcre) Installation
 
-Before running `./install.sh`, make sure `kubectl` and `nvcrectl` are on your `PATH`, your kubeconfig points at the target cluster, KAI Scheduler is installed on the cluster, and you have a Hugging Face token (see [Cluster-Specific Prerequisites](#cluster-specific-prerequisites)).
+Before running `./install.sh`, make sure `kubectl` is on your `PATH`, your kubeconfig points at the target cluster, KAI Scheduler is installed on the cluster, and you have a Hugging Face token (see [Cluster-Specific Prerequisites](#cluster-specific-prerequisites)).
 
 #### Install the KAI Scheduler
 
@@ -221,14 +221,17 @@ Wait for the scheduler pods to become `Running` before continuing. If your clust
 
 Choose **Kubernetes** as the execution target when the installer asks. It prompts for:
 
-| Prompt                     | What to enter                                                                                                             |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Namespace                  | Namespace that WorkloadRuns are submitted into (default: `default`).                                                      |
-| Kubeconfig path            | Leave blank to use `$KUBECONFIG` or `~/.kube/config`.                                                                     |
-| Image pull secret name(s)  | Comma-separated secrets used to pull the container image. Leave blank if none.                                            |
-| NGC API key                | Asked only if you named pull secrets. The installer uses it to create the secrets in the namespace and does not store it. |
-| PVC name                   | Optional PersistentVolumeClaim used to sync job code and configs and to keep profiling output. Leave blank if none.       |
-| Run `nvcrectl setup init`? | Answer **No** if the nvcre operator is already installed. Answer **Yes** to install or upgrade it.                        |
+| Prompt                    | What to enter                                                                                                             |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Namespace                 | Namespace that WorkloadRuns are submitted into (default: `default`).                                                      |
+| Kubeconfig path           | Leave blank to use `$KUBECONFIG` or `~/.kube/config`.                                                                     |
+| Image pull secret name(s) | Comma-separated secrets used to pull the container image. Leave blank if none.                                            |
+| NGC API key               | Asked only if you named pull secrets. The installer uses it to create the secrets in the namespace and does not store it. |
+| PVC name                  | Optional PersistentVolumeClaim used to sync job code and configs and to keep profiling output. Leave blank if none.       |
+
+The installer uses `nvcrectl` from your `PATH` or installs a verified copy in the LLMB install directory. It checks for the `WorkloadRun` CRD and a ready NVCRE controller. If either check fails because a resource is missing, the controller is unready, or access is denied, you can abort (the default), continue anyway, or run `nvcrectl setup init` (requires administrator privileges and Helm). Continuing does not configure NVCRE; ask your cluster administrator to configure it before launching workloads. Missing `kubectl` or an unreachable cluster still blocks installation.
+
+For headless installs, set `kubernetes.run_nvcrectl_init: true` in the playfile to authorize setup, or `kubernetes.allow_unready_nvcre: true` to continue despite a readiness problem. If both are set, setup runs first.
 
 Settings are saved in `cluster_config.yaml` under `kubernetes:`. Workloads that support Kubernetes are marked in the [Available Benchmarks](#available-benchmarks) tables.
 
@@ -237,7 +240,7 @@ Settings are saved in `cluster_config.yaml` under `kubernetes:`. Workloads that 
 Submit as usual from `$LLMB_INSTALL`:
 
 ```bash
-llmb-run submit -w pretrain_qwen3 -s 30b_a3b --dtype bf16 --scale 8
+llmb-run submit -w pretrain_nemotron3.5 -s 30b --dtype bf16 --scale 8
 ```
 
 List jobs, with status, elapsed time, and results (`s/iter`, `TFLOPS/GPU`):
@@ -315,144 +318,148 @@ The following tables list the available benchmarks and their configurations.
 
 **Note:** The "Scale (# of GPUs)" column indicates the minimum supported scale and the maximum scale tested for each workload. The recipes may function at larger scales unless otherwise noted in the workload-specific README, although they have not been explicitly validated beyond the listed maximum.
 
+**Note:** The "Additional Approval Required" column indicates whether you must request access to a gated Hugging Face repository before running the workload. Most recipes require an `HF_TOKEN` regardless; see [Model Access Requirements](#model-access-requirements) for the per-recipe breakdown.
+
+### VR Workloads
+
+"VR" in these docs refers to VR NVL72, the only VR system these recipes have been validated on.
+
+|   Type    |    Framework    |                                                     Model                                                      | Container Version | Model Size | Scale (# of GPUs) |    Precision     | Additional Approval Required | Checkpointing | Cluster Type |
+| :-------: | :-------------: | :------------------------------------------------------------------------------------------------------------: | :---------------: | :--------: | :---------------: | :--------------: | :--------------------------: | :-----------: | :----------: |
+| Pretrain  | Megatron-Bridge |                           [GPT OSS 120B](gpt-oss/pretrain/megatron_bridge/README.md)                           |     26.10.01      |    120B    |      64-576       |    FP8, BF16     |              No              |      No       |    Slurm     |
+| Pretrain  | Megatron-Bridge |                         [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md)                          |     26.10.01      |    671B    |      128-512      | NVFP4, FP8, BF16 |              No              |      No       |    Slurm     |
+| Pretrain  | Megatron-Bridge |                                [Nemotron 3 Super](nemotron3/pretrain/README.md)                                |     26.10.01      |    120B    |      64-512       |    FP8, BF16     |              No              |      No       |    Slurm     |
+| Pretrain  | Megatron-Bridge |                                [Nemotron 3 Ultra](nemotron3/pretrain/README.md)                                |     26.10.01      |    550B    |      256-512      |      FP8 MX      |              No              |      No       |    Slurm     |
+| Pretrain  | Megatron-Bridge |                                [Nemotron 3.5 Lightning](nemotron3.5/README.md)                                 |     26.10.01      |    30B     |       8-64        |    FP8, BF16     |              No              |      No       |    Slurm     |
+| Inference |     TRT-LLM     |             [GLM-5.3 (AgentX)](inference/slurm_recipes/agentx/glm53/disagg/vr200/trtllm/README.md)             |  sha256:25cb220b  |    744B    |       16-36       |      NVFP4       |              No              |      No       |    Slurm     |
+| Inference |   vLLM Dynamo   | [DeepSeek V4.1 Flash (AgentX, agg)](inference/slurm_recipes/agentx/dsv41flash/agg/vr200/vllm_dynamo/README.md) |  sha256:bcd04379  |    552B    |         8         |      MXFP4       |              No              |      No       |    Slurm     |
+
 ### GB300 Workloads
 
-|      Type      |    Framework    |                                                    Model                                                     |  Container Version  | Model Size | Scale (# of GPUs) |    Precision     | Model Access Required | Checkpointing |   Cluster Type    |
-| :------------: | :-------------: | :----------------------------------------------------------------------------------------------------------: | :-----------------: | :--------: | :---------------: | :--------------: | :-------------------: | :-----------: | :---------------: |
-|    Pretrain    | Megatron-Bridge |                          [GPT OSS 20B (MLPerf)](gpt-oss/pretrain/mlperf/README.md)                           |      26.08.01       |    20B     |       8-512       |    NVFP4, FP8    |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                          [GPT OSS 120B](gpt-oss/pretrain/megatron_bridge/README.md)                          |      26.08.01       |    120B    |      64-576       |    FP8, BF16     |          No           |      No       | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |                        [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md)                         |      26.08.01       |    671B    |      128-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                          [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)                           |      26.08.01       |    284B    |      128-512      |       FP8        |          Yes          |      No       | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |                           [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                           |      26.08.01       |    405B    |      256-512      |    NVFP4, FP8    |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                           [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                           |      26.08.01       |    70B     |      64-512       |    NVFP4, FP8    |          Yes          |      Yes      | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |                           [Llama 3.1 (MLPerf)](llama3.1/pretrain/mlperf/README.md)                           |      26.08.01       |     8B     |       8-72        |      NVFP4       |          Yes          |      Yes      | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |                                      [Qwen3](qwen3/pretrain/README.md)                                       |      26.08.01       |    235B    |      256-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                                      [Qwen3](qwen3/pretrain/README.md)                                       |      26.08.01       |    30B     |       8-64        |    FP8, BF16     |          Yes          |      No       | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |                               [Nemotron 3 Super](nemotron3/pretrain/README.md)                               |      26.08.01       |    120B    |      64-512       |    FP8, BF16     |          No           |      No       | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |                               [Nemotron 3 Ultra](nemotron3/pretrain/README.md)                               |      26.08.01       |    550B    |        256        |       FP8        |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                               [Nemotron 3.5 Lightning](nemotron3.5/README.md)                                |      26.08.01       |    30B     |       8-64        |    FP8, BF16     |          No           |      No       | Slurm, Kubernetes |
-|    Finetune    | Megatron-Bridge |                                     [Llama 3](llama3/finetune/README.md)                                     |      26.08.01       |    70B     |       8-16        |    FP8, BF16     |          Yes          |      No       |       Slurm       |
-|    Finetune    | Megatron-Bridge |                                     [Llama 2](llama2/finetune/README.md)                                     |      26.08.01       |    70B     |       4-512       |       FP8        |          Yes          |      No       |       Slurm       |
-|   Inference    | TRT-LLM Dynamo  |            [GLM-5](inference/slurm_recipes/llm-serving/glm5/disagg/gb300/trtllm_dynamo/README.md)            |     1.1.0-dev.3     |    744B    |       32-40       |      NVFP4       |          Yes          |      No       |       Slurm       |
-|   Inference    |  SGLang Dynamo  |            [GLM-5](inference/slurm_recipes/llm-serving/glm5/disagg/gb300/sglang_dynamo/README.md)            |        1.3.0        |    744B    |       40-72       |       FP8        |          Yes          |      No       |       Slurm       |
-|   Inference    |  SGLang Dynamo  | [Nemotron 3 Ultra](inference/slurm_recipes/llm-serving/nemotron3_ultra/disagg/gb300/sglang_dynamo/README.md) | 1.4.0-inkling-dev.1 |    550B    |       8-48        |      NVFP4       |          No           |      No       |       Slurm       |
-|   Inference    |  SGLang Dynamo  |                   [DeepSeek V4 Flash](inference/slurm_recipes/llm-serving/dsv4/README.md)                    |        1.5.1        |    304B    |         8         |      MXFP4       |          Yes          |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |                [Nemotron 3 Ultra SWE-bench replay](inference/slurm_recipes/agentic/README.md)                |       in-tree       |    550B    |         0         |      NVFP4       |          No           |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |               [Nemotron 3 Ultra SWE-bench capture](inference/slurm_recipes/agentic/README.md)                |       in-tree       |    550B    |         0         |      NVFP4       |          No           |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |                   [Nemotron 3 Ultra GPU replay](inference/slurm_recipes/agentic/README.md)                   |     vLLM 0.20.1     |    550B    |         4         |      NVFP4       |          No           |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |                  [Nemotron 3 Ultra GPU capture](inference/slurm_recipes/agentic/README.md)                   |     vLLM 0.20.1     |    550B    |         4         |      NVFP4       |          No           |      No       |       Slurm       |
-| Microbenchmark |     TRT-LLM     |                              [GPT-OSS](microbenchmarks/cpu_overhead/README.md)                               |      1.1.0rc5       |    120B    |        1-4        |      MXFP4       |          Yes          |      No       |       Slurm       |
+|      Type      |    Framework    |                                                        Model                                                         |  Container Version  | Model Size | Scale (# of GPUs) |    Precision     | Additional Approval Required | Checkpointing |   Cluster Type    |
+| :------------: | :-------------: | :------------------------------------------------------------------------------------------------------------------: | :-----------------: | :--------: | :---------------: | :--------------: | :--------------------------: | :-----------: | :---------------: |
+|    Pretrain    | Megatron-Bridge |                              [GPT OSS 20B (MLPerf)](gpt-oss/pretrain/mlperf/README.md)                               |      26.10.01       |    20B     |       8-512       |       FP8        |              No              |      No       | Slurm, Kubernetes |
+|    Pretrain    | Megatron-Bridge |                            [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md)                             |      26.10.01       |    671B    |      128-512      | NVFP4, FP8, BF16 |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |                              [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)                               |      26.10.01       |    284B    |      128-512      |       FP8        |              No              |      No       | Slurm, Kubernetes |
+|    Pretrain    | Megatron-Bridge |                               [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                               |      26.08.01       |    405B    |      256-512      |    NVFP4, FP8    |             Yes              |      Yes      |       Slurm       |
+|    Pretrain    | Megatron-Bridge |                               [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                               |      26.08.01       |    70B     |      64-512       |    NVFP4, FP8    |             Yes              |      Yes      | Slurm, Kubernetes |
+|    Pretrain    | Megatron-Bridge |                               [Llama 3.1 (MLPerf)](llama3.1/pretrain/mlperf/README.md)                               |      26.10.01       |     8B     |       8-72        |      NVFP4       |             Yes              |      Yes      | Slurm, Kubernetes |
+|    Pretrain    | Megatron-Bridge |                                          [Qwen3](qwen3/pretrain/README.md)                                           |      26.10.01       |    235B    |      256-512      | NVFP4, FP8, BF16 |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |                                   [Nemotron 3 Super](nemotron3/pretrain/README.md)                                   |      26.10.01       |    120B    |      64-512       |    FP8, BF16     |              No              |      No       | Slurm, Kubernetes |
+|    Pretrain    | Megatron-Bridge |                                   [Nemotron 3 Ultra](nemotron3/pretrain/README.md)                                   |      26.10.01       |    550B    |      256-512      |       FP8        |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |                                   [Nemotron 3.5 Lightning](nemotron3.5/README.md)                                    |      26.10.01       |    30B     |       8-64        |    FP8, BF16     |              No              |      No       | Slurm, Kubernetes |
+|    Finetune    | Megatron-Bridge |                                         [Llama 2](llama2/finetune/README.md)                                         |      26.10.01       |    70B     |       4-512       |       FP8        |             Yes              |      No       | Slurm, Kubernetes |
+|   Inference    | TRT-LLM Dynamo  |                [GLM-5](inference/slurm_recipes/llm-serving/glm5/disagg/gb300/trtllm_dynamo/README.md)                |     1.1.0-dev.3     |    744B    |       32-40       |      NVFP4       |              No              |      No       |       Slurm       |
+|   Inference    |  SGLang Dynamo  |                [GLM-5](inference/slurm_recipes/llm-serving/glm5/disagg/gb300/sglang_dynamo/README.md)                |        1.3.0        |    744B    |       40-72       |       FP8        |              No              |      No       |       Slurm       |
+|   Inference    |  SGLang Dynamo  |     [Nemotron 3 Ultra](inference/slurm_recipes/llm-serving/nemotron3_ultra/disagg/gb300/sglang_dynamo/README.md)     | 1.4.0-inkling-dev.1 |    550B    |       8-48        |      NVFP4       |              No              |      No       |       Slurm       |
+|   Inference    |  SGLang Dynamo  |                       [DeepSeek V4 Flash](inference/slurm_recipes/llm-serving/dsv4/README.md)                        |        1.5.1        |    304B    |         8         |      MXFP4       |             Yes              |      No       |       Slurm       |
+|   Inference    |     SGLang      |            [GLM-5.3 Flash (AgentX)](inference/slurm_recipes/agentx/glm53flash/agg/gb300/sglang/README.md)            |    v0.5.22-cu130    |    320B    |         4         |      NVFP4       |              No              |      No       |       Slurm       |
+|   Inference    |   vLLM Dynamo   |    [DeepSeek V4.1 Flash (AgentX, agg)](inference/slurm_recipes/agentx/dsv41flash/agg/gb300/vllm_dynamo/README.md)    |    cu134-nightly    |    552B    |         4         |      MXFP4       |              No              |      No       |       Slurm       |
+|   Inference    |   vLLM Dynamo   | [DeepSeek V4.1 Flash (AgentX, disagg)](inference/slurm_recipes/agentx/dsv41flash/disagg/gb300/vllm_dynamo/README.md) |    cu134-nightly    |    552B    |        32         |      MXFP4       |              No              |      No       |       Slurm       |
+|   Inference    |    TaskTrace    |                    [Nemotron 3 Ultra SWE-bench replay](inference/slurm_recipes/agentic/README.md)                    |       in-tree       |    550B    |         0         |      NVFP4       |              No              |      No       |       Slurm       |
+|   Inference    |    TaskTrace    |                   [Nemotron 3 Ultra SWE-bench capture](inference/slurm_recipes/agentic/README.md)                    |       in-tree       |    550B    |         0         |      NVFP4       |              No              |      No       |       Slurm       |
+|   Inference    |    TaskTrace    |                       [Nemotron 3 Ultra GPU replay](inference/slurm_recipes/agentic/README.md)                       |     vLLM 0.20.1     |    550B    |         4         |      NVFP4       |              No              |      No       |       Slurm       |
+|   Inference    |    TaskTrace    |                      [Nemotron 3 Ultra GPU capture](inference/slurm_recipes/agentic/README.md)                       |     vLLM 0.20.1     |    550B    |         4         |      NVFP4       |              No              |      No       |       Slurm       |
+| Microbenchmark |     TRT-LLM     |                                  [GPT-OSS](microbenchmarks/cpu_overhead/README.md)                                   |      1.1.0rc5       |    120B    |        1-4        |      MXFP4       |              No              |      No       | Slurm, Kubernetes |
 
 ### GB200 Workloads
 
-|      Type      |    Framework    |                                             Model                                             |    Container Version    | Model Size | Scale (# of GPUs) |    Precision     | Model Access Required | Checkpointing |   Cluster Type    |
-| :------------: | :-------------: | :-------------------------------------------------------------------------------------------: | :---------------------: | :--------: | :---------------: | :--------------: | :-------------------: | :-----------: | :---------------: |
-|    Pretrain    | Megatron-Bridge |                   [GPT OSS 20B (MLPerf)](gpt-oss/pretrain/mlperf/README.md)                   |        26.08.01         |    20B     |       8-512       |    NVFP4, FP8    |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                  [GPT OSS 120B](gpt-oss/pretrain/megatron_bridge/README.md)                   |        26.08.01         |    120B    |      64-512       |    FP8, BF16     |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                    |        26.08.01         |    405B    |      256-512      |    NVFP4, FP8    |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                    |        26.08.01         |    70B     |      64-512       |    NVFP4, FP8    |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                   [Llama 3.1 (MLPerf)](llama3.1/pretrain/mlperf/README.md)                    |        26.08.01         |     8B     |       8-72        |      NVFP4       |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                               [Qwen3](qwen3/pretrain/README.md)                               |        26.08.01         |    235B    |      256-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                               [Qwen3](qwen3/pretrain/README.md)                               |        26.08.01         |    30B     |       8-64        |    FP8, BF16     |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                 [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md)                 |        26.08.01         |    671B    |      128-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                   [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)                   |        26.08.01         |    284B    |      128-512      |       FP8        |          Yes          |      No       | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |                       [Nemotron 3 Super](nemotron3/pretrain/README.md)                        |        26.08.01         |    120B    |      64-512       |    FP8, BF16     |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                       [Nemotron 3 Ultra](nemotron3/pretrain/README.md)                        |        26.08.01         |    550B    |        256        |       FP8        |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |                        [Nemotron 3.5 Lightning](nemotron3.5/README.md)                        |        26.08.01         |    30B     |       8-64        |    FP8, BF16     |          No           |      No       | Slurm, Kubernetes |
-|    Finetune    | Megatron-Bridge |                             [Llama 3](llama3/finetune/README.md)                              |        26.08.01         |    70B     |       8-16        |    FP8, BF16     |          Yes          |      No       |       Slurm       |
-|    Finetune    | Megatron-Bridge |                             [Llama 2](llama2/finetune/README.md)                              |        26.08.01         |    70B     |       4-512       |       FP8        |          Yes          |      No       |       Slurm       |
-|   Inference    | TRT-LLM Dynamo  | [Kimi-K2.6](inference/slurm_recipes/llm-serving/kimi2.6/disagg/gb200/trtllm_dynamo/README.md) |       1.1.0-dev.2       |     1T     |       24-48       |      NVFP4       |          Yes          |      No       |       Slurm       |
-|   Inference    |  SGLang Dynamo  |            [DeepSeek V4 Flash](inference/slurm_recipes/llm-serving/dsv4/README.md)            |          1.5.1          |    304B    |         8         |      MXFP4       |          Yes          |      No       |       Slurm       |
-|   Inference    |     SGLang      |             [Qwen3 long context](inference/slurm_recipes/long-context/README.md)              |         v0.5.11         |    32B     |         4         |       BF16       |          Yes          |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |        [Nemotron 3 Ultra SWE-bench replay](inference/slurm_recipes/agentic/README.md)         |         in-tree         |    550B    |         0         |      NVFP4       |          No           |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |        [Nemotron 3 Ultra SWE-bench capture](inference/slurm_recipes/agentic/README.md)        |         in-tree         |    550B    |         0         |      NVFP4       |          No           |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |           [Nemotron 3 Ultra GPU replay](inference/slurm_recipes/agentic/README.md)            |       vLLM 0.20.1       |    550B    |         4         |      NVFP4       |          No           |      No       |       Slurm       |
-|   Inference    |    TaskTrace    |           [Nemotron 3 Ultra GPU capture](inference/slurm_recipes/agentic/README.md)           |       vLLM 0.20.1       |    550B    |         4         |      NVFP4       |          No           |      No       |       Slurm       |
-| Microbenchmark |     TRT-LLM     |                       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)                       |        1.1.0rc5         |    120B    |        1-4        |      MXFP4       |          Yes          |      No       |       Slurm       |
-|       RL       |     NeMo-RL     |                            [DeepSeek V3](deepseek_v3/rl/README.md)                            |          0.6.0          |    671B    |        256        |       BF16       |          Yes          |      No       |       Slurm       |
-|       RL       |     NeMo-RL     |                          [Nemotron 3 Super](nemotron3/rl/README.md)                           | v0.5.0.nemotron_3_super |    120B    |        72         |       BF16       |          Yes          |      No       |       Slurm       |
+|      Type      |    Framework    |                                             Model                                             |    Container Version    | Model Size | Scale (# of GPUs) |    Precision     | Additional Approval Required | Checkpointing | Cluster Type |
+| :------------: | :-------------: | :-------------------------------------------------------------------------------------------: | :---------------------: | :--------: | :---------------: | :--------------: | :--------------------------: | :-----------: | :----------: |
+|    Pretrain    | Megatron-Bridge |                   [GPT OSS 20B (MLPerf)](gpt-oss/pretrain/mlperf/README.md)                   |        26.10.01         |    20B     |       8-512       |       FP8        |              No              |      No       |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                    |        26.08.01         |    405B    |      256-512      |    NVFP4, FP8    |             Yes              |      Yes      |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)                    |        26.08.01         |    70B     |      64-512       |    NVFP4, FP8    |             Yes              |      Yes      |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                   [Llama 3.1 (MLPerf)](llama3.1/pretrain/mlperf/README.md)                    |        26.10.01         |     8B     |       8-72        |      NVFP4       |             Yes              |      Yes      |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                               [Qwen3](qwen3/pretrain/README.md)                               |        26.10.01         |    235B    |      256-512      | NVFP4, FP8, BF16 |              No              |      No       |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                 [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md)                 |        26.10.01         |    671B    |      128-512      | NVFP4, FP8, BF16 |              No              |      No       |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                   [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)                   |        26.10.01         |    284B    |      128-512      |       FP8        |              No              |      No       |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                       [Nemotron 3 Super](nemotron3/pretrain/README.md)                        |        26.10.01         |    120B    |      64-512       |    FP8, BF16     |              No              |      No       |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                       [Nemotron 3 Ultra](nemotron3/pretrain/README.md)                        |        26.10.01         |    550B    |      256-512      |       FP8        |              No              |      No       |    Slurm     |
+|    Pretrain    | Megatron-Bridge |                        [Nemotron 3.5 Lightning](nemotron3.5/README.md)                        |        26.10.01         |    30B     |       8-64        |    FP8, BF16     |              No              |      No       |    Slurm     |
+|    Finetune    | Megatron-Bridge |                             [Llama 2](llama2/finetune/README.md)                              |        26.10.01         |    70B     |       4-512       |       FP8        |             Yes              |      No       |    Slurm     |
+|   Inference    | TRT-LLM Dynamo  | [Kimi-K2.6](inference/slurm_recipes/llm-serving/kimi2.6/disagg/gb200/trtllm_dynamo/README.md) |       1.1.0-dev.2       |     1T     |       24-48       |      NVFP4       |              No              |      No       |    Slurm     |
+|   Inference    |  SGLang Dynamo  |            [DeepSeek V4 Flash](inference/slurm_recipes/llm-serving/dsv4/README.md)            |          1.5.1          |    304B    |         8         |      MXFP4       |             Yes              |      No       |    Slurm     |
+|   Inference    |     SGLang      |             [Qwen3 long context](inference/slurm_recipes/long-context/README.md)              |         v0.5.11         |    32B     |         4         |       BF16       |             Yes              |      No       |    Slurm     |
+|   Inference    |    TaskTrace    |        [Nemotron 3 Ultra SWE-bench replay](inference/slurm_recipes/agentic/README.md)         |         in-tree         |    550B    |         0         |      NVFP4       |              No              |      No       |    Slurm     |
+|   Inference    |    TaskTrace    |        [Nemotron 3 Ultra SWE-bench capture](inference/slurm_recipes/agentic/README.md)        |         in-tree         |    550B    |         0         |      NVFP4       |              No              |      No       |    Slurm     |
+|   Inference    |    TaskTrace    |           [Nemotron 3 Ultra GPU replay](inference/slurm_recipes/agentic/README.md)            |       vLLM 0.20.1       |    550B    |         4         |      NVFP4       |              No              |      No       |    Slurm     |
+|   Inference    |    TaskTrace    |           [Nemotron 3 Ultra GPU capture](inference/slurm_recipes/agentic/README.md)           |       vLLM 0.20.1       |    550B    |         4         |      NVFP4       |              No              |      No       |    Slurm     |
+| Microbenchmark |     TRT-LLM     |                       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)                       |        1.1.0rc5         |    120B    |        1-4        |      MXFP4       |              No              |      No       |    Slurm     |
+|       RL       |     NeMo-RL     |                            [DeepSeek V3](deepseek_v3/rl/README.md)                            |          0.6.0          |    671B    |        256        |       BF16       |              No              |      No       |    Slurm     |
+|       RL       |     NeMo-RL     |                          [Nemotron 3 Super](nemotron3/rl/README.md)                           | v0.5.0.nemotron_3_super |    120B    |        72         |       BF16       |              No              |      No       |    Slurm     |
 
 ### B300 Workloads
 
-|      Type      |    Framework    |                             Model                             | Container Version | Model Size | Scale (# of GPUs) |    Precision     | Model Access Required | Checkpointing |   Cluster Type    |
-| :------------: | :-------------: | :-----------------------------------------------------------: | :---------------: | :--------: | :---------------: | :--------------: | :-------------------: | :-----------: | :---------------: |
-|    Pretrain    | Megatron-Bridge |  [GPT OSS 120B](gpt-oss/pretrain/megatron_bridge/README.md)   |     26.08.01      |    120B    |      64-512       |       BF16       |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |     26.08.01      |    405B    |      256-512      |    NVFP4, FP8    |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |     26.08.01      |    70B     |      64-512       |    NVFP4, FP8    |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |     26.08.01      |    235B    |      256-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |     26.08.01      |    30B     |       8-64        |    FP8, BF16     |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge | [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md) |     26.08.01      |    671B    |      128-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |   [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)   |     26.08.01      |    284B    |      128-512      |       FP8        |          Yes          |      No       | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |       [Nemotron 3 Super](nemotron3/pretrain/README.md)        |     26.08.01      |    120B    |      64-512       |       BF16       |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |        [Nemotron 3.5 Lightning](nemotron3.5/README.md)        |     26.08.01      |    30B     |       8-64        |    FP8, BF16     |          No           |      No       | Slurm, Kubernetes |
-|    Finetune    | Megatron-Bridge |             [Llama 3](llama3/finetune/README.md)              |     26.08.01      |    70B     |       8-16        |    FP8, BF16     |          Yes          |      No       |       Slurm       |
-| Microbenchmark |     TRT-LLM     |       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)       |     1.1.0rc5      |    120B    |        1-4        |      MXFP4       |          Yes          |      No       |       Slurm       |
+|      Type      |    Framework    |                             Model                             | Container Version | Model Size | Scale (# of GPUs) |    Precision     | Additional Approval Required | Checkpointing |   Cluster Type    |
+| :------------: | :-------------: | :-----------------------------------------------------------: | :---------------: | :--------: | :---------------: | :--------------: | :--------------------------: | :-----------: | :---------------: |
+|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |     26.08.01      |    405B    |      256-512      |    NVFP4, FP8    |             Yes              |      Yes      |       Slurm       |
+|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |     26.08.01      |    70B     |      64-512       |    NVFP4, FP8    |             Yes              |      Yes      |       Slurm       |
+|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |     26.10.01      |    235B    |      256-512      | NVFP4, FP8, BF16 |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge | [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md) |     26.10.01      |    671B    |      128-512      | NVFP4, FP8, BF16 |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |   [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)   |     26.10.01      |    284B    |      128-512      |       FP8        |              No              |      No       | Slurm, Kubernetes |
+|    Pretrain    | Megatron-Bridge |       [Nemotron 3 Super](nemotron3/pretrain/README.md)        |     26.10.01      |    120B    |      64-512       |    FP8, BF16     |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |        [Nemotron 3.5 Lightning](nemotron3.5/README.md)        |     26.10.01      |    30B     |       8-64        |    FP8, BF16     |              No              |      No       | Slurm, Kubernetes |
+| Microbenchmark |     TRT-LLM     |       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)       |     1.1.0rc5      |    120B    |        1-4        |      MXFP4       |              No              |      No       |       Slurm       |
 
 ### B200 Workloads
 
-|      Type      |    Framework    |                             Model                             |    Container Version    | Model Size | Scale (# of GPUs) |    Precision     | Model Access Required | Checkpointing |   Cluster Type    |
-| :------------: | :-------------: | :-----------------------------------------------------------: | :---------------------: | :--------: | :---------------: | :--------------: | :-------------------: | :-----------: | :---------------: |
-|    Pretrain    | Megatron-Bridge |  [GPT OSS 120B](gpt-oss/pretrain/megatron_bridge/README.md)   |        26.08.01         |    120B    |      64-512       |       BF16       |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |        26.08.01         |    405B    |      256-512      |    NVFP4, FP8    |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |        26.08.01         |    70B     |      64-512       |    NVFP4, FP8    |          Yes          |      Yes      |       Slurm       |
-|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |        26.08.01         |    235B    |      256-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |        26.08.01         |    30B     |       8-64        |    FP8, BF16     |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge | [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md) |        26.08.01         |    671B    |      128-512      | NVFP4, FP8, BF16 |          Yes          |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |   [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)   |        26.08.01         |    284B    |      128-512      |       FP8        |          Yes          |      No       | Slurm, Kubernetes |
-|    Pretrain    | Megatron-Bridge |       [Nemotron 3 Super](nemotron3/pretrain/README.md)        |        26.08.01         |    120B    |      64-512       |       BF16       |          No           |      No       |       Slurm       |
-|    Pretrain    | Megatron-Bridge |        [Nemotron 3.5 Lightning](nemotron3.5/README.md)        |        26.08.01         |    30B     |       8-64        |    FP8, BF16     |          No           |      No       | Slurm, Kubernetes |
-|    Finetune    | Megatron-Bridge |             [Llama 3](llama3/finetune/README.md)              |        26.08.01         |    70B     |       8-16        |    FP8, BF16     |          Yes          |      No       |       Slurm       |
-| Microbenchmark |     TRT-LLM     |       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)       |        1.1.0rc5         |    120B    |        1-4        |      MXFP4       |          Yes          |      No       |       Slurm       |
-|       RL       |     NeMo-RL     |          [Nemotron 3 Super](nemotron3/rl/README.md)           | v0.5.0.nemotron_3_super |    120B    |        72         |       BF16       |          Yes          |      No       |       Slurm       |
+|      Type      |    Framework    |                             Model                             |    Container Version    | Model Size | Scale (# of GPUs) |    Precision     | Additional Approval Required | Checkpointing |   Cluster Type    |
+| :------------: | :-------------: | :-----------------------------------------------------------: | :---------------------: | :--------: | :---------------: | :--------------: | :--------------------------: | :-----------: | :---------------: |
+|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |        26.08.01         |    405B    |      256-512      |    NVFP4, FP8    |             Yes              |      Yes      |       Slurm       |
+|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |        26.08.01         |    70B     |      64-512       |    NVFP4, FP8    |             Yes              |      Yes      |       Slurm       |
+|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |        26.10.01         |    235B    |      256-512      | NVFP4, FP8, BF16 |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge | [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md) |        26.10.01         |    671B    |      128-512      | NVFP4, FP8, BF16 |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |   [DeepSeek V4 Flash](deepseek_v4/pretrain/flash/README.md)   |        26.10.01         |    284B    |      128-512      |       FP8        |              No              |      No       | Slurm, Kubernetes |
+|    Pretrain    | Megatron-Bridge |       [Nemotron 3 Super](nemotron3/pretrain/README.md)        |        26.10.01         |    120B    |      64-512       |       BF16       |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |       [Nemotron 3 Ultra](nemotron3/pretrain/README.md)        |        26.10.01         |    550B    |      256-512      |       FP8        |              No              |      No       |       Slurm       |
+|    Pretrain    | Megatron-Bridge |        [Nemotron 3.5 Lightning](nemotron3.5/README.md)        |        26.10.01         |    30B     |       8-64        |    FP8, BF16     |              No              |      No       | Slurm, Kubernetes |
+| Microbenchmark |     TRT-LLM     |       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)       |        1.1.0rc5         |    120B    |        1-4        |      MXFP4       |              No              |      No       |       Slurm       |
+|       RL       |     NeMo-RL     |          [Nemotron 3 Super](nemotron3/rl/README.md)           | v0.5.0.nemotron_3_super |    120B    |        72         |       BF16       |              No              |      No       |       Slurm       |
 
 ### H100 Workloads
 
 Baseline performance metrics were collected using workloads on the NVIDIA DGX H100 Reference Architecture. For more information, see [DGX H100 Systems](https://blogs.nvidia.com/blog/dgx-h100-systems-shipping/).
 
-|      Type      |    Framework    |                             Model                             | Container Version | Model Size | Scale (# of GPUs) | Precision | Model Access Required | Checkpointing | Cluster Type |
-| :------------: | :-------------: | :-----------------------------------------------------------: | :---------------: | :--------: | :---------------: | :-------: | :-------------------: | :-----------: | :----------: |
-|    Pretrain    | Megatron-Bridge |  [GPT OSS 120B](gpt-oss/pretrain/megatron_bridge/README.md)   |     26.06.01      |    120B    |      64-512       |   BF16    |          No           |      No       |    Slurm     |
-|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |     26.06.01      |    405B    |       1024        | FP8, BF16 |          Yes          |      No       |    Slurm     |
-|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |     26.06.01      |    70B     |      64-512       | FP8, BF16 |          Yes          |      No       |    Slurm     |
-|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |     26.06.01      |    235B    |      256-512      |   BF16    |          Yes          |      No       |    Slurm     |
-|    Pretrain    | Megatron-Bridge |               [Qwen3](qwen3/pretrain/README.md)               |     26.06.01      |    30B     |       16-64       |   BF16    |          Yes          |      No       |    Slurm     |
-|    Pretrain    | Megatron-Bridge | [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md) |     26.06.01      |    671B    |       1024        | FP8, BF16 |          Yes          |      No       |    Slurm     |
-|    Pretrain    | Megatron-Bridge |        [Nemotron 3.5 Lightning](nemotron3.5/README.md)        |     26.08.01      |    30B     |       16-64       |   BF16    |          No           |      No       |    Slurm     |
-|    Finetune    | Megatron-Bridge |             [Llama 3](llama3/finetune/README.md)              |     26.06.01      |    70B     |       8-16        | FP8, BF16 |          Yes          |      No       |    Slurm     |
-| Microbenchmark |     TRT-LLM     |       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)       |     1.1.0rc5      |    120B    |        1-4        |   MXFP4   |          Yes          |      No       |    Slurm     |
+|      Type      |    Framework    |                             Model                             | Container Version | Model Size | Scale (# of GPUs) | Precision | Additional Approval Required | Checkpointing | Cluster Type |
+| :------------: | :-------------: | :-----------------------------------------------------------: | :---------------: | :--------: | :---------------: | :-------: | :--------------------------: | :-----------: | :----------: |
+|    Pretrain    | Megatron-Bridge |   [Llama 3.1](llama3.1/pretrain/megatron_bridge/README.md)    |     26.06.01      |    70B     |      64-256       | FP8, BF16 |             Yes              |      No       |    Slurm     |
+|    Pretrain    | Megatron-Bridge | [DeepSeek V3](deepseek_v3/pretrain/megatron_bridge/README.md) |     26.06.01      |    671B    |   8-256 (proxy)   |    FP8    |              No              |      No       |    Slurm     |
+| Microbenchmark |     TRT-LLM     |       [GPT-OSS](microbenchmarks/cpu_overhead/README.md)       |     1.1.0rc5      |    120B    |        1-4        |   MXFP4   |              No              |      No       |    Slurm     |
 
 ### Deprecated
 
 These recipes have been removed from the repository. To use one, check out the release tag listed in its **Last Version** column (for example `git checkout v25.08`).
 
-|          Type           |                  Framework                   |       Model       |            Container Version            | Model Size | Scale (# of GPUs) |    Precision     | Model Access Required | Checkpointing |   Cluster Type    | Last Version |
-| :---------------------: | :------------------------------------------: | :---------------: | :-------------------------------------: | :--------: | :---------------: | :--------------: | :-------------------: | :-----------: | :---------------: | :----------: |
-|       Finetuning        |                      HF                      |      Llama 2      |                24.02-py3                |    70B     |       8-512       |    FP8, BF16     |          Yes          |      No       |       Slurm       |   25.01.1    |
-|       Finetuning        |                      HF                      |      Mistral      |                24.02-py3                |     7B     |       8-256       |    FP8, BF16     |          Yes          |      No       |       Slurm       |   25.01.1    |
-|        Pretrain         |                     Jax                      |      Llama 2      |         jax:maxtext-2024-12-09          |    70B     |     128-2048      |    FP8, BF16     |          No           |      No       |       Slurm       |   25.01.1    |
-|        Pretrain         |                     Jax                      |       GPT3        |           jax:pax-2024-03-04            |    175B    |     128-2048      |    FP8, BF16     |          No           |      No       |       Slurm       |   25.01.1    |
-|        Pretrain         |                   Maxtext                    |      Llama3       |                  25.01                  |    70B     |     128-2048      |    FP8, BF16     |          No           |      No       |       Slurm       |   25.04.02   |
-|        Pretrain         |                     NeMo                     |       GPT3        |                  24.12                  |    175B    |     128-2048      |    FP8, BF16     |          No           |      No       |       Slurm       |   25.04.02   |
-|        Pretrain         |                     NeMo                     |  Llama4 Maverick  |                25.07.01                 |    400B    |     512-2048      |    FP8, BF16     |          Yes          |      No       |       Slurm       |    25.08     |
-| Fine-Tuning (SFT, LoRA) |                     NeMo                     |      Llama 3      |                  24.12                  |  8B, 70B   |       8-32        |    FP8, BF16     |          Yes          |      No       |       Slurm       |   25.04.02   |
-|        Finetune         |                NeMo Maverick                 |      Llama4       |                25.07.01                 |    400B    |        256        |    FP8, BF16     |          Yes          |      No       |       Slurm       |    25.08     |
-|        Inference        |                     NIM                      |      Llama 3      |                  1.0.3                  |    70B     |         4         |       FP8        |          Yes          |      No       |       Slurm       |   25.05.04   |
-|        Inference        |                 NIM, SGLang                  |    DeepSeek R1    |                  1.7.2                  |    671B    |        16         |       FP8        |          No           |      No       |       Slurm       |    25.08     |
-|        Inference        | NIM & NeMo Retriever (NVIDIA Enterprise RAG) | Llama 3.1 and 3.2 | instruct:1.3.3, rerank:1.3, embed:1.3.1 |  70b, 1b   |        1-8        |       N/A        |          Yes          |      No       |       Slurm       |    25.08     |
-|        Inference        |                   TRT-LLM                    |      Llama 4      |                1.0.0rc1                 |    17b     |         8         |       FP8        |          Yes          |      No       |       Slurm       |    25.08     |
-|        Inference        |                   TRT-LLM                    |    DeepSeek R1    |                1.1.0rc5                 |    671B    |       4-16        |    NVFP4, FP8    |          No           |      No       |       Slurm       |   26.05.00   |
-|        Inference        |                    Dynamo                    |    DeepSeek R1    |                  0.6.1                  |    671B    |       32-48       |    NVFP4, FP8    |          No           |      No       |       Slurm       |   26.05.00   |
-|        Inference        |                    SGLang                    |    DeepSeek R1    |      v0.5.3-cu129, v0.5.3rc0-cu128      |    671B    |        4-8        |      NVFP4       |          No           |      No       |       Slurm       |   26.05.00   |
-|        Inference        |                   TRT-LLM                    |     Llama 3.3     |                1.1.0rc5                 |    70B     |        1-4        |    NVFP4, FP8    |          Yes          |      No       |       Slurm       |   26.05.00   |
-|        Inference        |               Dynamo + TRT-LLM               |      GPT-OSS      |          0.5.1-rc0.pre3, 0.6.1          |    120B    |        4+         |      MXFP4       |          No           |      No       | Slurm, Kubernetes |   26.05.00   |
-|        Pretrain         |                     NeMo                     |   Nemotron4 15B   |                25.09.00                 |    15B     |      16-256       |    FP8, BF16     |          No           |      Yes      |       Slurm       |   26.02.01   |
-|        Pretrain         |                     NeMo                     |  Nemotron4 340B   |                25.09.00                 |    340B    |     128-2048      |    FP8, BF16     |          No           |      Yes      |       Slurm       |   26.02.01   |
-|        Pretrain         |                     NeMo                     |       Grok1       |                25.09.00                 |    314B    |     128-2048      |    FP8, BF16     |          Yes          |      No       |       Slurm       |   26.02.01   |
-|        Pretrain         |               Megatron-Bridge                |     Llama 3.1     |                26.06.01                 |     8B     |       8-128       | NVFP4, FP8, BF16 |          Yes          |      Yes      |       Slurm       |   26.08.01   |
-|        Pretrain         |               Megatron-Bridge                |      Kimi-K2      |                26.06.01                 |     1T     |      256-512      |       FP8        |          No           |      No       |       Slurm       |   26.08.01   |
-|        Pretrain         |               Megatron-Bridge                |    Nemotron-H     |                26.04.01                 |    56B     |       8-512       |       FP8        |          No           |      No       |       Slurm       |   26.08.01   |
-|        Pretrain         |               Megatron-Bridge                |  Nemotron 3 Nano  |                26.06.01                 |    30B     |       8-64        |    FP8, BF16     |          No           |      No       |       Slurm       |   26.08.01   |
-|        Pretrain         |                  TorchTitan                  |    DeepSeek V3    |                25.12-py3                |    671B    |      256-512      |    FP8, BF16     |          Yes          |      No       |       Slurm       |   26.08.01   |
+|          Type           |                  Framework                   |       Model       |            Container Version            | Model Size | Scale (# of GPUs) |    Precision     | Additional Approval Required | Checkpointing |   Cluster Type    | Last Version |
+| :---------------------: | :------------------------------------------: | :---------------: | :-------------------------------------: | :--------: | :---------------: | :--------------: | :--------------------------: | :-----------: | :---------------: | :----------: |
+|       Finetuning        |                      HF                      |      Llama 2      |                24.02-py3                |    70B     |       8-512       |    FP8, BF16     |             Yes              |      No       |       Slurm       |   25.01.1    |
+|       Finetuning        |                      HF                      |      Mistral      |                24.02-py3                |     7B     |       8-256       |    FP8, BF16     |             Yes              |      No       |       Slurm       |   25.01.1    |
+|        Pretrain         |                     Jax                      |      Llama 2      |         jax:maxtext-2024-12-09          |    70B     |     128-2048      |    FP8, BF16     |              No              |      No       |       Slurm       |   25.01.1    |
+|        Pretrain         |                     Jax                      |       GPT3        |           jax:pax-2024-03-04            |    175B    |     128-2048      |    FP8, BF16     |              No              |      No       |       Slurm       |   25.01.1    |
+|        Pretrain         |                   Maxtext                    |      Llama3       |                  25.01                  |    70B     |     128-2048      |    FP8, BF16     |              No              |      No       |       Slurm       |   25.04.02   |
+|        Pretrain         |                     NeMo                     |       GPT3        |                  24.12                  |    175B    |     128-2048      |    FP8, BF16     |              No              |      No       |       Slurm       |   25.04.02   |
+|        Pretrain         |                     NeMo                     |  Llama4 Maverick  |                25.07.01                 |    400B    |     512-2048      |    FP8, BF16     |             Yes              |      No       |       Slurm       |    25.08     |
+| Fine-Tuning (SFT, LoRA) |                     NeMo                     |      Llama 3      |                  24.12                  |  8B, 70B   |       8-32        |    FP8, BF16     |             Yes              |      No       |       Slurm       |   25.04.02   |
+|        Finetune         |                NeMo Maverick                 |      Llama4       |                25.07.01                 |    400B    |        256        |    FP8, BF16     |             Yes              |      No       |       Slurm       |    25.08     |
+|        Inference        |                     NIM                      |      Llama 3      |                  1.0.3                  |    70B     |         4         |       FP8        |             Yes              |      No       |       Slurm       |   25.05.04   |
+|        Inference        |                 NIM, SGLang                  |    DeepSeek R1    |                  1.7.2                  |    671B    |        16         |       FP8        |              No              |      No       |       Slurm       |    25.08     |
+|        Inference        | NIM & NeMo Retriever (NVIDIA Enterprise RAG) | Llama 3.1 and 3.2 | instruct:1.3.3, rerank:1.3, embed:1.3.1 |  70b, 1b   |        1-8        |       N/A        |             Yes              |      No       |       Slurm       |    25.08     |
+|        Inference        |                   TRT-LLM                    |      Llama 4      |                1.0.0rc1                 |    17b     |         8         |       FP8        |             Yes              |      No       |       Slurm       |    25.08     |
+|        Inference        |                   TRT-LLM                    |    DeepSeek R1    |                1.1.0rc5                 |    671B    |       4-16        |    NVFP4, FP8    |              No              |      No       |       Slurm       |   26.05.00   |
+|        Inference        |                    Dynamo                    |    DeepSeek R1    |                  0.6.1                  |    671B    |       32-48       |    NVFP4, FP8    |              No              |      No       |       Slurm       |   26.05.00   |
+|        Inference        |                    SGLang                    |    DeepSeek R1    |      v0.5.3-cu129, v0.5.3rc0-cu128      |    671B    |        4-8        |      NVFP4       |              No              |      No       |       Slurm       |   26.05.00   |
+|        Inference        |                   TRT-LLM                    |     Llama 3.3     |                1.1.0rc5                 |    70B     |        1-4        |    NVFP4, FP8    |             Yes              |      No       |       Slurm       |   26.05.00   |
+|        Inference        |               Dynamo + TRT-LLM               |      GPT-OSS      |          0.5.1-rc0.pre3, 0.6.1          |    120B    |        4+         |      MXFP4       |              No              |      No       | Slurm, Kubernetes |   26.05.00   |
+|        Pretrain         |                     NeMo                     |   Nemotron4 15B   |                25.09.00                 |    15B     |      16-256       |    FP8, BF16     |              No              |      Yes      |       Slurm       |   26.02.01   |
+|        Pretrain         |                     NeMo                     |  Nemotron4 340B   |                25.09.00                 |    340B    |     128-2048      |    FP8, BF16     |              No              |      Yes      |       Slurm       |   26.02.01   |
+|        Pretrain         |                     NeMo                     |       Grok1       |                25.09.00                 |    314B    |     128-2048      |    FP8, BF16     |             Yes              |      No       |       Slurm       |   26.02.01   |
+|        Pretrain         |               Megatron-Bridge                |     Llama 3.1     |                26.06.01                 |     8B     |       8-128       | NVFP4, FP8, BF16 |             Yes              |      Yes      |       Slurm       |   26.08.01   |
+|        Pretrain         |               Megatron-Bridge                |      Kimi-K2      |                26.06.01                 |     1T     |      256-512      |       FP8        |              No              |      No       |       Slurm       |   26.08.01   |
+|        Pretrain         |               Megatron-Bridge                |    Nemotron-H     |                26.04.01                 |    56B     |       8-512       |       FP8        |              No              |      No       |       Slurm       |   26.08.01   |
+|        Finetune         |               Megatron-Bridge                |      Llama 3      |                26.08.01                 |    70B     |       8-16        |    FP8, BF16     |             Yes              |      No       |       Slurm       |   26.10.00   |
+|        Pretrain         |               Megatron-Bridge                |  Nemotron 3 Nano  |                26.06.01                 |    30B     |       8-64        |    FP8, BF16     |              No              |      No       |       Slurm       |   26.08.01   |
+|        Pretrain         |                  TorchTitan                  |    DeepSeek V3    |                25.12-py3                |    671B    |      256-512      |    FP8, BF16     |              No              |      No       |       Slurm       |   26.08.01   |
+|        Pretrain         |               Megatron-Bridge                |       Qwen3       |                26.08.01                 |    30B     |       8-64        |    FP8, BF16     |              No              |      No       | Slurm, Kubernetes |   26.10.00   |
 
 ## Model Access Requirements
 
@@ -462,38 +469,58 @@ Some recipes additionally require approval for gated model or dataset repositori
 
 **Note:** Approval processes are not immediate and may take some time.
 
-| Recipe Type    | Recipe Name        | HF Token Required | Additional Approval Required | Details/Link for Approval                                                                                                                                                                         |
-| :------------- | :----------------- | :---------------- | :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Pretrain       | GPT OSS 120B       | Yes               | No                           | [HuggingFace GPT OSS 120B](https://huggingface.co/openai/gpt-oss-120b)                                                                                                                            |
-| Pretrain       | Llama 3.1 405B     | Yes               | Yes                          | [HuggingFace Llama 3.1 405B](https://huggingface.co/meta-llama/Llama-3.1-405B)                                                                                                                    |
-| Pretrain       | Llama 3.1 8B/70B   | Yes               | Yes                          | [HuggingFace Llama 3 70B](https://huggingface.co/meta-llama/Meta-Llama-3-70B) or [HuggingFace Llama 3 8B](https://huggingface.co/meta-llama/Meta-Llama-3-8B); either grants Llama 3 family access |
-| Pretrain       | DeepSeek V3        | Yes               | No                           | N/A                                                                                                                                                                                               |
-| Pretrain       | DeepSeek V4 Flash  | Yes               | No                           | [HuggingFace DeepSeek V4 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash)                                                                                                             |
-| Pretrain       | Qwen3 235B         | Yes               | No                           | [HuggingFace Qwen3 235B](https://huggingface.co/Qwen/Qwen3-235B-A22B)                                                                                                                             |
-| Pretrain       | Qwen3 30B          | Yes               | No                           | [HuggingFace Qwen3 30B](https://huggingface.co/Qwen/Qwen3-30B-A3B)                                                                                                                                |
-| Finetune       | Llama 3            | Yes               | Yes                          | [HuggingFace Llama 3 70B](https://huggingface.co/meta-llama/Meta-Llama-3-70B)                                                                                                                     |
-| Finetune       | Llama 2            | Yes               | Yes                          | [HuggingFace Llama 2 70B](https://huggingface.co/meta-llama/Llama-2-70b-hf)                                                                                                                       |
-| Inference      | Qwen3 Long Context | Yes               | Yes                          | [Agentic Coding dataset](https://huggingface.co/datasets/nv-camilom/agentic_coding)                                                                                                               |
-| Inference      | GLM-5              | Yes               | No                           | [HuggingFace GLM-5 NVFP4](https://huggingface.co/nvidia/GLM-5-NVFP4)                                                                                                                              |
-| Inference      | Kimi-K2.6          | Yes               | No                           | [HuggingFace Kimi-K2.6 NVFP4](https://huggingface.co/nvidia/Kimi-K2.6-NVFP4)                                                                                                                      |
-| Inference      | DeepSeek V4 Flash  | Yes               | Yes                          | [HuggingFace DeepSeek V4 Flash 0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) and [Agentic Coding dataset](https://huggingface.co/datasets/nv-camilom/agentic_coding)           |
-| Microbenchmark | CPU overhead       | Yes               | No                           | [HuggingFace GPT-OSS-120B](https://huggingface.co/openai/gpt-oss-120b)                                                                                                                            |
+| Recipe Type    | Recipe Name                      | HF Token Required | Additional Approval Required | Details/Link for Approval                                                                                                                                                                                                                          |
+| :------------- | :------------------------------- | :---------------- | :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pretrain       | GPT OSS 120B                     | Yes               | No                           | [HuggingFace GPT OSS 120B](https://huggingface.co/openai/gpt-oss-120b)                                                                                                                                                                             |
+| Pretrain       | GPT OSS 20B (MLPerf)             | Yes               | No                           | [HuggingFace GPT OSS 20B](https://huggingface.co/openai/gpt-oss-20b)                                                                                                                                                                               |
+| Pretrain       | Llama 3.1 405B                   | Yes               | Yes                          | [HuggingFace Llama 3.1 405B](https://huggingface.co/meta-llama/Llama-3.1-405B)                                                                                                                                                                     |
+| Pretrain       | Llama 3.1 8B/70B                 | Yes               | Yes                          | [HuggingFace Llama 3 70B](https://huggingface.co/meta-llama/Meta-Llama-3-70B) or [HuggingFace Llama 3 8B](https://huggingface.co/meta-llama/Meta-Llama-3-8B); either grants Llama 3 family access                                                  |
+| Pretrain       | DeepSeek V3                      | Yes               | No                           | N/A                                                                                                                                                                                                                                                |
+| Pretrain       | DeepSeek V4 Flash                | Yes               | No                           | [HuggingFace DeepSeek V4 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash)                                                                                                                                                              |
+| Pretrain       | Qwen3 235B                       | Yes               | No                           | [HuggingFace Qwen3 235B](https://huggingface.co/Qwen/Qwen3-235B-A22B)                                                                                                                                                                              |
+| Pretrain       | Nemotron 3 Super / Ultra         | Yes               | No                           | [HuggingFace Nemotron 3 Super](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16) and [Nemotron 3 Ultra](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16)                                                  |
+| Pretrain       | Nemotron 3.5 Lightning           | Yes               | No                           | [HuggingFace Nemotron 3.5 Lightning](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16)                                                                                                                                     |
+| Finetune       | Llama 2                          | Yes               | Yes                          | [HuggingFace Llama 2 70B](https://huggingface.co/meta-llama/Llama-2-70b-hf)                                                                                                                                                                        |
+| Inference      | Qwen3 Long Context               | Yes               | Yes                          | [Agentic Coding dataset](https://huggingface.co/datasets/nv-camilom/agentic_coding)                                                                                                                                                                |
+| Inference      | GLM-5                            | Yes               | No                           | [HuggingFace GLM-5 NVFP4](https://huggingface.co/nvidia/GLM-5-NVFP4)                                                                                                                                                                               |
+| Inference      | GLM-5.3 / GLM-5.3 Flash (AgentX) | Yes               | No                           | [HuggingFace GLM-5.3 NVFP4](https://huggingface.co/nvidia/GLM-5.3-NVFP4), [GLM-5.3 Flash NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4), and [AgentX Weka traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126) |
+| Inference      | Kimi-K2.6                        | Yes               | No                           | [HuggingFace Kimi-K2.6 NVFP4](https://huggingface.co/nvidia/Kimi-K2.6-NVFP4)                                                                                                                                                                       |
+| Inference      | DeepSeek V4 Flash                | Yes               | Yes                          | [HuggingFace DeepSeek V4 Flash 0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) and [Agentic Coding dataset](https://huggingface.co/datasets/nv-camilom/agentic_coding)                                                            |
+| Inference      | DeepSeek V4.1 Flash (AgentX)     | Yes               | No                           | [HuggingFace DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) and [AgentX Weka traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)                                                           |
+| Microbenchmark | CPU overhead                     | Yes               | No                           | [HuggingFace GPT-OSS-120B](https://huggingface.co/openai/gpt-oss-120b)                                                                                                                                                                             |
 
 # Reference Infrastructure
 
 Exemplar Performance validates recipes on the reference infrastructure, CSP-specific configurations, and software listed below. These environments provide the baseline configurations used for comparison.
 
+For Spectrum-X Ethernet systems, see [Spectrum-X networking guidance](docs/networking/spectrum-x.md).
+
 ## Peak Theoretical Throughput
 
 The following table shows the peak theoretical throughput (in TFLOPS) for different GPU types and data types. These values represent the maximum computational capacity of each GPU architecture and are used for calculating Model FLOPS Utilization (MFU) in performance analysis.
 
-| Data Type | GB300 | GB200 | B300  | B200 | H100 |
-| :-------- | :---: | :---: | :---: | :--: | :--: |
-| BF16      | 2450  | 2450  | 2250  | 2250 | 989  |
-| FP8       | 4900  | 4900  | 4500  | 4500 | 1979 |
-| NVFP4     | 14700 | 9800  | 13500 | 9000 |  -   |
+| Data Type |  VR   | GB300 | GB200 | B300  | B200 | H100 |
+| :-------- | :---: | :---: | :---: | :---: | :--: | :--: |
+| BF16      | 4000  | 2450  | 2450  | 2250  | 2250 | 989  |
+| FP8       | 17500 | 4900  | 4900  | 4500  | 4500 | 1979 |
+| NVFP4     | 35000 | 14700 | 9800  | 13500 | 9000 |  -   |
 
-**Note:** These peak theoretical throughput values are based on non-sparse specifications and referenced throughout individual recipe README files for MFU calculations and performance analysis. NVFP4 precision is not supported on Hopper architecture (H100).
+**Note:** These peak theoretical throughput values are based on non-sparse specifications and referenced throughout individual recipe README files for MFU calculations and performance analysis. NVFP4 precision is not supported on Hopper architecture (H100). "VR" in these docs refers to VR NVL72, the only VR system these recipes have been validated on.
+
+## VR Reference Architecture
+
+Baseline performance metrics for VR workloads were collected using systems equipped with the NVIDIA Vera Rubin NVL72 Reference Architecture. For more information, see [NVIDIA Vera Rubin NVL72](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/).
+
+- Vera Rubin Superchip
+  - CPU: 88 custom NVIDIA Olympus cores (176 threads, Arm-compatible)
+    - Low-latency NVLink-C2C coherent interconnect (1.8 TB/s) between Vera CPU and Rubin GPUs
+    - RAM: up to 1.5 TB LPDDR5X
+  - 2x Rubin GPUs
+    - 288 GB HBM4 per GPU
+    - Memory bandwidth 19.2 TB/s per GPU
+- NVLink: NVLink 6th Generation
+  - 3 TB/s per GPU bandwidth
+- System Memory: Coherent memory architecture between Vera CPU and Rubin GPUs
 
 ## GB300 Reference Architecture
 
@@ -545,7 +572,7 @@ Baseline performance metrics for B300 workloads were collected using systems equ
   - PCIe Gen5
 - NVLink: NVLink 5th Generation
   - 1.8 TB/s per GPU bandwidth
-- SpectrumX:
+- Spectrum-X Ethernet:
   - Compute links: 8x 800 Gbit/s
 - System Memory: 2 TB
 - Local Storage:
@@ -596,8 +623,7 @@ Baseline performance metrics for H100 workloads were collected using the NVIDIA 
 
 ## CSP Specific Configurations
 
-AI platforms may vary in network fabric, virtualization, and other platform details, and may require different tuning.
-For optimal performance, users should use the correct implementation for their platform. The platform-specific tuning below is provided as a starting point. Further tuning may be necessary if the instance type varies from the relevant Reference Architecture.
+AI platforms may vary in network fabric, virtualization, and other platform details, and may require different tuning. For optimal performance, users should use the correct implementation for their platform. The platform-specific tuning below is provided as a starting point. Further tuning may be necessary if the instance type varies from the relevant Reference Architecture.
 
 ### AWS
 
@@ -611,12 +637,12 @@ Configure Compute Fabric with TCP-X by setting the following environment variabl
 
 ```shell
 NCCL_LIB_DIR='/var/lib/tcpxo/lib64' source /var/lib/tcpxo/lib64/nccl-env-profile.sh; \
-	  export NCCL_FASTRAK_CTRL_DEV=enp0s12; \
-	  export NCCL_FASTRAK_IFNAME=enp6s0,enp7s0,enp13s0,enp14s0,enp134s0,enp135s0,enp141s0,enp142s0; \
-	  export NCCL_SOCKET_IFNAME=enp0s12; \
-	  export NCCL_FASTRAK_LLCM_DEVICE_DIRECTORY=/dev/aperture_devices; \
-	  export NCCL_NET=FasTrak; \
-	  ls /var/lib/tcpxo/lib64;"
+  export NCCL_FASTRAK_CTRL_DEV=enp0s12; \
+  export NCCL_FASTRAK_IFNAME=enp6s0,enp7s0,enp13s0,enp14s0,enp134s0,enp135s0,enp141s0,enp142s0; \
+  export NCCL_SOCKET_IFNAME=enp0s12; \
+  export NCCL_FASTRAK_LLCM_DEVICE_DIRECTORY=/dev/aperture_devices; \
+  export NCCL_NET=FasTrak; \
+  ls /var/lib/tcpxo/lib64;
 ```
 
 **Important:**
@@ -774,12 +800,10 @@ The following recipes have known AWS EFA limitations in this release:
 - **Not supported on EFA**
 
   - DeepSeek V3 RL
-  - Qwen3 30B on H100: the H100 configuration uses EP=16, which requires expert-parallel communication between nodes over EFA and exposes the Megatron-Bridge EP communication issue tracked in [Megatron-Bridge #3343](https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/3343).
 
 - **Not validated on EFA**
 
   - DeepSeek V3 Megatron-Bridge on H100
-  - Qwen3 235B on H100. Qwen3 235B is supported on GB300/GB200 systems.
 
 ## 4. Optional Priority Core Turbo binding for B300 Granite Rapids systems
 
@@ -796,7 +820,7 @@ Only enable this tuning after your cluster administrator confirms that PCT is su
 If your system matches the B300 reference PCT layout used by Megatron-Bridge, set `ENABLE_PCT_BINDING=true` when launching the recipe:
 
 ```bash
-ENABLE_PCT_BINDING=true llmb-run submit -w pretrain_qwen3 -s 30b --dtype bf16 --scale 8
+ENABLE_PCT_BINDING=true llmb-run submit -w pretrain_qwen3 -s 235b --dtype bf16 --scale 256
 ```
 
 For B300 jobs, Megatron-Bridge then adds fixed-core PCT binding in addition to the default NUMA binding.
@@ -835,6 +859,16 @@ llmb-run submit -w pretrain_llama3.1 -s 405b --dtype fp8 --scale 256 --env TORCH
 ```
 
 When running a launch script directly, set `LLMB_MBRIDGE_EXTRA_ARGS="-E TORCHINDUCTOR_COMPILE_THREADS=1"`.
+
+## 7. MLPerf real datasets on Kubernetes
+
+### Issue
+
+Real MLPerf datasets are not supported on Kubernetes yet. This applies to GPT-OSS 20B and Llama 3.1 8B with `MLPERF_DATA=c4`, and Llama 2 70B LoRA with `MLPERF_DATA=gov_report`. `launch.sh` exits with an error if one of these is set on Kubernetes.
+
+### Workaround
+
+Use mock data (`MLPERF_DATA=mock`, the default) on Kubernetes, or run with real datasets on Slurm.
 
 # Contributing
 

@@ -46,7 +46,7 @@
           "tool_call_id": "codex-session-start",
           "function_name": "exec_command",
           "arguments": {
-            "cmd": "printf 'session-start\\n'; sleep 0.05; printf 'session-end\\n'; exit 7",
+            "cmd": "printf 'session-start\\n'; sleep 0.5; printf 'session-end\\n'; exit 7",
             "yield_time_ms": 1,
             "max_output_tokens": 12000
           }

@@ -16,6 +16,7 @@
 commands:
   container_dpkg_libnccl2:
     description: Installed libnccl2 package metadata inside the container.
+    parser: dpkg_status
     argv:
       - dpkg
       - -s

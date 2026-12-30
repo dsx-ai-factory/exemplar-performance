@@ -39,6 +39,7 @@ from .live_cpu_profile import (
 )
 from .models import TimeSplit, TrialSplit
 from .monitor import sample_cpu
+from .runtimes import OWNER_ENV
 from .shell_capture import (
     IMAGE_BASH_ENV_ENV,
     IMAGE_BASHRC,
@@ -299,6 +300,7 @@ def run_experiment(
     profile_cpuset_cpus: str | None = None,
     override_cpus: int | None = None,
     sync_start: bool = True,
+    owner: str | None = None,
 ):
     """Run Harbor with n_concurrent agents and measure host CPU.
 
@@ -313,6 +315,7 @@ def run_experiment(
         trials: Trials per task (-k flag)
         jobs_dir: Path to the jobs output directory
         sync_start: Synchronize the first agent command across concurrent trials.
+        owner: This invocation's owner id, which scopes container counts and cleanup.
 
     Returns (result_dict, harbor_stdout).
     """
@@ -387,7 +390,7 @@ def run_experiment(
     inference_result = []
 
     def sampler():
-        sampler_result.extend(sample_cpu(stop, runtime=runtime))
+        sampler_result.extend(sample_cpu(stop, runtime=runtime, owner=owner))
 
     vllm_url = metrics_url_from_api_base(api_base)
     hist_before = snapshot_histograms(vllm_url)
@@ -482,9 +485,10 @@ def run_experiment(
 
     forward_keys = []
     for env_var in extra_agent_env or []:
-        key, _, value = env_var.partition("=")
+        key, sep, value = env_var.partition("=")
         if key:
-            run_env[key] = value
+            # A bare KEY keeps this process's value, so a secret need not be on the command line.
+            run_env[key] = value if sep else os.environ.get(key, "")
             forward_keys.append(key)
     if forward_keys:
         run_env["_TASKTRACE_CAPTURE_FORWARD_ENVS"] = ",".join(forward_keys)
@@ -502,6 +506,8 @@ def run_experiment(
     # Tell the environment plugin which agent is being used so it can apply
     # agent-specific optimizations (e.g. pre-installing claude-code binary).
     run_env["_TASKTRACE_CAPTURE_AGENT"] = agent
+    if owner:
+        run_env[OWNER_ENV] = owner
     if swebench_image_prefix:
         run_env["_TASKTRACE_CAPTURE_SWEBENCH_IMAGE_PREFIX"] = swebench_image_prefix
     if swebench_sif_template:
@@ -582,10 +588,10 @@ def run_experiment(
     # runtime_cleanup("docker") from the cli-level SIGINT handler.
     if runtime == "enroot":
         _cleanup_harbor_containers()
-    elif runtime == "apptainer":
+    elif runtime in ("apptainer", "openshell"):
         from tasktrace_capture.runtimes import runtime_cleanup
 
-        runtime_cleanup(runtime)
+        runtime_cleanup(runtime, owner=owner)
 
     # Detect abandoned trials (dir exists but no result.json).
     post_job = find_latest_harbor_job(jobs_dir)
@@ -638,7 +644,7 @@ def run_experiment(
     if not active_samples:
         active_samples = [s for s in samples if s["n_procs"] > 0]
     if not active_samples:
-        active_samples = [s for s in samples if s["n_containers"] > 0]
+        active_samples = [s for s in samples if s["n_containers"] != 0]
     if not active_samples:
         active_samples = samples
 

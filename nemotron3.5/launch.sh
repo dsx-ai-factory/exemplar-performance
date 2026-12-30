@@ -11,63 +11,36 @@ set -eu -o pipefail
 
 export WORKLOAD_TYPE=pretrain
 export MODEL_NAME=nemotron3.5
-export FW_VERSION=26.08.01
-export OPENBLAS_NUM_THREADS=1
+GPU_TYPE=${GPU_TYPE:?GPU_TYPE is a required variable.}
+GPU_TYPE=${GPU_TYPE,,}
 
-: "${LLMB_INSTALL:?LLMB_INSTALL is a required variable.}"
+# Megatron-Bridge GPU name (e.g. vr -> vr200), exported by llmb-run.
+MBRIDGE_GPU_TYPE=${MBRIDGE_GPU_TYPE:?MBRIDGE_GPU_TYPE is a required variable.}
+
+export FW_VERSION=26.10.01
+export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
+
+export OPENBLAS_NUM_THREADS=1 # Required for login nodes with tight memory restrictions. Do not remove.
 
 export LLMB_WORKLOAD=${LLMB_WORKLOAD:-$LLMB_INSTALL/workloads/${WORKLOAD_TYPE}_${MODEL_NAME}}
 export NEMORUN_HOME=${NEMORUN_HOME:-$LLMB_WORKLOAD}
+export LLMB_REPO=$PWD
 
-MBRIDGE=${MBRIDGE:-$LLMB_WORKLOAD/Megatron-Bridge}
-
-if [[ $# -ne 0 ]]; then
-    echo "Usage: $0" >&2
-    exit 1
-fi
-
-: "${GPU_TYPE:?GPU_TYPE is a required variable.}"
-: "${JOB_TOTAL_GPUS:?JOB_TOTAL_GPUS is a required variable.}"
-CLUSTER_TYPE=${CLUSTER_TYPE:-slurm}
-if [[ $CLUSTER_TYPE == "slurm" ]]; then
-    : "${SBATCH_ACCOUNT:?SBATCH_ACCOUNT is a required variable.}"
-    : "${SBATCH_PARTITION:?SBATCH_PARTITION is a required variable.}"
-fi
-
-GPU_TYPE=${GPU_TYPE,,}
 DTYPE=${DTYPE:-bf16}
 DTYPE=${DTYPE,,}
 FP8_RECIPE=${FP8_RECIPE:-mx}
 FP8_RECIPE=${FP8_RECIPE,,}
+JOB_TOTAL_GPUS=${JOB_TOTAL_GPUS:?JOB_TOTAL_GPUS is a required variable.}
+MODEL_SIZE=${MODEL_SIZE:-30b}
+MODEL_SIZE=${MODEL_SIZE,,}
 
-if [[ $GPU_TYPE == "gb300" || $GPU_TYPE == "gb200" ]]; then
-    GPUS_PER_NODE=4
+if [[ $MODEL_SIZE == "30b" ]]; then
+    MODEL_RECIPE_NAME="nemotron_3_5_lightning"
 else
-    GPUS_PER_NODE=8
-fi
-TIME_LIMIT=${TIME_LIMIT:-"00:30:00"}
-
-if [[ $DTYPE == "fp8" ]]; then
-    if [[ $FP8_RECIPE != "mx" ]]; then
-        echo "ERROR: Nemotron 3.5 Lightning FP8 on $GPU_TYPE requires FP8_RECIPE=mx." >&2
-        exit 1
-    fi
-    COMPUTE_TYPE="fp8_${FP8_RECIPE}"
-else
-    COMPUTE_TYPE=$DTYPE
-fi
-
-export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
-export HF_HOME=${HF_HOME:-$LLMB_INSTALL/.cache/huggingface}
-export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$HF_HOME/datasets}
-mkdir -p "$HF_HOME" "$HF_DATASETS_CACHE" "$NEMORUN_HOME"
-
-if [[ ! -d $MBRIDGE/src/megatron ]]; then
-    echo "ERROR: Expected Megatron-Bridge checkout at $MBRIDGE." >&2
+    echo "Error: Invalid MODEL_SIZE '$MODEL_SIZE'. Supported values: 30b" >&2
     exit 1
 fi
 
-MAX_STEPS=${MAX_STEPS:-50}
 PROFILE_ENABLED=${ENABLE_PROFILE:-false}
 PROFILE_ENABLED=${PROFILE_ENABLED,,}
 PYTORCH_PROFILE_ENABLED=${ENABLE_PYTORCH_PROFILE:-false}
@@ -76,12 +49,26 @@ PROFILE_START_STEP=${PROFILE_START_STEP:-45}
 PROFILE_STOP_STEP=${PROFILE_STOP_STEP:-50}
 GPU_METRICS_ENABLED=${ENABLE_GPU_METRICS:-false}
 GPU_METRICS_ENABLED=${GPU_METRICS_ENABLED,,}
+ENABLE_VBOOST=${ENABLE_VBOOST:-false}
+ENABLE_VBOOST=${ENABLE_VBOOST,,}
 ENABLE_PCT_BINDING=${ENABLE_PCT_BINDING:-false}
 ENABLE_PCT_BINDING=${ENABLE_PCT_BINDING,,}
+TIME_LIMIT=${TIME_LIMIT:-"00:30:00"}
+MAX_STEPS=${MAX_STEPS:-50}
 
-# Profiling FP8 on the Grace-Blackwell parts is rejected outright, until an Nsys version with the needed fix is released.
-if [[ $PROFILE_ENABLED == "true" && $DTYPE == "fp8" ]] && [[ $GPU_TYPE == "gb300" || $GPU_TYPE == "gb200" ]]; then
-    echo "ERROR: nsys profiling is not supported for Nemotron 3.5 Lightning FP8 on $GPU_TYPE." >&2
+if [[ $DTYPE == "fp8" ]]; then
+    if [[ $FP8_RECIPE != "mx" ]]; then
+        echo "ERROR: Nemotron 3.5 Lightning FP8 on $GPU_TYPE requires FP8_RECIPE=mx." >&2
+        exit 1
+    fi
+    COMPUTE_TYPE=${DTYPE}_${FP8_RECIPE}
+else
+    COMPUTE_TYPE=${DTYPE}
+fi
+
+CLUSTER_TYPE=${CLUSTER_TYPE:-slurm}
+if [[ $GPU_TYPE == "vr" && $CLUSTER_TYPE != "slurm" ]]; then
+    echo "ERROR: Nemotron 3.5 Lightning on VR200 supports Slurm only with the pinned repositories." >&2
     exit 1
 fi
 
@@ -90,34 +77,63 @@ if [[ $PROFILE_ENABLED == "true" ]] && [[ $PYTORCH_PROFILE_ENABLED == "true" ]];
     exit 1
 fi
 
-PROFILE_ARGS=()
+# Handle additional SLURM parameters from environment variable
+ADDITIONAL_SLURM_PARAMS=${ADDITIONAL_SLURM_PARAMS:-""}
+
+export HF_HOME=${HF_HOME:-$LLMB_INSTALL/.cache/huggingface}
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$HF_HOME/datasets}
+mkdir -p "$HF_HOME" "$HF_DATASETS_CACHE" "$NEMORUN_HOME"
+CONTAINER_MOUNTS="$HF_HOME,$HF_DATASETS_CACHE"
+
+if [[ -n ${RUN_CONF_MOUNTS:-""} ]]; then
+    if [[ -n ${CONTAINER_MOUNTS} ]]; then
+        CONTAINER_MOUNTS+=","
+    fi
+    CONTAINER_MOUNTS+="${RUN_CONF_MOUNTS}"
+fi
+
+CONFIG_OVERRIDES=()
+# VR NVL72's default NCCL channel count is undertuned for MNNVL all-to-all.
+# Default to 32 channels while allowing explicit overrides for testing.
+if [[ $GPU_TYPE == "vr" ]]; then
+    CONFIG_OVERRIDES+=(-E "NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-32}")
+    CONFIG_OVERRIDES+=(-E "NCCL_MAX_NCHANNELS=${NCCL_MAX_NCHANNELS:-32}")
+fi
+
+if [[ -n ${CONTAINER_MOUNTS} ]]; then
+    CONFIG_OVERRIDES+=(--custom_mounts "$CONTAINER_MOUNTS")
+fi
+
 if [[ $PROFILE_ENABLED == "true" ]]; then
+    CONFIG_OVERRIDES+=(--enable_nsys)
+    CONFIG_OVERRIDES+=("--profiling_start_step=$PROFILE_START_STEP")
+    CONFIG_OVERRIDES+=("--profiling_stop_step=$PROFILE_STOP_STEP")
     PROFILE_RANKS=${PROFILE_RANKS:-$(seq -s, 0 $((JOB_TOTAL_GPUS - 1)) | sed 's/,$//')}
-    PROFILE_ARGS=(
-        --enable_nsys
-        --profiling_start_step "$PROFILE_START_STEP"
-        --profiling_stop_step "$PROFILE_STOP_STEP"
-        --profiling_ranks "$PROFILE_RANKS"
-        --nsys_trace cuda
-        "--nsys_extra_args=--nvtx-domain-include=NCCL,--discard-environment=true"
-    )
-    if [[ $GPU_METRICS_ENABLED == "true" ]]; then
-        PROFILE_ARGS+=(--profiling_gpu_metrics)
+    CONFIG_OVERRIDES+=("--profiling_ranks=$PROFILE_RANKS")
+    CONFIG_OVERRIDES+=(--nsys_trace=cuda)
+    CONFIG_OVERRIDES+=("--nsys_extra_args=--nvtx-domain-include=NCCL,--discard-environment=true")
+    if [[ $GPU_METRICS_ENABLED == true ]]; then
+        CONFIG_OVERRIDES+=(--profiling_gpu_metrics)
     fi
 fi
 
 if [[ $PYTORCH_PROFILE_ENABLED == "true" ]]; then
-    PROFILE_ARGS+=(--pytorch_profiler true)
+    CONFIG_OVERRIDES+=(--pytorch_profiler true)
 fi
 
-CONTAINER_MOUNTS="$HF_HOME,$HF_DATASETS_CACHE"
-if [[ -n ${RUN_CONF_MOUNTS:-} ]]; then
-    CONTAINER_MOUNTS+=",${RUN_CONF_MOUNTS}"
+if [[ $ENABLE_VBOOST == true ]]; then
+    CONFIG_OVERRIDES+=(--enable_vboost true)
 fi
 
-SLURM_ARGS=()
-if [[ -n ${ADDITIONAL_SLURM_PARAMS:-} ]]; then
-    SLURM_ARGS=(--additional_slurm_params "$ADDITIONAL_SLURM_PARAMS")
+CONFIG_OVERRIDES+=(--enable_pct_binding "$ENABLE_PCT_BINDING")
+
+if [[ $GPU_TYPE == "vr" ]] || [[ $GPU_TYPE == "gb300" ]] || [[ $GPU_TYPE == "gb200" ]]; then
+    GPUS_PER_NODE=4
+elif [[ $GPU_TYPE == "b300" ]] || [[ $GPU_TYPE == "b200" ]]; then
+    GPUS_PER_NODE=8
+else
+    echo "Error: Invalid GPU_TYPE '$GPU_TYPE'. Supported values: vr, gb300, gb200, b300, b200" >&2
+    exit 1
 fi
 
 EXECUTOR_ARGS=()
@@ -128,34 +144,37 @@ if [[ $CLUSTER_TYPE == "kubernetes" ]]; then
     [[ -n ${NVCRE_NODE_SELECTOR_JSON:-} ]] && EXECUTOR_ARGS+=(--nvcre_node_selector_json "$NVCRE_NODE_SELECTOR_JSON")
     EXECUTOR_ARGS+=(--nvcre_timeout_per_job "${NVCRE_TIMEOUT_PER_JOB:-12h}")
     [[ -n ${NVCRE_GANG_SCHEDULER_NAME:-} ]] && EXECUTOR_ARGS+=(--nvcre_gang_scheduler_name "$NVCRE_GANG_SCHEDULER_NAME")
+    # Run this checkout's Megatron-Bridge commit in the pods instead of the image's copy.
     EXECUTOR_ARGS+=(--nvcre_use_mbridge_commit)
     [[ -n ${NVCRE_HF_TOKEN_SECRET_NAME:-} ]] && EXECUTOR_ARGS+=(--nvcre_hf_token_secret_name "$NVCRE_HF_TOKEN_SECRET_NAME" --nvcre_hf_token_secret_key "${NVCRE_HF_TOKEN_SECRET_KEY:-token}")
 elif [[ $CLUSTER_TYPE == "slurm" ]]; then
-    EXECUTOR_ARGS=(--account "$SBATCH_ACCOUNT" --partition "$SBATCH_PARTITION" --time_limit "$TIME_LIMIT" "${SLURM_ARGS[@]}")
+    EXECUTOR_ARGS=(--account "$SBATCH_ACCOUNT" --partition "$SBATCH_PARTITION" --time_limit "$TIME_LIMIT")
+    # Add additional SLURM parameters if provided
+    if [[ -n $ADDITIONAL_SLURM_PARAMS ]]; then
+        EXECUTOR_ARGS+=(--additional_slurm_params "$ADDITIONAL_SLURM_PARAMS")
+    fi
 else
-    echo "Unsupported CLUSTER_TYPE=${CLUSTER_TYPE}. Aborting" >&2
+    echo "Unsupported CLUSTER_TYPE=${CLUSTER_TYPE}. Aborting"
     exit 1
 fi
 
-pushd "$MBRIDGE" > /dev/null
+# run command
+pushd "${MBRIDGE:-$LLMB_WORKLOAD/Megatron-Bridge}"
 
 python3 scripts/performance/setup_experiment.py \
     --container_image "$IMAGE" \
     --compute_dtype "$COMPUTE_TYPE" \
-    --gpu "$GPU_TYPE" \
+    --gpu "$MBRIDGE_GPU_TYPE" \
     --num_gpus "$JOB_TOTAL_GPUS" \
     --gpus_per_node "$GPUS_PER_NODE" \
     --offline \
     --model_family_name nemotronh \
-    --model_recipe_name nemotron_3_5_lightning \
-    --task pretrain \
-    --custom_mounts "$CONTAINER_MOUNTS" \
+    --model_recipe_name "${MODEL_RECIPE_NAME}" \
+    "${CONFIG_OVERRIDES[@]}" \
     --log_dir "$NEMORUN_HOME" \
     --max_steps "$MAX_STEPS" \
     --packager none \
-    --enable_pct_binding "$ENABLE_PCT_BINDING" \
-    "${PROFILE_ARGS[@]}" \
     "${EXECUTOR_ARGS[@]}" \
     ${LLMB_MBRIDGE_EXTRA_ARGS:-}
 
-popd > /dev/null
+popd

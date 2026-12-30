@@ -2,6 +2,20 @@
 
 This recipe contains information and scripts to produce performance results for the DeepSeek V3 pre-training workload. The scripts help perform environment setup and launch benchmark jobs. Configurations use weak scaling methodology (global batch size scales proportionally with GPU count).
 
+## VR
+
+"VR" in these docs refers to VR NVL72, the only VR system these recipes have been validated on.
+
+| Precision      | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
+| -------------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
+| NVFP4/FP8/BF16 | 128  |  4096  |   61   |  1  |  4  |  1  | 32  | 32  |  4  |  1  | 2048 | 64  |
+| NVFP4          | 256  |  4096  |   61   |  1  |  8  |  1  | 32  | 32  |  8  |  2  | 4096 | 64  |
+| FP8            | 256  |  4096  |   61   |  1  |  8  |  1  | 32  | 32  |  8  |  1  | 4096 | 128 |
+| BF16           | 256  |  4096  |   61   |  1  |  4  |  1  | 64  | 64  |  4  |  1  | 4096 | 64  |
+| NVFP4          | 512  |  4096  |   61   |  1  |  8  |  1  | 32  | 64  |  8  |  2  | 8192 | 64  |
+| FP8            | 512  |  4096  |   61   |  1  |  8  |  1  | 32  | 64  |  8  |  1  | 8192 | 128 |
+| BF16           | 512  |  4096  |   61   |  1  |  4  |  1  | 64  | 128 |  4  |  1  | 8192 | 64  |
+
 ## GB300
 
 | Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
@@ -40,19 +54,16 @@ This recipe contains information and scripts to produce performance results for 
 | Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS | GBS  | GA  |
 | --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--: | :-: |
 | FP8       | 128  |  4096  |   61   |  1  |  8  |  1  |  8  | 16  |  2  |  1  | 2048 | 128 |
-| FP8       | 256  |  4096  |   61   |  1  |  8  |  1  |  8  | 32  |  2  |  1  | 4096 | 128 |
+| FP8       | 256  |  4096  |   61   |  1  |  8  |  1  | 16  | 32  |  2  |  1  | 4096 | 128 |
 | BF16      | 256  |  4096  |   61   |  1  |  8  |  1  |  8  | 32  | N/A |  1  | 4096 | 128 |
 | NVFP4     | 256  |  4096  |   61   |  1  |  8  |  1  |  8  | 32  |  2  |  1  | 4096 | 128 |
-| FP8       | 512  |  4096  |   61   |  1  |  8  |  1  |  8  | 64  |  2  |  1  | 8192 | 128 |
+| FP8       | 512  |  4096  |   61   |  1  |  8  |  1  | 16  | 64  |  2  |  1  | 8192 | 128 |
 | BF16      | 512  |  4096  |   61   |  1  |  8  |  1  |  8  | 64  | N/A |  1  | 8192 | 128 |
 | NVFP4     | 512  |  4096  |   61   |  1  |  8  |  1  |  8  | 64  |  2  |  1  | 8192 | 128 |
 
 ## H100
 
-| Precision | GPUs | SeqLen | Layers | TP  | PP  | CP  | EP  | DP  | VP  | MBS |  GBS  | GA  |
-| --------- | :--: | :----: | :----: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :---: | :-: |
-| FP8       | 1024 |  4096  |   61   |  2  |  8  |  1  | 64  | 64  |  2  |  1  | 16384 | 256 |
-| BF16      | 1024 |  4096  |   61   |  2  |  8  |  1  | 64  | 64  |  4  |  1  | 16384 | 256 |
+H100 supports only the FP8 reduced GPU-count proxy at 8, 16, 32, 64, 128, and 256 GPUs. See [Proxy Configurations](#proxy-configurations).
 
 # Performance Measurement and Analysis
 
@@ -165,6 +176,10 @@ llmb-run submit -w pretrain_deepseek-v3 --dtype bf16 --scale 256
 # Example with different scale, and precision
 llmb-run submit -w pretrain_deepseek-v3 --dtype fp8 --scale 512
 
+
+# Run the reduced FP8 proxy on one 4-GPU VR node
+llmb-run submit -w pretrain_deepseek-v3 --dtype fp8 --scale 4 --proxy
+
 ```
 
 ### Additional SLURM Parameters
@@ -209,7 +224,7 @@ Alternatively, you can run training directly using the launch script. This metho
 ### Command Template
 
 ```shell
-JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [MODEL_SIZE=<size>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
+JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> MBRIDGE_GPU_TYPE=<mbridge_type> [DTYPE=<precision>] [MODEL_SIZE=<size>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
 ```
 
 ### Environment Variables
@@ -218,17 +233,21 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [MODEL_SIZE=<size>] 
 
 - `JOB_TOTAL_GPUS`: Number of GPUs to use
 - `GPU_TYPE`: Type of GPU hardware
+  - `vr` - NVIDIA VR (Vera Rubin) GPUs, validated on VR NVL72 only
   - `gb300` - NVIDIA GB300 GPUs
   - `gb200` - NVIDIA GB200 GPUs
   - `b300` - NVIDIA B300 GPUs
   - `b200` - NVIDIA B200 GPUs
   - `h100` - NVIDIA H100 GPUs
+- `MBRIDGE_GPU_TYPE`: GPU name passed to Megatron-Bridge `--gpu` (set automatically by llmb-run)
+  - Same as `GPU_TYPE`, except `vr` -> `vr200`
 
 **Optional:**
 
 - `DTYPE`: Precision format (default: `bf16`)
   - `bf16` - BFloat16 precision
   - `fp8` - FP8 precision
+  - `nvfp4` - NVFP4 precision (VR, GB300, GB200, B300, and B200)
 - `MODEL_SIZE`: Model variant (fixed: `671b`)
   - `671b` - 671 billion parameter model (only supported size)
 - `ADDITIONAL_SLURM_PARAMS`: Extra `sbatch` flags (e.g. `--nodelist`, `--reservation`), semicolon-separated
@@ -239,13 +258,19 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [MODEL_SIZE=<size>] 
 Train DeepSeek V3 with BF16 precision on 256 GB200 GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=256 GPU_TYPE=gb200 ./launch.sh
+JOB_TOTAL_GPUS=256 GPU_TYPE=gb200 MBRIDGE_GPU_TYPE=gb200 ./launch.sh
 ```
 
-Train on 1024 H100 GPUs:
+Train DeepSeek V3 with BF16 precision on 128 VR GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=1024 GPU_TYPE=h100 ./launch.sh
+JOB_TOTAL_GPUS=128 GPU_TYPE=vr MBRIDGE_GPU_TYPE=vr200 DTYPE=bf16 ./launch.sh
+```
+
+Run the FP8 reduced proxy on 256 H100 GPUs:
+
+```shell
+JOB_TOTAL_GPUS=256 GPU_TYPE=h100 MBRIDGE_GPU_TYPE=h100 DTYPE=fp8 PROXY_WORKLOAD=true ./launch.sh
 ```
 
 # Output Locations
@@ -298,14 +323,14 @@ llmb-run submit -w pretrain_deepseek-v3 --dtype bf16 --scale 256 -p
 
 - Specify job steps to profile:
   - `PROFILE_START_STEP`: start profiling on this job step.
-  * Default: 45
+    - Default: 45
   - `PROFILE_STOP_STEP`: stop profiling on this job step.
-  * Default: 50
+    - Default: 50
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 
@@ -346,15 +371,18 @@ Two proxy configurations are available for performance benchmarking and debuggin
 
 ## 1. Reduced GPU-Count Proxy
 
-Runs a reduced version of the full model on fewer GPUs while maintaining high model TFLOPS. These configurations also support testing NVL72 platforms for GB300/GB200 GPUs.
+Runs a reduced version of the full model on fewer GPUs while maintaining high model TFLOPS. These configurations also support testing NVL72 platforms for VR, GB300, and GB200 GPUs.
 
 Supported configurations:
 
+- **VR:** 4, 8, 16, 32, 64, and 72×N GPUs
 - **GB300:** 4, 8, 16, 32, 64, and 72×N GPUs
 - **GB200:** 4, 8, 16, 32, 64, and 72×N GPUs
 - **B300:** 8, 16, 32, and 64 GPUs
 - **B200:** 8, 16, 32, and 64 GPUs
-- **H100 (fp8 proxy):** 8, 16, 32, 64, 128, 256, and 512 GPUs
+- **H100 (fp8 proxy):** 8, 16, 32, 64, 128, and 256 GPUs
+
+On VR, GB300 and GB200 the proxy uses 16 layers (3 dense, 13 MoE) with 4 experts per expert-parallel rank at every scale. Expert parallelism equals the GPU count up to 64 GPUs (256 experts at 64), is 72 on multiples of 72 (288 experts) and is 64 at other scales above 64, with the remaining GPUs used for data parallelism.
 
 **Example:**
 

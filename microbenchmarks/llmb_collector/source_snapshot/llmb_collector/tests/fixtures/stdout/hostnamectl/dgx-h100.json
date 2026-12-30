@@ -1,0 +1,20 @@
+{
+  "Hostname": "node-001",
+  "StaticHostname": "node-001",
+  "PrettyHostname": null,
+  "DefaultHostname": "localhost",
+  "HostnameSource": "static",
+  "IconName": "computer-server",
+  "Chassis": "server",
+  "Deployment": null,
+  "Location": null,
+  "KernelName": "Linux",
+  "KernelRelease": "5.15.0-88-generic",
+  "KernelVersion": "#98-Ubuntu SMP Mon Oct 2 15:18:56 UTC 2023",
+  "OperatingSystemPrettyName": "Ubuntu 22.04.3 LTS",
+  "OperatingSystemCPEName": null,
+  "OperatingSystemHomeURL": "https://www.ubuntu.com/",
+  "HardwareVendor": "NVIDIA",
+  "HardwareModel": "DGXH100",
+  "ProductUUID": null
+}

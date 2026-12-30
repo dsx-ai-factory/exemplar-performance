@@ -96,6 +96,10 @@ if [[ $GPU_TYPE == "b300" ]] && { [[ $MODEL_SIZE == "70b" ]] || [[ $MODEL_SIZE =
     export NCCL_IB_QPS_PER_CONNECTION=${NCCL_IB_QPS_PER_CONNECTION:-4}
 fi
 
+if [[ $GPU_TYPE == "b200" ]]; then
+    export NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN:-spcx}
+fi
+
 if { [[ $GPU_TYPE == "b300" ]] || [[ $GPU_TYPE == "b200" ]]; } \
     && [[ $MODEL_SIZE == "70b" ]] && [[ $DTYPE == "fp8" ]] \
     && [[ $JOB_TOTAL_GPUS -ge 128 ]]; then
@@ -130,6 +134,17 @@ elif [[ $MODEL_SIZE == 70b ]]; then
 else
     echo "Error: Unsupported MODEL_SIZE: $MODEL_SIZE"
     exit 1
+fi
+
+if [[ $GPU_TYPE == "h100" ]]; then
+    if [[ $MODEL_SIZE != 70b ]]; then
+        echo "Error: H100 supports only MODEL_SIZE=70b (got $MODEL_SIZE)." >&2
+        exit 1
+    fi
+    if [[ $JOB_TOTAL_GPUS -gt 256 ]]; then
+        echo "Error: Llama3.1 70B on H100 supports up to 256 GPUs (got $JOB_TOTAL_GPUS)." >&2
+        exit 1
+    fi
 fi
 
 # H100 runs the older nemo:26.06.01 stack, where checkpointing has not been validated.

@@ -5,22 +5,12 @@ This recipe contains information and scripts to produce performance results for 
 **Supported Model Sizes:**
 
 - `235b` - Qwen3-235B (235 billion parameters, 22 billion active)
-- `30b` - Qwen3-30B (30 billion parameters, 3 billion active)
 
 Configurations use weak scaling methodology (global batch size scales proportionally with GPU count).
 
-FP8 is supported on GB300, GB200, B300, and B200 and uses the MX scaling recipe (`FP8_RECIPE=fp8_mx`, the default on Blackwell). NVFP4 is supported for Qwen3 235B on the same GPUs. H100 runs BF16 only. Where a table lists two precisions (for example `FP8/BF16` or `FP8/NVFP4`), both share the same parallelism configuration.
+FP8 is supported on GB300, GB200, B300, and B200 and uses the MX scaling recipe (`FP8_RECIPE=fp8_mx`, the default on Blackwell). NVFP4 is supported on the same GPUs. Where a table lists two precisions (for example `FP8/BF16` or `FP8/NVFP4`), both share the same parallelism configuration.
 
 ## GB300
-
-### Qwen3 30B
-
-| Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS | GBS  |  GA |
-| :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | :--: | --: |
-| FP8/BF16  |  8   |  4096  |   48   |   1 |   1 |   1 |   8 |   8 | N/A |   8 | 512  |   8 |
-| FP8/BF16  |  16  |  4096  |   48   |   1 |   1 |   1 |   8 |  16 | N/A |   8 | 1024 |   8 |
-| FP8/BF16  |  32  |  4096  |   48   |   1 |   1 |   1 |   8 |  32 | N/A |   8 | 2048 |   8 |
-| FP8/BF16  |  64  |  4096  |   48   |   1 |   1 |   1 |   8 |  64 | N/A |   8 | 4096 |   8 |
 
 ### Qwen3 235B
 
@@ -33,15 +23,6 @@ FP8 is supported on GB300, GB200, B300, and B200 and uses the MX scaling recipe 
 
 ## GB200
 
-### Qwen3 30B
-
-| Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS | GBS  |  GA |
-| :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | :--: | --: |
-| FP8/BF16  |  8   |  4096  |   48   |   1 |   1 |   1 |   8 |   8 | N/A |   4 | 512  |  16 |
-| FP8/BF16  |  16  |  4096  |   48   |   1 |   1 |   1 |   8 |  16 | N/A |   4 | 1024 |  16 |
-| FP8/BF16  |  32  |  4096  |   48   |   1 |   1 |   1 |   8 |  32 | N/A |   4 | 2048 |  16 |
-| FP8/BF16  |  64  |  4096  |   48   |   1 |   1 |   1 |   8 |  64 | N/A |   4 | 4096 |  16 |
-
 ### Qwen3 235B
 
 | Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS |  GBS  |  GA |
@@ -52,15 +33,6 @@ FP8 is supported on GB300, GB200, B300, and B200 and uses the MX scaling recipe 
 | FP8/NVFP4 | 512  |  4096  |   94   |   1 |   8 |   1 |  32 |  64 |   3 |   1 | 16384 | 256 |
 
 ## B300
-
-### Qwen3 30B
-
-| Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS | GBS  |  GA |
-| :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | :--: | --: |
-| FP8/BF16  |  8   |  4096  |   48   |   1 |   1 |   1 |   8 |   8 | N/A |   8 | 512  |   8 |
-| FP8/BF16  |  16  |  4096  |   48   |   1 |   1 |   1 |   8 |  16 | N/A |   8 | 1024 |   8 |
-| FP8/BF16  |  32  |  4096  |   48   |   1 |   1 |   1 |   8 |  32 | N/A |   8 | 2048 |   8 |
-| FP8/BF16  |  64  |  4096  |   48   |   1 |   1 |   1 |   8 |  64 | N/A |   8 | 4096 |   8 |
 
 ### Qwen3 235B
 
@@ -73,40 +45,16 @@ FP8 is supported on GB300, GB200, B300, and B200 and uses the MX scaling recipe 
 
 ## B200
 
-### Qwen3 30B
-
-| Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS | GBS  |  GA |
-| :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | :--: | --: |
-| FP8/BF16  |  8   |  4096  |   48   |   1 |   1 |   1 |   8 |   8 | N/A |   4 | 512  |  16 |
-| FP8/BF16  |  16  |  4096  |   48   |   1 |   1 |   1 |   8 |  16 | N/A |   4 | 1024 |  16 |
-| FP8/BF16  |  32  |  4096  |   48   |   1 |   1 |   1 |   8 |  32 | N/A |   4 | 2048 |  16 |
-| FP8/BF16  |  64  |  4096  |   48   |   1 |   1 |   1 |   8 |  64 | N/A |   4 | 4096 |  16 |
-
 ### Qwen3 235B
 
 | Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS |  GBS  |  GA |
 | :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | :---: | --: |
 | BF16      | 256  |  4096  |   94   |   1 |   8 |   1 |   8 |  32 |   4 |   1 | 8192  | 256 |
 | BF16      | 512  |  4096  |   94   |   1 |   8 |   1 |   8 |  64 |   4 |   1 | 16384 | 256 |
-| FP8/NVFP4 | 256  |  4096  |   94   |   1 |   8 |   1 |   8 |  32 |   3 |   1 | 8192  | 256 |
-| FP8/NVFP4 | 512  |  4096  |   94   |   1 |   8 |   1 |   8 |  64 |   3 |   1 | 16384 | 256 |
-
-## H100
-
-### Qwen3 30B
-
-| Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS | GBS  |  GA |
-| :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | :--: | --: |
-| BF16      |  16  |  4096  |   48   |   1 |   1 |   1 |  16 |  16 | N/A |   1 | 1024 |  64 |
-| BF16      |  32  |  4096  |   48   |   1 |   1 |   1 |  16 |  32 | N/A |   1 | 2048 |  64 |
-| BF16      |  64  |  4096  |   48   |   1 |   1 |   1 |  16 |  64 | N/A |   1 | 4096 |  64 |
-
-### Qwen3 235B
-
-| Precision | GPUs | SeqLen | Layers |  TP |  PP |  CP |  EP |  DP |  VP | MBS |  GBS  |  GA |
-| :-------- | :--: | :----: | :----: | --: | --: | --: | --: | --: | --: | --: | :---: | --: |
-| BF16      | 256  |  4096  |   94   |   2 |   8 |   1 |  32 |  16 |   4 |   1 | 8192  | 512 |
-| BF16      | 512  |  4096  |   94   |   2 |   8 |   1 |  32 |  32 |   4 |   1 | 16384 | 512 |
+| FP8       | 256  |  4096  |   94   |   1 |   8 |   1 |   8 |  32 |   3 |   1 | 8192  | 256 |
+| FP8       | 512  |  4096  |   94   |   1 |   8 |   1 |   8 |  64 |   3 |   1 | 16384 | 256 |
+| NVFP4     | 256  |  4096  |   94   |   1 |   8 |   1 |   8 |  32 |   2 |   1 | 8192  | 256 |
+| NVFP4     | 512  |  4096  |   94   |   1 |   8 |   1 |   8 |  64 |   2 |   1 | 16384 | 256 |
 
 # Performance Measurement and Analysis
 
@@ -214,13 +162,10 @@ The easiest way to run benchmarks is using the llmb-run launcher tool. This meth
 cd $LLMB_INSTALL
 
 # Run a benchmark with llmb-run (235b model)
-llmb-run submit -w pretrain_qwen3 -s 235b --dtype bf16 --scale 64
-
-# Run a benchmark with llmb-run (30b model)
-llmb-run submit -w pretrain_qwen3 -s 30b --dtype bf16 --scale 8
+llmb-run submit -w pretrain_qwen3 -s 235b --dtype bf16 --scale 256
 
 # Example with different scale
-llmb-run submit -w pretrain_qwen3 -s 235b --dtype bf16 --scale 256
+llmb-run submit -w pretrain_qwen3 -s 235b --dtype bf16 --scale 512
 
 ```
 
@@ -279,32 +224,24 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [MODEL_SIZE=<size>] 
   - `gb200` - NVIDIA GB200 GPUs
   - `b300` - NVIDIA B300 GPUs
   - `b200` - NVIDIA B200 GPUs
-  - `h100` - NVIDIA H100 GPUs
 
 **Optional:**
 
 - `DTYPE`: Precision format (default: `bf16`)
   - `bf16` - BFloat16 precision
   - `fp8` - FP8 precision, GB300/GB200/B300/B200 only
-  - `nvfp4` - NVFP4 precision, `235b` on GB300/GB200/B300/B200 only
+  - `nvfp4` - NVFP4 precision, GB300/GB200/B300/B200 only
 - `MODEL_SIZE`: Model variant (default: `235b`)
   - `235b` - 235 billion parameter model (22 billion active)
-  - `30b` - 30 billion parameter model (3 billion active)
 - `ADDITIONAL_SLURM_PARAMS`: Extra `sbatch` flags (e.g. `--nodelist`, `--reservation`), semicolon-separated
   - Example: `"nodelist=node001,node002;reservation=my_reservation;exclusive"`
 
 ### Example Commands
 
-Train Qwen3 235b with BF16 precision on 64 GB200 GPUs:
+Train Qwen3 235b with BF16 precision on 256 GB200 GPUs:
 
 ```shell
-JOB_TOTAL_GPUS=64 GPU_TYPE=gb200 MODEL_SIZE=235b ./launch.sh
-```
-
-Train Qwen3-30B with BF16 precision on 8 GB200 GPUs:
-
-```shell
-JOB_TOTAL_GPUS=8 GPU_TYPE=gb200 MODEL_SIZE=30b ./launch.sh
+JOB_TOTAL_GPUS=256 GPU_TYPE=gb200 MODEL_SIZE=235b ./launch.sh
 ```
 
 # Output Locations
@@ -357,14 +294,14 @@ llmb-run submit -w pretrain_qwen3 -s 235b --dtype bf16 --scale 256 -p
 
 - Specify job steps to profile:
   - `PROFILE_START_STEP`: start profiling on this job step.
-  * Default: 45
+    - Default: 45
   - `PROFILE_STOP_STEP`: stop profiling on this job step.
-  * Default: 50
+    - Default: 50
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 

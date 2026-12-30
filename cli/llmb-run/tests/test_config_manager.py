@@ -4,6 +4,7 @@
 import dataclasses
 import os
 import pathlib
+import shutil
 
 import pytest
 
@@ -391,10 +392,10 @@ slurm:
     assert config.slurm.partition("cpu") == "gpuq"
 
 
-def _write_kubernetes_cluster_config(tmp_path, kubeconfig):
+def _write_kubernetes_cluster_config(tmp_path, kubeconfig, install_path="/install"):
     kubeconfig_line = f"  kubeconfig: {kubeconfig}\n" if kubeconfig else ""
     (tmp_path / "cluster_config.yaml").write_text(
-        "launcher:\n  llmb_repo: /repo\n  llmb_install: /install\n  gpu_type: gb300\n"
+        f"launcher:\n  llmb_repo: /repo\n  llmb_install: {install_path}\n  gpu_type: gb300\n"
         "execution_target: kubernetes\n"
         f"kubernetes:\n  namespace: ns\n{kubeconfig_line}"
     )
@@ -420,6 +421,24 @@ def test_ambient_kubeconfig_is_left_alone_when_none_is_configured(tmp_path, monk
     get_cluster_config()
 
     assert os.environ["KUBECONFIG"] == "/ambient/default"
+
+
+@pytest.mark.parametrize("client_on_path", [False, True])
+def test_nvcrectl_falls_back_to_install_bin(tmp_path, monkeypatch, client_on_path):
+    _write_kubernetes_cluster_config(tmp_path, None, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    managed = bin_dir / "nvcrectl"
+    managed.touch(mode=0o755)
+    external = tmp_path / "nvcrectl"
+    if client_on_path:
+        external.touch(mode=0o755)
+
+    get_cluster_config()
+
+    assert shutil.which("nvcrectl") == str(external if client_on_path else managed)
 
 
 def test_invalid_target_is_rejected_for_cluster_config():

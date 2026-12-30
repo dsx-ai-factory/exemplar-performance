@@ -3,6 +3,7 @@
 
 //! Native replay for finalized shell-command action streams (`tasktrace-cpu-trace.v1` and its earlier ids).
 
+use crate::step_range::StepRange;
 use crate::timebase;
 use serde_json::{json, Map, Number, Value};
 use std::ffi::OsString;
@@ -57,6 +58,23 @@ impl TaskTraceTrace {
         self.actions.len()
     }
 
+    /// Keep only the actions whose `action_index` is in `range`.
+    pub fn select_steps(mut self, range: StepRange) -> Result<Self, ReplayError> {
+        self.actions
+            .retain(|action| range.contains(action["action_index"].as_u64().unwrap_or_default()));
+        if range.is_bounded()
+            && self
+                .actions
+                .iter()
+                .all(|action| source_status(action) == "skipped_not_executed")
+        {
+            return Err(ReplayError(format!(
+                "{range} contain no source-executed actions"
+            )));
+        }
+        Ok(self)
+    }
+
     /// Whether the actions carry their recorded timestamps; read_trace allows all or none, and a
     /// trace scrubbed for publication has none.
     fn has_timestamps(&self) -> bool {
@@ -101,7 +119,9 @@ impl TaskTraceTrace {
 
     /// Variables the source's tool commands ran with: the recorded `command_env`, or for traces
     /// captured before it existed, the agent's configured `env`. Returns the field used.
-    fn command_env(&self) -> Result<(Option<&'static str>, Vec<(String, String)>), ReplayError> {
+    pub(crate) fn command_env(
+        &self,
+    ) -> Result<(Option<&'static str>, Vec<(String, String)>), ReplayError> {
         let environment = self.header.get("environment").and_then(Value::as_object);
         for field in ["command_env", "env"] {
             match environment.and_then(|environment| environment.get(field)) {
@@ -303,9 +323,10 @@ struct OrphanAdoption {
 }
 
 impl OrphanAdoption {
+    /// Active when the replay is a child subreaper or the first process of a PID namespace.
     fn detect() -> Self {
         Self {
-            active: is_child_subreaper(),
+            active: is_child_subreaper() || std::process::id() == 1,
             ..Self::default()
         }
     }
@@ -391,7 +412,8 @@ impl OrphanAdoption {
     fn report(&self) -> Option<Value> {
         self.active.then(|| {
             json!({
-                "child_subreaper": true,
+                "child_subreaper": is_child_subreaper(),
+                "pid_namespace_init": std::process::id() == 1,
                 "exited_helpers_reaped": self.reaped,
                 "helpers_killed_after_last_action": self.killed,
             })
@@ -600,7 +622,6 @@ pub fn replay_trace_with_loop_sync(
     timeout_sec: Option<f64>,
     loop_sync_dir: Option<&Path>,
 ) -> Result<Value, ReplayError> {
-    let pacing = crate::pacing::canonical(pacing);
     if !matches!(pacing, "recorded" | "unpaced") {
         return Err(ReplayError(format!("unsupported pacing mode: {pacing:?}")));
     }
@@ -795,12 +816,13 @@ struct Cli {
     pacing: String,
     timeout_sec: Option<f64>,
     loop_sync_dir: Option<PathBuf>,
+    step_range: StepRange,
 }
 
 fn usage(program: &str, output: &mut dyn io::Write) {
     let _ = writeln!(
         output,
-        "usage: {program} [-h] --output OUTPUT [--cwd CWD] [--pacing {{recorded,unpaced}}] [--timeout-sec TIMEOUT_SEC] [--loop-sync-dir LOOP_SYNC_DIR] trace"
+        "usage: {program} [-h] --output OUTPUT [--cwd CWD] [--pacing {{recorded,unpaced}}] [--timeout-sec TIMEOUT_SEC] [--loop-sync-dir LOOP_SYNC_DIR] [--from-step FROM_STEP] [--through-step THROUGH_STEP] trace"
     );
 }
 
@@ -828,6 +850,10 @@ fn help(program: &str) {
     println!(
         "                        files in this directory (unpaced; the trace's actions need after_llm_index)."
     );
+    println!("  --from-step FROM_STEP");
+    println!("                        Replay only actions from this action_index onward.");
+    println!("  --through-step THROUGH_STEP");
+    println!("                        Replay only actions up to and including this action_index.");
 }
 
 fn cli_error(program: &str, message: impl std::fmt::Display) -> i32 {
@@ -855,6 +881,7 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<Cli>, String> {
     let mut pacing = "recorded".to_owned();
     let mut timeout_sec = None;
     let mut loop_sync_dir = None;
+    let mut step_range = StepRange::default();
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
@@ -885,6 +912,10 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<Cli>, String> {
                     "--loop-sync-dir",
                 )?))
             }
+            option @ ("--from-step" | "--through-step") => step_range.set(
+                option,
+                &option_value(arguments, &mut index, option)?.to_string_lossy(),
+            )?,
             value if value.starts_with('-') => {
                 return Err(format!("unrecognized arguments: {value}"))
             }
@@ -896,14 +927,19 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<Cli>, String> {
     let trace = trace.ok_or_else(|| "the following arguments are required: trace".to_owned())?;
     let output =
         output.ok_or_else(|| "the following arguments are required: --output".to_owned())?;
-    let pacing = crate::pacing::canonical(&pacing).to_owned();
     if !matches!(pacing.as_str(), "recorded" | "unpaced") {
         return Err(format!(
-            "argument --pacing: invalid choice: {pacing:?} (choose from 'recorded', 'unpaced')"
+            "argument --pacing: invalid choice: {pacing:?} (choose from 'recorded', 'unpaced'){}",
+            crate::pacing::former_name_note(&pacing)
         ));
     }
     if timeout_sec.is_some_and(|value| !value.is_finite() || value <= 0.0) {
         return Err("--timeout-sec must be positive".into());
+    }
+    if loop_sync_dir.is_some() && step_range.is_bounded() {
+        return Err(
+            "--loop-sync-dir follows the whole agent loop and cannot replay a step range".into(),
+        );
     }
     Ok(Some(Cli {
         trace,
@@ -912,6 +948,7 @@ fn parse_cli(arguments: &[OsString]) -> Result<Option<Cli>, String> {
         pacing,
         timeout_sec,
         loop_sync_dir,
+        step_range: step_range.validate()?,
     }))
 }
 
@@ -924,18 +961,23 @@ pub fn main(arguments: &[OsString], public_program: &str) -> i32 {
         }
         Err(error) => return cli_error(public_program, error),
     };
-    let report = match read_trace(&arguments.trace).and_then(|trace| {
-        replay_trace_with_loop_sync(
-            &trace,
-            &arguments.cwd,
-            &arguments.pacing,
-            arguments.timeout_sec,
-            arguments.loop_sync_dir.as_deref(),
-        )
-    }) {
+    let mut report = match read_trace(&arguments.trace)
+        .and_then(|trace| trace.select_steps(arguments.step_range))
+        .and_then(|trace| {
+            replay_trace_with_loop_sync(
+                &trace,
+                &arguments.cwd,
+                &arguments.pacing,
+                arguments.timeout_sec,
+                arguments.loop_sync_dir.as_deref(),
+            )
+        }) {
         Ok(report) => report,
         Err(error) => return cli_error(public_program, error),
     };
+    if arguments.step_range.is_bounded() {
+        report["step_range"] = json!(arguments.step_range);
+    }
     if let Some(parent) = arguments
         .output
         .parent()
@@ -983,6 +1025,7 @@ fn display_report_value(value: &Value) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::num::NonZeroU64;
 
     fn trace(actions: &[Value]) -> (tempfile::TempDir, TaskTraceTrace) {
         let directory = tempfile::tempdir().unwrap();
@@ -1276,6 +1319,24 @@ mod tests {
     }
 
     #[test]
+    fn headers_with_or_without_a_runtime_image_replay_alike() {
+        let runtime_image = json!({"runtime": "openshell", "image": "tasktrace-capture-openshell/task:abc",
+                                   "base_image": "task:1", "future_key": {"nested": [1]}});
+        for environment in [
+            json!({"action_timeout_sec": 5.0, "command_env": {"HOME": "/sandbox"}, "runtime_image": runtime_image}),
+            json!({"action_timeout_sec": 5.0, "command_env": {"HOME": "/sandbox"}}),
+            json!({"action_timeout_sec": 5.0, "command_env": {"HOME": "/sandbox"}, "runtime_image": null}),
+        ] {
+            let (directory, trace) = trace_with_environment(
+                environment.clone(),
+                &[action(1, "test \"$HOME\" = /sandbox", 1.0, 1.01)],
+            );
+            let report = replay_trace(&trace, directory.path(), "unpaced", None).unwrap();
+            assert_eq!(report["actions"][0]["returncode"], 0, "{environment}");
+        }
+    }
+
+    #[test]
     fn rejects_non_string_command_env_values() {
         let (directory, trace) = trace_with_environment(
             json!({"action_timeout_sec": 5.0, "command_env": {"N": 1}}),
@@ -1318,5 +1379,56 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("finalize the TaskTrace trace"));
+    }
+
+    #[test]
+    fn step_range_keeps_the_actions_with_those_indexes() {
+        let (directory, source) = trace(&[
+            untimed(1, "printf a >> log"),
+            untimed(3, "printf b >> log"),
+            untimed(4, "printf c >> log"),
+        ]);
+        let range = |from_step, through_step| StepRange {
+            from_step: NonZeroU64::new(from_step),
+            through_step: NonZeroU64::new(through_step),
+        };
+        let selected = source.clone().select_steps(range(2, 3)).unwrap();
+        replay_trace(&selected, directory.path(), "unpaced", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.path().join("log")).unwrap(),
+            "b"
+        );
+        assert_eq!(
+            source
+                .clone()
+                .select_steps(range(0, 0))
+                .unwrap()
+                .action_count(),
+            3
+        );
+        assert_eq!(
+            source.select_steps(range(5, 0)).unwrap_err().to_string(),
+            "steps 5 through the end contain no source-executed actions"
+        );
+
+        let parse = |extra: &[&str]| {
+            let values = ["t.jsonl", "--output", "r.json"].iter().chain(extra);
+            parse_cli(&values.map(OsString::from).collect::<Vec<_>>())
+        };
+        let cli = parse(&["--from-step", "2", "--through-step", "3"]);
+        assert_eq!(cli.unwrap().unwrap().step_range, range(2, 3));
+        for (extra, error) in [
+            (&["--from-step", "0"][..], "invalid value for --from-step"),
+            (
+                &["--from-step", "4", "--through-step", "3"],
+                "from step 4 is after through step 3",
+            ),
+            (
+                &["--from-step", "2", "--loop-sync-dir", "sync"],
+                "cannot replay a step range",
+            ),
+        ] {
+            assert!(parse(extra).unwrap_err().contains(error), "{extra:?}");
+        }
     }
 }

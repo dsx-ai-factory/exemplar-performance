@@ -11,6 +11,9 @@
 mod atif_replay;
 #[path = "../src/pacing.rs"]
 mod pacing;
+#[path = "../src/step_range.rs"]
+#[allow(dead_code)]
+mod step_range;
 #[path = "../src/timebase.rs"]
 mod timebase;
 

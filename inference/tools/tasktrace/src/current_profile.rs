@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read-only profiling inside the controller's current cgroup-v2 container.
+//! Read-only profiling inside the controller's current container.
 //!
 //! This backend cannot create or enforce an allocation.  It observes the
 //! scheduler-created cgroup, validates that allocation and process scope stay
 //! stable, and reports task-scoped CPU only when the caller explicitly asserts
 //! a fresh exclusive container.
 
+use crate::enroot_runtime::executable_file;
 use crate::timebase::monotonic_ns;
-use serde::Serialize;
+use crate::transcript_replay::{get_rusage, timeval_seconds, CpuUsage};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -20,7 +22,6 @@ use std::fs;
 use std::io::{self, Read};
 use std::mem;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -29,6 +30,12 @@ use std::time::{Duration, Instant};
 
 const PROC_SELF_CGROUP: &str = "/proc/self/cgroup";
 const PROC_SELF_MOUNTINFO: &str = "/proc/self/mountinfo";
+const PROC_ROOT: &str = "/proc";
+/// Hidden native dispatch run as the first process of the PID namespace this backend creates.
+pub(crate) const NAMESPACE_INTERNAL_COMMAND: &str = "__current-namespace";
+const NAMESPACE_EVIDENCE_FILE: &str = "pid_namespace.json";
+/// `flags` bit of /proc/<pid>/stat marking a kernel thread.
+const PF_KTHREAD: u64 = 0x0020_0000;
 const SCOPE_OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
 const PROCESS_GROUP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const KUBERNETES_IDENTITY_ENV: &[&str] = &[
@@ -105,6 +112,76 @@ pub(crate) struct CurrentProfileConfig {
     /// Make the measured command a child subreaper so helpers its actions orphan stay in its process
     /// tree. Trace replays only: ATIF replays keep long-lived session children.
     pub(crate) adopt_orphans: bool,
+    /// Where the measured command gets a private process list.
+    pub(crate) pid_namespace: PidNamespaceRequest,
+    /// Directories covered by an empty read-only tmpfs in the created namespace.
+    pub(crate) hide_paths: Vec<PathBuf>,
+}
+
+/// Where the measured command gets a private process list (PID namespace).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PidNamespaceRequest {
+    /// The container's own list when it has one, a created namespace when it shares the node's.
+    Auto,
+    /// Always run the measured command as the first process of a created PID and mount namespace.
+    New,
+    /// Use the container's own list; refuse a container that shares the node's.
+    Container,
+}
+
+impl PidNamespaceRequest {
+    const ALL: [Self; 3] = [Self::Auto, Self::New, Self::Container];
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|request| request.as_str() == value)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::New => "new",
+            Self::Container => "container",
+        }
+    }
+
+    pub(crate) fn choices() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
+/// Whether the measured command runs as PID 1 of a namespace created for it.
+fn resolve_pid_namespace(
+    request: PidNamespaceRequest,
+    shares_node_process_list: bool,
+) -> Result<bool, CurrentProfileError> {
+    match (request, shares_node_process_list) {
+        (PidNamespaceRequest::New, _) | (PidNamespaceRequest::Auto, true) => Ok(true),
+        (PidNamespaceRequest::Auto | PidNamespaceRequest::Container, false) => Ok(false),
+        (PidNamespaceRequest::Container, true) => Err(CurrentProfileError::new(
+            "--pid-namespace container: this container shares the node's process list (kernel \
+             threads are visible), so the replay would see and could signal every process on the \
+             node; `profile trace` takes --pid-namespace auto or new, and `profile atif` needs a \
+             container with a process list of its own (such as a Kubernetes pod)",
+        )),
+    }
+}
+
+/// Field `index` of /proc/<pid>/stat after "pid (comm) ": 0 state, 1 parent PID, 6 flags.
+fn stat_field<T: std::str::FromStr>(stat_path: &Path, index: usize) -> Option<T> {
+    let stat = fs::read_to_string(stat_path).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(index)?
+        .parse()
+        .ok()
+}
+
+/// Whether this procfs shows the node's process list (its kernel threads are visible).
+fn node_process_list_visible(proc_root: &Path) -> bool {
+    stat_field::<u64>(&proc_root.join("2/stat"), 6).is_some_and(|flags| flags & PF_KTHREAD != 0)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -381,6 +458,172 @@ pub(crate) fn resolve_current_cgroup() -> Result<CgroupV2Location, CurrentProfil
     resolve_current_cgroup_from(Path::new(PROC_SELF_CGROUP), Path::new(PROC_SELF_MOUNTINFO))
 }
 
+/// Where a run's process scope and CPU accounting come from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Scope {
+    /// The container's cgroup v2: membership polling and its `cpu.stat`.
+    Cgroup(CgroupV2Location),
+    /// A cgroup-v1 node: this container's own procfs.
+    ContainerProcfs {
+        proc_root: PathBuf,
+        cgroup_membership: Vec<String>,
+    },
+    /// The PID namespace created for the measured command, listed through its first process.
+    Namespace {
+        reason: &'static str,
+        cgroup_membership: Vec<String>,
+    },
+}
+
+const CGROUP_V1_REASON: &str =
+    "this container has no cgroup-v2 membership (a cgroup-v1 node), so no task-scoped CPU accounting exists";
+const CREATED_NAMESPACE_REASON: &str =
+    "the replay runs in a PID namespace created inside this container, whose cgroup also counts processes outside that namespace";
+/// The `cpu_accounting` of a run without task-scoped cgroup accounting.
+const REAPED_PROCESSES: &str = "reaped-processes";
+
+impl Scope {
+    fn location(&self) -> Option<&CgroupV2Location> {
+        match self {
+            Self::Cgroup(location) => Some(location),
+            Self::ContainerProcfs { .. } | Self::Namespace { .. } => None,
+        }
+    }
+
+    fn cpu_accounting(&self) -> &'static str {
+        if self.location().is_some() {
+            "cgroup-v2"
+        } else {
+            REAPED_PROCESSES
+        }
+    }
+
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Cgroup(_) => None,
+            Self::ContainerProcfs { .. } => Some(CGROUP_V1_REASON),
+            Self::Namespace { reason, .. } => Some(reason),
+        }
+    }
+
+    fn cgroup_membership(&self) -> Option<&[String]> {
+        match self {
+            Self::Cgroup(_) => None,
+            Self::ContainerProcfs {
+                cgroup_membership, ..
+            }
+            | Self::Namespace {
+                cgroup_membership, ..
+            } => Some(cgroup_membership),
+        }
+    }
+
+    /// How process scope is observed during the measured window.
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Cgroup(_) => "in-window-cgroup-membership-polling+kernel-read-only-cgroup-v2",
+            Self::ContainerProcfs { .. } => "in-window-container-procfs-polling",
+            Self::Namespace { .. } => "in-window-created-pid-namespace-procfs-polling",
+        }
+    }
+
+    /// Process IDs in scope at a run's endpoints; none for a created namespace.
+    fn endpoint_pids(&self) -> Result<Vec<u32>, CurrentProfileError> {
+        match self {
+            Self::Cgroup(location) => cgroup_pids(&location.path),
+            Self::ContainerProcfs { proc_root, .. } => procfs_pids(proc_root),
+            Self::Namespace { .. } => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The scope of a run: cgroup v2, this container's procfs, or the created namespace.
+fn resolve_scope(
+    proc_self_cgroup: &Path,
+    proc_self_mountinfo: &Path,
+    proc_root: &Path,
+    create_namespace: bool,
+) -> Result<Scope, CurrentProfileError> {
+    let text = fs::read_to_string(proc_self_cgroup).map_err(|error| {
+        CurrentProfileError::new(format!(
+            "unable to read cgroup membership from {}: {error}",
+            proc_self_cgroup.display()
+        ))
+    })?;
+    let cgroup_membership = text.lines().map(ToOwned::to_owned).collect::<Vec<_>>();
+    let cgroup_v2 = text.lines().any(|line| line.starts_with("0::"));
+    if create_namespace {
+        let reason = if cgroup_v2 {
+            CREATED_NAMESPACE_REASON
+        } else {
+            CGROUP_V1_REASON
+        };
+        return Ok(Scope::Namespace {
+            reason,
+            cgroup_membership,
+        });
+    }
+    if !cgroup_v2 {
+        return Ok(Scope::ContainerProcfs {
+            proc_root: proc_root.to_path_buf(),
+            cgroup_membership,
+        });
+    }
+    resolve_current_cgroup_from(proc_self_cgroup, proc_self_mountinfo).map(Scope::Cgroup)
+}
+
+/// What a current-container profile is judged on: average CPU or wall time.
+pub(crate) struct ValidityGate {
+    /// The `measurement_validity` field that must be true.
+    pub(crate) field: &'static str,
+    pub(crate) profiler_id: &'static str,
+    pub(crate) invalid_reason: &'static str,
+}
+
+/// The gate of a current-container report, by the CPU accounting its `measurement_validity` records.
+pub(crate) fn validity_gate(measurement_validity: Option<&Value>) -> ValidityGate {
+    let accounting = measurement_validity
+        .and_then(|validity| validity.get("cpu_accounting"))
+        .and_then(Value::as_str);
+    if accounting == Some(REAPED_PROCESSES) {
+        ValidityGate {
+            field: "valid_for_wall_time_reporting",
+            profiler_id: "current-container-scope",
+            invalid_reason: "current-container measurement is not valid for wall-time reporting",
+        }
+    } else {
+        ValidityGate {
+            field: "valid_for_average_cpu_reporting",
+            profiler_id: "current-container-cgroup-cpu",
+            invalid_reason: "current-container measurement is not valid for average CPU reporting",
+        }
+    }
+}
+
+/// Marks a current-container report cancelled, so neither validity gate holds.
+pub(crate) fn mark_cancelled(report: &mut Value) {
+    if let Some(validity) = report
+        .get_mut("measurement_validity")
+        .and_then(Value::as_object_mut)
+    {
+        for field in [
+            "valid_for_average_cpu_reporting",
+            "valid_for_wall_time_reporting",
+        ] {
+            validity.insert(field.to_owned(), Value::Bool(false));
+        }
+        validity.insert("cancelled".to_owned(), Value::Bool(true));
+    }
+    if let Some(report) = report.as_object_mut() {
+        let cancellation = report
+            .entry("cancellation".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(cancellation) = cancellation.as_object_mut() {
+            cancellation.insert("requested".to_owned(), Value::Bool(true));
+        }
+    }
+}
+
 pub(crate) fn read_cpu_stat(
     path: &Path,
 ) -> Result<(String, BTreeMap<String, u64>), CurrentProfileError> {
@@ -413,10 +656,18 @@ pub(crate) fn read_cpu_stat(
     Ok((raw, stats))
 }
 
+/// A `cpu.stat` read, timed at its midpoint.
+struct CpuStatSnapshot {
+    raw: String,
+    stats: BTreeMap<String, u64>,
+    at_ns: u64,
+    read_duration_ns: u64,
+}
+
 fn read_timed_cpu_stat_with(
     path: &Path,
     mut clock: impl FnMut() -> u64,
-) -> Result<(String, BTreeMap<String, u64>, u64, u64), CurrentProfileError> {
+) -> Result<CpuStatSnapshot, CurrentProfileError> {
     let started = clock();
     let (raw, stats) = read_cpu_stat(path)?;
     let finished = clock();
@@ -425,13 +676,24 @@ fn read_timed_cpu_stat_with(
             "monotonic clock moved backward while reading cgroup CPU statistics",
         )
     })?;
-    Ok((raw, stats, started + duration / 2, duration))
+    Ok(CpuStatSnapshot {
+        raw,
+        stats,
+        at_ns: started + duration / 2,
+        read_duration_ns: duration,
+    })
 }
 
-fn read_timed_cpu_stat(
-    path: &Path,
-) -> Result<(String, BTreeMap<String, u64>, u64, u64), CurrentProfileError> {
-    read_timed_cpu_stat_with(path, monotonic_ns)
+/// A measured-window endpoint: a timed `cpu.stat` read with cgroup v2, else the monotonic clock.
+fn window_endpoint(scope: &Scope) -> Result<(Option<CpuStatSnapshot>, u64), CurrentProfileError> {
+    let snapshot = scope
+        .location()
+        .map(|location| read_timed_cpu_stat_with(&location.path.join("cpu.stat"), monotonic_ns))
+        .transpose()?;
+    let at_ns = snapshot
+        .as_ref()
+        .map_or_else(monotonic_ns, |snapshot| snapshot.at_ns);
+    Ok((snapshot, at_ns))
 }
 
 pub(crate) fn parse_cpu_max(value: Option<&str>) -> Result<Option<f64>, CurrentProfileError> {
@@ -543,6 +805,17 @@ fn parse_cpuset(value: &str) -> Result<Vec<u32>, CurrentProfileError> {
     Ok(ids.into_iter().collect())
 }
 
+/// User and system CPU of every descendant this process has reaped.
+fn reaped_children_cpu() -> Result<CpuUsage, CurrentProfileError> {
+    let usage = get_rusage(libc::RUSAGE_CHILDREN).map_err(|error| {
+        CurrentProfileError::new(format!("unable to read reaped-process CPU use: {error}"))
+    })?;
+    Ok(CpuUsage {
+        user_sec: timeval_seconds(usage.ru_utime),
+        system_sec: timeval_seconds(usage.ru_stime),
+    })
+}
+
 fn process_affinity() -> Result<Vec<u32>, CurrentProfileError> {
     let mut set = unsafe { mem::zeroed::<libc::cpu_set_t>() };
     let result = unsafe {
@@ -558,12 +831,7 @@ fn process_affinity() -> Result<Vec<u32>, CurrentProfileError> {
             io::Error::last_os_error()
         )));
     }
-    let mut ids = Vec::new();
-    for cpu in 0..libc::CPU_SETSIZE as usize {
-        if unsafe { libc::CPU_ISSET(cpu, &set) } {
-            ids.push(cpu as u32);
-        }
-    }
+    let ids = crate::run_host::cpu_set_ids(&set);
     if ids.is_empty() {
         return Err(CurrentProfileError::new(
             "current process CPU affinity is empty",
@@ -621,6 +889,21 @@ pub(crate) fn read_allocation_state(
     location: &CgroupV2Location,
 ) -> Result<AllocationState, CurrentProfileError> {
     read_allocation_state_with_affinity(location, process_affinity()?)
+}
+
+/// Without a cgroup-v2 scope the observable allocation is the process CPU affinity alone.
+fn read_run_allocation(scope: &Scope) -> Result<AllocationState, CurrentProfileError> {
+    match scope.location() {
+        Some(location) => read_allocation_state(location),
+        None => Ok(AllocationState {
+            cpu_max: None,
+            cpu_max_hierarchy: Vec::new(),
+            quota_cores: None,
+            cpuset: None,
+            cpuset_ids: Vec::new(),
+            affinity_ids: process_affinity()?,
+        }),
+    }
 }
 
 fn capacity(
@@ -765,14 +1048,50 @@ fn visible_cgroup_filesystems_read_only(
     Ok(true)
 }
 
+fn parent_pid_in(proc_root: &Path, pid: u32) -> Option<u32> {
+    stat_field(&proc_root.join(pid.to_string()).join("stat"), 1)
+}
+
 fn parent_pid(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let closing = stat.rfind(')')?;
-    let fields = stat
-        .get(closing + 2..)?
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    fields.get(1)?.parse().ok()
+    parent_pid_in(Path::new(PROC_ROOT), pid)
+}
+
+/// Process IDs listed by a procfs.
+fn procfs_pids(proc_root: &Path) -> Result<Vec<u32>, CurrentProfileError> {
+    let entries = fs::read_dir(proc_root).map_err(|error| {
+        CurrentProfileError::new(format!(
+            "unable to list processes in {}: {error}",
+            proc_root.display()
+        ))
+    })?;
+    let mut pids = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            CurrentProfileError::new(format!(
+                "unable to list processes in {}: {error}",
+                proc_root.display()
+            ))
+        })?;
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        {
+            pids.insert(pid);
+        }
+    }
+    Ok(pids.into_iter().collect())
+}
+
+/// The first child of `pid`: the namespace's first process when `pid` is the `unshare` that made it.
+fn first_child(pid: u32) -> Option<u32> {
+    if let Ok(children) = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+        return children.split_whitespace().next()?.parse().ok();
+    }
+    procfs_pids(Path::new(PROC_ROOT))
+        .ok()?
+        .into_iter()
+        .find(|candidate| parent_pid(*candidate) == Some(pid))
 }
 
 fn ancestor_pids(pid: u32) -> BTreeSet<u32> {
@@ -789,12 +1108,7 @@ fn ancestor_pids(pid: u32) -> BTreeSet<u32> {
 
 fn process_details(pids: &[u32]) -> Vec<Value> {
     pids.iter()
-        .map(|pid| {
-            let name = fs::read_to_string(format!("/proc/{pid}/comm"))
-                .ok()
-                .map(|value| value.trim().to_owned());
-            json!({"pid": pid, "name": name})
-        })
+        .map(|pid| json!({"pid": pid, "name": process_name(Path::new(PROC_ROOT), *pid)}))
         .collect()
 }
 
@@ -815,17 +1129,30 @@ enum Ancestry {
     Vanished,
 }
 
-fn process_exists(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+fn process_exists(proc_root: &Path, pid: u32) -> bool {
+    proc_root.join(pid.to_string()).exists()
+}
+
+/// How long an unreadable PID namespace gets to show that its first process is exiting.
+const NAMESPACE_EXIT_GRACE: Duration = Duration::from_millis(50);
+
+/// Whether `pid` is still running: listed in /proc and neither a zombie nor dead.
+fn process_running(pid: u32) -> bool {
+    stat_field::<String>(Path::new(&format!("/proc/{pid}/stat")), 0)
+        .is_some_and(|state| !matches!(state.as_str(), "Z" | "X" | "x"))
 }
 
 /// Walks of a chain broken by an exiting ancestor before the process is left unattributed.
 const ANCESTRY_WALK_ATTEMPTS: usize = 3;
 
-/// Relate `pid` to the measured command `root` by its parent chain. A pid gone mid-walk is
-/// `Vanished`, not `Unrelated`: replays fork many helpers that exit within milliseconds.
-fn classify_ancestry(pid: u32, root: Option<u32>) -> (Ancestry, Vec<u32>) {
-    classify_ancestry_with(pid, root, parent_pid, process_exists)
+/// Relate `pid` to the measured command `root` by its parent chain in `proc_root`.
+fn classify_ancestry(proc_root: &Path, pid: u32, root: Option<u32>) -> (Ancestry, Vec<u32>) {
+    classify_ancestry_with(
+        pid,
+        root,
+        |candidate| parent_pid_in(proc_root, candidate),
+        |candidate| process_exists(proc_root, candidate),
+    )
 }
 
 /// `classify_ancestry` over injectable /proc lookups. Only a chain that ends at pid 0 (or loops)
@@ -864,17 +1191,21 @@ fn classify_ancestry_with(
     (Ancestry::Vanished, Vec::new())
 }
 
-fn process_name(pid: u32) -> Option<String> {
-    fs::read_to_string(format!("/proc/{pid}/comm"))
+fn process_name(proc_root: &Path, pid: u32) -> Option<String> {
+    fs::read_to_string(proc_root.join(pid.to_string()).join("comm"))
         .ok()
         .map(|value| value.trim().to_owned())
 }
 
 #[derive(Debug)]
 struct ScopeObservation<'a> {
-    expected_location: &'a CgroupV2Location,
+    scope: &'a Scope,
     proc_self_cgroup: &'a Path,
     proc_self_mountinfo: &'a Path,
+    /// The created namespace's first process (its host PID), once seen.
+    namespace_init_host_pid: Option<u32>,
+    namespace_ended: bool,
+    namespace_samples: u64,
     controller_ancestry: BTreeSet<u32>,
     samples: u64,
     first_sample_ns: Option<u64>,
@@ -890,15 +1221,14 @@ struct ScopeObservation<'a> {
 }
 
 impl<'a> ScopeObservation<'a> {
-    fn new(
-        expected_location: &'a CgroupV2Location,
-        proc_self_cgroup: &'a Path,
-        proc_self_mountinfo: &'a Path,
-    ) -> Self {
+    fn new(scope: &'a Scope, proc_self_cgroup: &'a Path, proc_self_mountinfo: &'a Path) -> Self {
         Self {
-            expected_location,
+            scope,
             proc_self_cgroup,
             proc_self_mountinfo,
+            namespace_init_host_pid: None,
+            namespace_ended: false,
+            namespace_samples: 0,
             controller_ancestry: ancestor_pids(std::process::id()),
             samples: 0,
             first_sample_ns: None,
@@ -925,7 +1255,7 @@ impl<'a> ScopeObservation<'a> {
         let now = monotonic_ns();
         if let Some(previous) = self.last_sample_ns {
             let Some(gap) = now.checked_sub(previous) else {
-                self.record_error("monotonic clock moved backward during cgroup scope observation");
+                self.record_error("monotonic clock moved backward during scope observation");
                 return;
             };
             self.maximum_sample_gap_ns = self.maximum_sample_gap_ns.max(gap);
@@ -935,11 +1265,24 @@ impl<'a> ScopeObservation<'a> {
         self.last_sample_ns = Some(now);
         self.samples += 1;
 
+        match self.scope {
+            Scope::Cgroup(expected_location) => self.sample_cgroup(expected_location, command_root),
+            Scope::ContainerProcfs { proc_root, .. } => match procfs_pids(proc_root) {
+                Ok(pids) => self.classify(proc_root, pids, command_root, true),
+                Err(error) => self.record_error(format!(
+                    "unable to inspect processes during measured-window scope observation: {error}"
+                )),
+            },
+            Scope::Namespace { .. } => self.sample_namespace(command_root),
+        }
+    }
+
+    fn sample_cgroup(&mut self, expected_location: &CgroupV2Location, command_root: Option<u32>) {
         match resolve_current_cgroup_from(self.proc_self_cgroup, self.proc_self_mountinfo) {
             Ok(location) => {
                 self.observed_membership_paths
                     .insert(location.membership_path.clone());
-                if location != *self.expected_location {
+                if location != *expected_location {
                     self.cgroup_path_stable = false;
                 }
             }
@@ -965,7 +1308,7 @@ impl<'a> ScopeObservation<'a> {
             match unified_membership(&command_membership) {
                 Ok(membership) => {
                     self.observed_membership_paths.insert(membership.clone());
-                    if membership != self.expected_location.membership_path {
+                    if membership != expected_location.membership_path {
                         self.command_membership_stable = false;
                     }
                 }
@@ -978,31 +1321,73 @@ impl<'a> ScopeObservation<'a> {
             }
         }
 
-        match cgroup_pids(&self.expected_location.path) {
-            Ok(pids) => {
-                for pid in pids {
-                    if self.controller_ancestry.contains(&pid) {
-                        continue;
-                    }
-                    match classify_ancestry(pid, command_root) {
-                        (Ancestry::Descendant, _) => {}
-                        (Ancestry::Vanished, _) => {
-                            if !self.observed_unrelated.contains_key(&pid) {
-                                self.observed_transient.insert(pid);
-                            }
-                        }
-                        (Ancestry::Unrelated, chain) => {
-                            self.observed_transient.remove(&pid);
-                            self.observed_unrelated
-                                .entry(pid)
-                                .or_insert_with(|| (process_name(pid), chain));
-                        }
-                    }
-                }
-            }
+        match cgroup_pids(&expected_location.path) {
+            Ok(pids) => self.classify(Path::new(PROC_ROOT), pids, command_root, true),
             Err(error) => self.record_error(format!(
                 "unable to inspect processes during measured-window scope observation: {error}"
             )),
+        }
+    }
+
+    fn sample_namespace(&mut self, command_root: Option<u32>) {
+        let Some(command_root) = command_root else {
+            return;
+        };
+        if self.namespace_ended {
+            return;
+        }
+        if self.namespace_init_host_pid.is_none() {
+            self.namespace_init_host_pid = first_child(command_root);
+        }
+        let Some(init) = self.namespace_init_host_pid else {
+            return;
+        };
+        let proc_root = PathBuf::from(format!("/proc/{init}/root/proc"));
+        match procfs_pids(&proc_root) {
+            Ok(pids) => {
+                self.namespace_samples += 1;
+                self.classify(&proc_root, pids, Some(1), false);
+            }
+            Err(_)
+                if !process_running(init) || {
+                    thread::sleep(NAMESPACE_EXIT_GRACE);
+                    !process_running(init)
+                } =>
+            {
+                self.namespace_ended = true
+            }
+            Err(error) => self.record_error(format!(
+                "unable to inspect the replay's PID namespace during scope observation: {error}"
+            )),
+        }
+    }
+
+    /// Relate listed `pids` to the measured command `command_root` through `proc_root`.
+    fn classify(
+        &mut self,
+        proc_root: &Path,
+        pids: Vec<u32>,
+        command_root: Option<u32>,
+        skip_controller: bool,
+    ) {
+        for pid in pids {
+            if skip_controller && self.controller_ancestry.contains(&pid) {
+                continue;
+            }
+            match classify_ancestry(proc_root, pid, command_root) {
+                (Ancestry::Descendant, _) => {}
+                (Ancestry::Vanished, _) => {
+                    if !self.observed_unrelated.contains_key(&pid) {
+                        self.observed_transient.insert(pid);
+                    }
+                }
+                (Ancestry::Unrelated, chain) => {
+                    self.observed_transient.remove(&pid);
+                    self.observed_unrelated
+                        .entry(pid)
+                        .or_insert_with(|| (process_name(proc_root, pid), chain));
+                }
+            }
         }
     }
 
@@ -1013,7 +1398,12 @@ impl<'a> ScopeObservation<'a> {
     }
 
     fn complete(&self, start_ns: u64, end_ns: u64) -> bool {
-        self.errors.is_empty() && self.samples >= 2 && self.covers_window(start_ns, end_ns)
+        let namespace_seen =
+            !matches!(self.scope, Scope::Namespace { .. }) || self.namespace_samples > 0;
+        self.errors.is_empty()
+            && self.samples >= 2
+            && namespace_seen
+            && self.covers_window(start_ns, end_ns)
     }
 
     fn observed_unrelated_details(&self) -> Vec<Value> {
@@ -1025,6 +1415,21 @@ impl<'a> ScopeObservation<'a> {
 
     fn observed_transient_pids(&self) -> Vec<u32> {
         self.observed_transient.iter().copied().collect()
+    }
+
+    /// Where processes were listed when the run has no cgroup-v2 scope.
+    fn procfs_report(&self) -> Value {
+        match self.scope {
+            Scope::Cgroup(_) => Value::Null,
+            Scope::ContainerProcfs { proc_root, .. } => {
+                json!({"kind": "container-procfs", "proc_root": proc_root})
+            }
+            Scope::Namespace { .. } => json!({
+                "kind": "created-pid-namespace-procfs",
+                "namespace_init_host_pid": self.namespace_init_host_pid,
+                "namespace_samples": self.namespace_samples,
+            }),
+        }
     }
 }
 
@@ -1063,7 +1468,7 @@ fn os_release() -> Option<Value> {
     (!result.is_empty()).then_some(Value::Object(result))
 }
 
-fn environment_identity(location: &CgroupV2Location) -> Value {
+fn environment_identity(scope: &Scope) -> Value {
     let kubernetes = KUBERNETES_IDENTITY_ENV
         .iter()
         .filter_map(|key| {
@@ -1079,13 +1484,14 @@ fn environment_identity(location: &CgroupV2Location) -> Value {
         "controller_executable": env::current_exe().ok(),
         "controller_language": "rust",
         "controller_version": env!("CARGO_PKG_VERSION"),
-        "cgroup_v2": {
+        "cgroup_v2": scope.location().map(|location| json!({
             "mount_point": location.mount_point,
             "mount_root": location.mount_root,
             "membership_path": location.membership_path,
             "resolved_path": location.path,
             "private_namespace_root": location.membership_path == "/",
-        },
+        })),
+        "cgroup_membership": scope.cgroup_membership(),
         "kubernetes": if kubernetes.is_empty() { Value::Null } else { Value::Object(kubernetes) },
         "os_release": os_release(),
     })
@@ -1122,25 +1528,15 @@ fn command_environment(
     Ok(environment)
 }
 
-fn executable_in_environment(command: &str, environment: &CommandEnvironment) -> bool {
+/// `command` itself when it names a path, otherwise its first executable match on `path`.
+fn find_executable(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     let candidate = Path::new(command);
     if candidate.components().count() > 1 {
-        return candidate.metadata().ok().is_some_and(|metadata| {
-            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-        });
+        return executable_file(candidate).then(|| candidate.to_path_buf());
     }
-    let Some(path) = environment.get(OsStr::new("PATH")) else {
-        return false;
-    };
-    env::split_paths(path).any(|directory| {
-        directory
-            .join(command)
-            .metadata()
-            .ok()
-            .is_some_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-    })
+    env::split_paths(path?)
+        .map(|directory| directory.join(command))
+        .find(|candidate| executable_file(candidate))
 }
 
 fn validate_config(
@@ -1177,13 +1573,14 @@ fn validate_config(
             "allocated CPU count must be positive",
         ));
     }
-    if !executable_in_environment(&config.shell, environment) {
+    let task_path = environment.get(OsStr::new("PATH")).map(OsString::as_os_str);
+    if find_executable(&config.shell, task_path).is_none() {
         return Err(CurrentProfileError::new(format!(
             "current-container shell is not executable: {}",
             config.shell
         )));
     }
-    if config.strace_mode != "none" && !executable_in_environment("strace", environment) {
+    if config.strace_mode != "none" && find_executable("strace", task_path).is_none() {
         return Err(CurrentProfileError::new(
             "strace is not installed in the current container",
         ));
@@ -1307,42 +1704,309 @@ fn exit_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+/// How the measured command enters the PID and mount namespace this backend creates for it.
+#[derive(Clone, Debug)]
+struct NamespaceLaunch {
+    /// `unshare ... --pid --fork --kill-child=SIGKILL --mount-proc`, with the flavor that worked here.
+    unshare: Vec<String>,
+    flavor: &'static str,
+    /// This executable, run as the namespace's first process (`__current-namespace`).
+    helper: PathBuf,
+    evidence_path: PathBuf,
+}
+
+/// What the namespace helper does before it execs the measured command: its one argument.
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct NamespaceSetup {
+    evidence_path: PathBuf,
+    hide_paths: Vec<PathBuf>,
+}
+
+impl NamespaceLaunch {
+    /// `argv` run by the namespace helper, after it hides `hide_paths` and records its evidence.
+    fn wrap(
+        &self,
+        hide_paths: &[PathBuf],
+        argv: Vec<OsString>,
+    ) -> Result<Vec<OsString>, CurrentProfileError> {
+        let setup = serde_json::to_string(&NamespaceSetup {
+            evidence_path: self.evidence_path.clone(),
+            hide_paths: hide_paths.to_vec(),
+        })?;
+        let mut wrapped = self.unshare.iter().map(OsString::from).collect::<Vec<_>>();
+        wrapped.push("--".into());
+        wrapped.push(self.helper.clone().into_os_string());
+        wrapped.push(NAMESPACE_INTERNAL_COMMAND.into());
+        wrapped.push(setup.into());
+        wrapped.extend(argv);
+        Ok(wrapped)
+    }
+}
+
+/// The namespace helper's setup and the command it then execs.
+fn namespace_setup(
+    arguments: &[OsString],
+) -> Result<(NamespaceSetup, &[OsString]), CurrentProfileError> {
+    match arguments.split_first() {
+        Some((setup, command)) if !command.is_empty() => {
+            Ok((serde_json::from_slice(setup.as_bytes())?, command))
+        }
+        _ => Err(CurrentProfileError::new(
+            "the namespace helper needs its setup and a command",
+        )),
+    }
+}
+
+/// The `unshare` that makes the measured command PID 1 of a fresh PID and mount namespace.
+fn namespace_launch(output_dir: &Path) -> Result<NamespaceLaunch, CurrentProfileError> {
+    let unshare = find_executable("unshare", env::var_os("PATH").as_deref()).ok_or_else(|| {
+        CurrentProfileError::new(
+            "unshare (util-linux) is not on PATH; it creates the replay's PID namespace",
+        )
+    })?;
+    let namespace = ["--pid", "--fork", "--kill-child=SIGKILL", "--mount-proc"];
+    let flavors: [(&[&str], &str); 2] = [
+        (&[], "unshare-pid-mount"),
+        (&["--user", "--map-current-user"], "unshare-user-pid-mount"),
+    ];
+    let mut failures = Vec::new();
+    for (user, flavor) in flavors {
+        let probe = Command::new(&unshare)
+            .args(user)
+            .args(namespace)
+            .arg("/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output();
+        match probe {
+            Ok(output) if output.status.success() => {
+                let mut prefix = vec![unshare.to_string_lossy().into_owned()];
+                prefix.extend(
+                    user.iter()
+                        .chain(namespace.iter())
+                        .map(|value| (*value).to_owned()),
+                );
+                return Ok(NamespaceLaunch {
+                    unshare: prefix,
+                    flavor,
+                    helper: env::current_exe()?,
+                    evidence_path: output_dir.join(NAMESPACE_EVIDENCE_FILE),
+                });
+            }
+            Ok(output) => failures.push(format!(
+                "{flavor}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => failures.push(format!("{flavor}: {error}")),
+        }
+    }
+    Err(CurrentProfileError::new(format!(
+        "cannot create a PID namespace for the replay in this container ({}); a container that \
+         shares the node's process list must allow it",
+        failures.join("; ")
+    )))
+}
+
+fn paths_overlap(first: &Path, second: &Path) -> bool {
+    first.starts_with(second) || second.starts_with(first)
+}
+
+/// Hidden directories must exist, must not be `/`, and must not cover what the replay needs.
+pub(crate) fn validate_hide_paths(
+    hide_paths: &[PathBuf],
+    protected: &[(&str, &Path)],
+) -> Result<(), CurrentProfileError> {
+    for path in hide_paths {
+        if !path.is_absolute() {
+            return Err(CurrentProfileError::new(format!(
+                "--hide-path must be absolute: {}",
+                path.display()
+            )));
+        }
+        let metadata = fs::symlink_metadata(path).map_err(|error| {
+            CurrentProfileError::new(format!("--hide-path {}: {error}", path.display()))
+        })?;
+        if !metadata.is_dir() {
+            return Err(CurrentProfileError::new(format!(
+                "--hide-path {} is not a directory",
+                path.display()
+            )));
+        }
+        let resolved = fs::canonicalize(path)?;
+        if resolved == Path::new("/") {
+            return Err(CurrentProfileError::new("--hide-path cannot hide /"));
+        }
+        for (name, needed) in protected {
+            let needed = fs::canonicalize(needed).unwrap_or_else(|_| needed.to_path_buf());
+            if paths_overlap(&resolved, &needed) {
+                return Err(CurrentProfileError::new(format!(
+                    "--hide-path {} overlaps the {name} ({}), which the replay needs",
+                    path.display(),
+                    needed.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn c_path(path: &Path) -> Result<CString, CurrentProfileError> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        CurrentProfileError::new(format!("path contains a NUL byte: {}", path.display()))
+    })
+}
+
+/// Cover `path` with an empty read-only tmpfs, visible only in this mount namespace.
+fn hide_directory(path: &Path) -> Result<(), CurrentProfileError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        CurrentProfileError::new(format!("cannot hide {}: {error}", path.display()))
+    })?;
+    if !metadata.is_dir() {
+        return Err(CurrentProfileError::new(format!(
+            "cannot hide {}: not a directory",
+            path.display()
+        )));
+    }
+    let target = c_path(path)?;
+    let source = CString::new("tasktrace-hidden").expect("static string");
+    let filesystem = CString::new("tmpfs").expect("static string");
+    let options = CString::new("size=4k,mode=0755").expect("static string");
+    let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let result = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            filesystem.as_ptr(),
+            flags,
+            options.as_ptr().cast(),
+        )
+    };
+    if result != 0 {
+        return Err(CurrentProfileError::new(format!(
+            "cannot hide {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn namespace_internal(arguments: &[OsString]) -> Result<(), CurrentProfileError> {
+    let (setup, command) = namespace_setup(arguments)?;
+    if std::process::id() != 1 {
+        return Err(CurrentProfileError::new(
+            "not the first process of a new PID namespace",
+        ));
+    }
+    if fs::read_link("/proc/self").ok().as_deref() != Some(Path::new("1")) {
+        return Err(CurrentProfileError::new(
+            "/proc is not this PID namespace's procfs",
+        ));
+    }
+    let root = CString::new("/").expect("static string");
+    let private = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            root.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    };
+    if private != 0 {
+        return Err(CurrentProfileError::new(format!(
+            "cannot make the replay's mount namespace private: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    for path in &setup.hide_paths {
+        hide_directory(path)?;
+    }
+    let link = |name: &str| {
+        fs::read_link(format!("/proc/self/ns/{name}"))
+            .ok()
+            .map(|value| value.to_string_lossy().into_owned())
+    };
+    write_json(
+        &setup.evidence_path,
+        &json!({
+            "schema_version": "tasktrace-current-pid-namespace.v1",
+            "pid_in_namespace": std::process::id(),
+            "pid_namespace": link("pid"),
+            "mount_namespace": link("mnt"),
+            "user_namespace": link("user"),
+            "processes_visible_at_start": procfs_pids(Path::new(PROC_ROOT)).map(|pids| pids.len()).ok(),
+            "hidden_paths": setup.hide_paths,
+        }),
+    )?;
+    let (program, arguments) = command
+        .split_first()
+        .expect("the namespace helper command was validated as nonempty");
+    let error = Command::new(program).args(arguments).exec();
+    Err(CurrentProfileError::new(format!(
+        "unable to exec {program:?} in the replay's PID namespace: {error}"
+    )))
+}
+
+/// First process of the created PID namespace: hides directories, then execs the command.
+pub(crate) fn namespace_internal_main(arguments: &[OsString]) -> i32 {
+    match namespace_internal(arguments) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("current-container namespace setup failed: {error}");
+            125
+        }
+    }
+}
+
 fn configured_command(
     config: &CurrentProfileConfig,
     environment: &CommandEnvironment,
+    namespace: Option<&NamespaceLaunch>,
 ) -> Result<Command, CurrentProfileError> {
-    let mut command = if config.strace_mode == "none" {
-        let mut command = Command::new(&config.shell);
-        command.args(["-c", &config.command]);
-        command
+    let mut argv: Vec<OsString> = if config.strace_mode == "none" {
+        vec![
+            OsString::from(&config.shell),
+            "-c".into(),
+            OsString::from(&config.command),
+        ]
     } else {
         let path = environment
             .get(OsStr::new("PATH"))
             .ok_or_else(|| CurrentProfileError::new("task PATH is unavailable"))?;
-        let strace = env::split_paths(path)
-            .map(|directory| directory.join("strace"))
-            .find(|path| {
-                path.metadata().ok().is_some_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
-            })
-            .ok_or_else(|| {
-                CurrentProfileError::new("strace is not installed in the current container")
-            })?;
+        let strace = find_executable("strace", Some(path)).ok_or_else(|| {
+            CurrentProfileError::new("strace is not installed in the current container")
+        })?;
         let trace_filter = if config.strace_mode == "execve" {
             "execve"
         } else {
             "%process"
         };
-        let mut command = Command::new(strace);
-        command
-            .args(["-f", "-ttt", "-s"])
-            .arg(config.string_limit.to_string())
-            .args(["-e", &format!("trace={trace_filter}"), "-o"])
-            .arg(config.output_dir.join("process.strace.log"))
-            .args([&config.shell, "-c", &config.command]);
-        command
+        vec![
+            strace.into_os_string(),
+            "-f".into(),
+            "-ttt".into(),
+            "-s".into(),
+            config.string_limit.to_string().into(),
+            "-e".into(),
+            format!("trace={trace_filter}").into(),
+            "-o".into(),
+            config
+                .output_dir
+                .join("process.strace.log")
+                .into_os_string(),
+            OsString::from(&config.shell),
+            "-c".into(),
+            OsString::from(&config.command),
+        ]
     };
+    if let Some(launch) = namespace {
+        argv = launch.wrap(&config.hide_paths, argv)?;
+    }
+    let (program, arguments) = argv.split_first().expect("measured argv is nonempty");
+    let mut command = Command::new(program);
+    command.args(arguments);
     command
         .current_dir(&config.workdir)
         .env_clear()
@@ -1664,6 +2328,7 @@ pub(crate) fn run_current_profile_with_cancel(
         config,
         Path::new(PROC_SELF_CGROUP),
         Path::new(PROC_SELF_MOUNTINFO),
+        Path::new(PROC_ROOT),
         cancel_requested,
     )
 }
@@ -1672,32 +2337,49 @@ fn run_current_profile_from(
     config: &CurrentProfileConfig,
     proc_self_cgroup: &Path,
     proc_self_mountinfo: &Path,
+    proc_root: &Path,
     cancel_requested: Option<&dyn Fn() -> bool>,
 ) -> Result<Value, CurrentProfileError> {
     let environment = command_environment(&config.environment, &config.unset_environment)?;
     validate_config(config, &environment)?;
+    let shares_node_process_list = node_process_list_visible(proc_root);
+    let create_namespace = resolve_pid_namespace(config.pid_namespace, shares_node_process_list)?;
+    if !create_namespace && !config.hide_paths.is_empty() {
+        return Err(CurrentProfileError::new(
+            "--hide-path needs a PID and mount namespace TaskTrace creates; this run uses the \
+             container's own (--pid-namespace new creates one)",
+        ));
+    }
     prepare_output(&config.output_dir)?;
+    let launch = create_namespace
+        .then(|| namespace_launch(&config.output_dir))
+        .transpose()?;
     run_prepare(config, &environment, cancel_requested)?;
 
-    let location_before = resolve_current_cgroup_from(proc_self_cgroup, proc_self_mountinfo)?;
-    let allocation_before = read_allocation_state(&location_before)?;
-    let identity = environment_identity(&location_before);
-    let pids_before = cgroup_pids(&location_before.path)?;
+    let scope = resolve_scope(
+        proc_self_cgroup,
+        proc_self_mountinfo,
+        proc_root,
+        create_namespace,
+    )?;
+    let allocation_before = read_run_allocation(&scope)?;
+    let identity = environment_identity(&scope);
+    let pids_before = scope.endpoint_pids()?;
     let unrelated_before = unrelated_processes(&pids_before);
     let mut scope_observation =
-        ScopeObservation::new(&location_before, proc_self_cgroup, proc_self_mountinfo);
+        ScopeObservation::new(&scope, proc_self_cgroup, proc_self_mountinfo);
     scope_observation.sample(None);
 
-    let (raw_before, stats_before, start_ns, before_read_duration_ns) =
-        read_timed_cpu_stat(&location_before.path.join("cpu.stat"))?;
+    let reaped_before = reaped_children_cpu()?;
+    let (cpu_stat_before, start_ns) = window_endpoint(&scope)?;
     let controlled = execute_controlled_command(
-        configured_command(config, &environment)?,
+        configured_command(config, &environment, launch.as_ref())?,
         cancel_requested,
         Some(&mut scope_observation),
     )?;
     let output = controlled.output;
-    let (raw_after, stats_after, end_ns, after_read_duration_ns) =
-        read_timed_cpu_stat(&location_before.path.join("cpu.stat"))?;
+    let (cpu_stat_after, end_ns) = window_endpoint(&scope)?;
+    let reaped = reaped_children_cpu()?.difference(reaped_before);
     scope_observation.sample(None);
     if end_ns <= start_ns {
         return Err(CurrentProfileError::new(
@@ -1707,13 +2389,25 @@ fn run_current_profile_from(
 
     // Scope and survivors are inspected before any profile artifact writes.
     // Otherwise writing the first artifact could hide a short-lived sibling.
-    let location_after = resolve_current_cgroup_from(proc_self_cgroup, proc_self_mountinfo)?;
-    let pids_after = cgroup_pids(&location_after.path)?;
+    let scope_after = resolve_scope(
+        proc_self_cgroup,
+        proc_self_mountinfo,
+        proc_root,
+        create_namespace,
+    )?;
+    let pids_after = scope_after.endpoint_pids()?;
     let unrelated_after = unrelated_processes(&pids_after);
-    let allocation_after = read_allocation_state(&location_after)?;
+    let allocation_after = read_run_allocation(&scope_after)?;
+    let namespace_evidence = launch.as_ref().map(|launch| {
+        fs::read_to_string(&launch.evidence_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    });
 
-    fs::write(config.output_dir.join("cpu.stat.before"), raw_before)?;
-    fs::write(config.output_dir.join("cpu.stat.after"), raw_after)?;
+    if let (Some(before), Some(after)) = (&cpu_stat_before, &cpu_stat_after) {
+        fs::write(config.output_dir.join("cpu.stat.before"), &before.raw)?;
+        fs::write(config.output_dir.join("cpu.stat.after"), &after.raw)?;
+    }
     fs::write(config.output_dir.join("command.stdout.txt"), &output.stdout)?;
     fs::write(config.output_dir.join("command.stderr.txt"), &output.stderr)?;
     fs::write(config.output_dir.join("start_ns"), format!("{start_ns}\n"))?;
@@ -1727,16 +2421,22 @@ fn run_current_profile_from(
         format!("{}\n", config.strace_mode),
     )?;
 
-    let delta = cpu_delta(&stats_before, &stats_after)?;
     let wall_sec = (end_ns - start_ns) as f64 / 1_000_000_000.0;
-    let usage_sec = delta["usage_usec"] as f64 / 1_000_000.0;
+    let delta = match (&cpu_stat_before, &cpu_stat_after) {
+        (Some(before), Some(after)) => Some(cpu_delta(&before.stats, &after.stats)?),
+        _ => None,
+    };
+    let usage_sec = delta.as_ref().map_or(reaped.total(), |delta| {
+        delta["usage_usec"] as f64 / 1_000_000.0
+    });
     let average_cores = usage_sec / wall_sec;
     let (capacity, capacity_source, effective_cpu_ids) =
         capacity(&allocation_before, config.allocated_cpus);
     let utilization = capacity
         .filter(|value| *value > 0.0)
         .map(|value| average_cores / value);
-    let endpoint_location_stable = location_before == location_after;
+    let cgroup_scope = scope.location().is_some();
+    let endpoint_location_stable = scope == scope_after;
     let location_stable = endpoint_location_stable
         && scope_observation.cgroup_path_stable
         && scope_observation.command_membership_stable;
@@ -1745,20 +2445,45 @@ fn run_current_profile_from(
     let scope_observation_covers_window = scope_observation.covers_window(start_ns, end_ns);
     let observed_unrelated = scope_observation.observed_unrelated_details();
     let observed_transient = scope_observation.observed_transient_pids();
-    let valid = config.exclusive
-        && !controlled.cancellation_requested
+    let namespace_established = namespace_evidence.as_ref().map_or(true, Option::is_some);
+    let scope_valid = !controlled.cancellation_requested
         && location_stable
         && allocation_stable
         && scope_observation_complete
         && scope_observation.cgroup_filesystem_read_only
+        && namespace_established
         && observed_unrelated.is_empty()
         && unrelated_before.is_empty()
         && unrelated_after.is_empty();
+    let valid_for_wall_time = config.exclusive && scope_valid;
+    let valid = cgroup_scope && valid_for_wall_time;
 
-    let mut warnings = vec![
-        "Current-container cgroup accounting includes every process sharing this container. Comparable results require a fresh, single-task sandbox.".to_owned(),
-        "Process and cgroup membership sampling is periodic; validity relies on the exclusivity assertion and read-only cgroup mounts and does not prove absence of a privileged external process entirely between samples.".to_owned(),
-    ];
+    let mut warnings = Vec::new();
+    if cgroup_scope {
+        warnings.push("Current-container cgroup accounting includes every process sharing this container. Comparable results require a fresh, single-task sandbox.".to_owned());
+        warnings.push("Process and cgroup membership sampling is periodic; validity relies on the exclusivity assertion and read-only cgroup mounts and does not prove absence of a privileged external process entirely between samples.".to_owned());
+    } else {
+        warnings.push(format!(
+            "No task-scoped cgroup: {}. CPU use is that of the processes the measured command reaped, without throttling counters, and the profile is judged on wall time, as with the Enroot runtime.",
+            scope.unavailable_reason().unwrap_or_default()
+        ));
+        warnings.push("Process membership sampling through procfs is periodic and does not prove absence of a privileged external process entirely between samples.".to_owned());
+    }
+    if launch.is_some() {
+        warnings.push("This container shares the node's process list, so the replay ran as the first process of a PID and mount namespace TaskTrace created for it.".to_owned());
+        if !config.hide_paths.is_empty() {
+            warnings.push(format!(
+                "{} director(ies) were covered by an empty read-only tmpfs inside that namespace.",
+                config.hide_paths.len()
+            ));
+        }
+    }
+    if !namespace_established {
+        warnings.push(
+            "The replay's PID namespace did not record that it was established as requested."
+                .to_owned(),
+        );
+    }
     if !unrelated_before.is_empty() {
         warnings.push("Potential unrelated processes existed before replay.".to_owned());
     }
@@ -1772,17 +2497,17 @@ fn run_current_profile_from(
         );
     }
     if !allocation_stable {
-        warnings.push("The cgroup CPU allocation changed during replay.".to_owned());
+        warnings.push("The CPU allocation changed during replay.".to_owned());
     }
     if config.strace_mode != "none" {
         warnings.push("This run includes strace overhead.".to_owned());
     }
     if !config.exclusive {
-        warnings.push("Container exclusivity was not asserted; CPU data is diagnostic rather than approved for comparison.".to_owned());
+        warnings.push("Container exclusivity was not asserted; measurements are diagnostic rather than approved for comparison.".to_owned());
     }
     if controlled.cancellation_requested {
         warnings.push(
-            "The measured replay was cancelled; CPU data is diagnostic rather than approved for comparison."
+            "The measured replay was cancelled; measurements are diagnostic rather than approved for comparison."
                 .to_owned(),
         );
     }
@@ -1805,7 +2530,7 @@ fn run_current_profile_from(
     }
     if !observed_transient.is_empty() {
         warnings.push(format!(
-            "{} process(es) in the container cgroup exited before their ancestry could be read (lifetimes shorter than the {}ms sampling interval); they are reported as transient and do not affect validity.",
+            "{} process(es) in scope exited before their ancestry could be read (lifetimes shorter than the {}ms sampling interval); they are reported as transient and do not affect validity.",
             observed_transient.len(),
             SCOPE_OBSERVATION_INTERVAL.as_millis(),
         ));
@@ -1815,6 +2540,97 @@ fn run_current_profile_from(
         "unset_variables": config.unset_environment,
         "overridden_variables": config.environment.iter().filter_map(|value| value.split_once('=').map(|(key, _)| key)).collect::<Vec<_>>(),
     });
+    let pid_namespace = json!({
+        "requested": config.pid_namespace.as_str(),
+        "mode": if launch.is_some() { "created" } else { "container" },
+        "container_shares_node_process_list": shares_node_process_list,
+        "launcher": launch.as_ref().map(|launch| launch.flavor),
+        "established": namespace_established,
+        "hidden_paths": config.hide_paths,
+        "evidence": namespace_evidence.clone().flatten(),
+    });
+    let not_applicable = |value: bool| {
+        if cgroup_scope {
+            json!(value)
+        } else {
+            Value::Null
+        }
+    };
+    let measurement_validity = json!({
+        "valid_for_wall_time_reporting": valid_for_wall_time,
+        "valid_for_average_cpu_reporting": valid,
+        "cpu_accounting": scope.cpu_accounting(),
+        "cpu_accounting_unavailable_reason": scope.unavailable_reason(),
+        "cancelled": controlled.cancellation_requested,
+        "requires_exclusive_single_task_container": true,
+        "exclusive_single_task_container_asserted": config.exclusive,
+        "pid_namespace": pid_namespace,
+        "cgroup_path_stable": not_applicable(location_stable),
+        "cgroup_path_stable_at_endpoints": not_applicable(endpoint_location_stable),
+        "controller_cgroup_path_stable_during_replay": not_applicable(scope_observation.cgroup_path_stable),
+        "measured_command_cgroup_path_stable_during_replay": not_applicable(scope_observation.command_membership_stable),
+        "cgroup_filesystem_read_only": not_applicable(scope_observation.cgroup_filesystem_read_only),
+        "allocation_stable": allocation_stable,
+        "scope_observation_complete": scope_observation_complete,
+        "scope_observation_covers_measured_window": scope_observation_covers_window,
+        "potential_unrelated_processes_before": process_details(&unrelated_before),
+        "processes_outside_controller_or_command_ancestry_during": observed_unrelated,
+        "transient_unattributed_processes_during": observed_transient,
+        "processes_outside_controller_ancestry_after": process_details(&unrelated_after),
+        "scope_observation": {
+            "method": scope.method(),
+            "procfs_scope": scope_observation.procfs_report(),
+            "orphan_adoption": if config.adopt_orphans { "measured-command-child-subreaper" } else { "off" },
+            "absence_between_samples_proven": false,
+            "external_injector_excluded_by_assertion_not_observation": true,
+            "requested_interval_ns": SCOPE_OBSERVATION_INTERVAL.as_nanos(),
+            "sample_count": scope_observation.samples,
+            "first_sample_ns": scope_observation.first_sample_ns,
+            "last_sample_ns": scope_observation.last_sample_ns,
+            "maximum_sample_gap_ns": scope_observation.maximum_sample_gap_ns,
+            "observed_membership_paths": scope_observation.observed_membership_paths,
+            "errors": scope_observation.errors,
+        },
+    });
+    let counter = |delta: &BTreeMap<String, u64>, key: &str| delta.get(key).copied().unwrap_or(0);
+    let mut cpu = json!({
+        "method": if delta.is_some() { "current-container-cgroup-v2-cpu.stat" } else { "reaped-process-rusage" },
+        "scope_path": scope.location().map(|location| &location.path),
+        "wall_sec": rounded(wall_sec, 9),
+        "usage_sec": rounded(usage_sec, 9),
+        "user_sec": rounded(delta.as_ref().map_or(reaped.user_sec, |delta| counter(delta, "user_usec") as f64 / 1_000_000.0), 9),
+        "system_sec": rounded(delta.as_ref().map_or(reaped.system_sec, |delta| counter(delta, "system_usec") as f64 / 1_000_000.0), 9),
+        "average_logical_cores_used": rounded(average_cores, 9),
+        "allocated_logical_cpus": capacity.map(numeric).unwrap_or(Value::Null),
+        "allocated_cpu_source": capacity_source,
+        "effective_logical_cpu_ids": effective_cpu_ids,
+        "effective_logical_cpu_count": if effective_cpu_ids.is_empty() { Value::Null } else { json!(effective_cpu_ids.len()) },
+        "cgroup_cpuset": allocation_before.cpuset,
+        "cgroup_cpuset_logical_cpu_ids": allocation_before.cpuset_ids,
+        "process_affinity_logical_cpu_ids": allocation_before.affinity_ids,
+        "enforced_logical_cpu_limit": allocation_before.quota_cores.map(numeric).unwrap_or(Value::Null),
+        "enforced_cpu_limit_source": if allocation_before.quota_cores.is_some() { json!("cgroup-v2-cpu.max") } else { Value::Null },
+        "cpu_max": allocation_before.cpu_max,
+        "cpu_max_hierarchy": allocation_before.cpu_max_hierarchy,
+        "utilization_fraction_of_allocation": utilization.map(|value| numeric(rounded(value, 9))).unwrap_or(Value::Null),
+        "utilization_percent_of_allocation": utilization.map(|value| numeric(rounded(value * 100.0, 6))).unwrap_or(Value::Null),
+        "throttling": delta.as_ref().map(|delta| json!({
+            "periods": counter(delta, "nr_periods"),
+            "throttled_periods": counter(delta, "nr_throttled"),
+            "throttled_sec": rounded(counter(delta, "throttled_usec") as f64 / 1_000_000.0, 9),
+            "burst_count": counter(delta, "nr_bursts"),
+            "burst_sec": rounded(counter(delta, "burst_usec") as f64 / 1_000_000.0, 9),
+        })),
+        "raw_cpu_stat_delta": delta,
+        "snapshot_read_duration_ns": cpu_stat_before.as_ref().zip(cpu_stat_after.as_ref()).map(|(before, after)| json!({"before": before.read_duration_ns, "after": after.read_duration_ns})),
+    });
+    if delta.is_some() {
+        cpu["reaped_process_cpu"] = json!({
+            "usage_sec": rounded(reaped.total(), 9),
+            "user_sec": rounded(reaped.user_sec, 9),
+            "system_sec": rounded(reaped.system_sec, 9),
+        });
+    }
     let report = json!({
         "schema_version": "container-command-profile.v1",
         "runtime": "current",
@@ -1824,37 +2640,7 @@ fn run_current_profile_from(
         "container": Value::Null,
         "environment_identity": identity,
         "task_environment": task_environment,
-        "measurement_validity": {
-            "valid_for_average_cpu_reporting": valid,
-            "cancelled": controlled.cancellation_requested,
-            "requires_exclusive_single_task_container": true,
-            "exclusive_single_task_container_asserted": config.exclusive,
-            "cgroup_path_stable": location_stable,
-            "cgroup_path_stable_at_endpoints": endpoint_location_stable,
-            "controller_cgroup_path_stable_during_replay": scope_observation.cgroup_path_stable,
-            "measured_command_cgroup_path_stable_during_replay": scope_observation.command_membership_stable,
-            "cgroup_filesystem_read_only": scope_observation.cgroup_filesystem_read_only,
-            "allocation_stable": allocation_stable,
-            "scope_observation_complete": scope_observation_complete,
-            "scope_observation_covers_measured_window": scope_observation_covers_window,
-            "potential_unrelated_processes_before": process_details(&unrelated_before),
-            "processes_outside_controller_or_command_ancestry_during": observed_unrelated,
-            "transient_unattributed_processes_during": observed_transient,
-            "processes_outside_controller_ancestry_after": process_details(&unrelated_after),
-            "scope_observation": {
-                "method": "in-window-cgroup-membership-polling+kernel-read-only-cgroup-v2",
-                "orphan_adoption": if config.adopt_orphans { "measured-command-child-subreaper" } else { "off" },
-                "absence_between_samples_proven": false,
-                "external_injector_excluded_by_assertion_not_observation": true,
-                "requested_interval_ns": SCOPE_OBSERVATION_INTERVAL.as_nanos(),
-                "sample_count": scope_observation.samples,
-                "first_sample_ns": scope_observation.first_sample_ns,
-                "last_sample_ns": scope_observation.last_sample_ns,
-                "maximum_sample_gap_ns": scope_observation.maximum_sample_gap_ns,
-                "observed_membership_paths": scope_observation.observed_membership_paths,
-                "errors": scope_observation.errors,
-            },
-        },
+        "measurement_validity": measurement_validity,
         "command": config.command,
         "prepare_command": config.prepare_command,
         "shell": config.shell,
@@ -1871,42 +2657,13 @@ fn run_current_profile_from(
             "sent_sigterm_to_owned_command_group": controlled.sent_sigterm,
             "sent_sigkill_to_owned_command_group": controlled.sent_sigkill,
         },
-        "cpu": {
-            "method": "current-container-cgroup-v2-cpu.stat",
-            "scope_path": location_before.path,
-            "wall_sec": rounded(wall_sec, 9),
-            "usage_sec": rounded(usage_sec, 9),
-            "user_sec": rounded(delta.get("user_usec").copied().unwrap_or(0) as f64 / 1_000_000.0, 9),
-            "system_sec": rounded(delta.get("system_usec").copied().unwrap_or(0) as f64 / 1_000_000.0, 9),
-            "average_logical_cores_used": rounded(average_cores, 9),
-            "allocated_logical_cpus": capacity.map(numeric).unwrap_or(Value::Null),
-            "allocated_cpu_source": capacity_source,
-            "effective_logical_cpu_ids": effective_cpu_ids,
-            "effective_logical_cpu_count": if effective_cpu_ids.is_empty() { Value::Null } else { json!(effective_cpu_ids.len()) },
-            "cgroup_cpuset": allocation_before.cpuset,
-            "cgroup_cpuset_logical_cpu_ids": allocation_before.cpuset_ids,
-            "process_affinity_logical_cpu_ids": allocation_before.affinity_ids,
-            "enforced_logical_cpu_limit": allocation_before.quota_cores.map(numeric).unwrap_or(Value::Null),
-            "enforced_cpu_limit_source": if allocation_before.quota_cores.is_some() { json!("cgroup-v2-cpu.max") } else { Value::Null },
-            "cpu_max": allocation_before.cpu_max,
-            "cpu_max_hierarchy": allocation_before.cpu_max_hierarchy,
-            "utilization_fraction_of_allocation": utilization.map(|value| numeric(rounded(value, 9))).unwrap_or(Value::Null),
-            "utilization_percent_of_allocation": utilization.map(|value| numeric(rounded(value * 100.0, 6))).unwrap_or(Value::Null),
-            "throttling": {
-                "periods": delta.get("nr_periods").copied().unwrap_or(0),
-                "throttled_periods": delta.get("nr_throttled").copied().unwrap_or(0),
-                "throttled_sec": rounded(delta.get("throttled_usec").copied().unwrap_or(0) as f64 / 1_000_000.0, 9),
-                "burst_count": delta.get("nr_bursts").copied().unwrap_or(0),
-                "burst_sec": rounded(delta.get("burst_usec").copied().unwrap_or(0) as f64 / 1_000_000.0, 9),
-            },
-            "raw_cpu_stat_delta": delta,
-            "snapshot_read_duration_ns": {"before": before_read_duration_ns, "after": after_read_duration_ns},
-        },
+        "cpu": cpu,
         "warning": warnings.join(" "),
     });
     let environment_report = json!({
         "environment_identity": report["environment_identity"],
         "task_environment": report["task_environment"],
+        "pid_namespace": report["measurement_validity"]["pid_namespace"],
         "allocation_before": allocation_before,
         "allocation_after": allocation_after,
         "pids_before": process_details(&pids_before),
@@ -1965,6 +2722,43 @@ mod tests {
         (membership, mountinfo)
     }
 
+    fn test_config(directory: &Path, command: impl Into<String>) -> CurrentProfileConfig {
+        CurrentProfileConfig {
+            command: command.into(),
+            prepare_command: None,
+            output_dir: directory.join("profile"),
+            workdir: directory.to_path_buf(),
+            shell: "/bin/bash".to_owned(),
+            environment: Vec::new(),
+            unset_environment: Vec::new(),
+            strace_mode: "none".to_owned(),
+            string_limit: 4096,
+            allocated_cpus: None,
+            exclusive: true,
+            adopt_orphans: true,
+            pid_namespace: PidNamespaceRequest::Container,
+            hide_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn process_running_tells_an_exited_unreaped_process_from_a_running_one() {
+        assert!(process_running(std::process::id()));
+        assert!(!process_running(u32::MAX));
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_running(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            process_exists(Path::new(PROC_ROOT), pid),
+            "an unreaped child keeps its /proc entry"
+        );
+        assert!(!process_running(pid));
+        child.wait().unwrap();
+    }
+
     #[test]
     fn resolves_private_and_host_relative_cgroup_namespaces() {
         let directory = tempdir().unwrap();
@@ -2019,11 +2813,10 @@ mod tests {
         let mut file = NamedTempFile::new().unwrap();
         writeln!(file, "usage_usec 10").unwrap();
         let mut times = [100_u64, 200].into_iter();
-        let (_, stats, midpoint, duration) =
-            read_timed_cpu_stat_with(file.path(), || times.next().unwrap()).unwrap();
-        assert_eq!(stats["usage_usec"], 10);
-        assert_eq!(midpoint, 150);
-        assert_eq!(duration, 100);
+        let snapshot = read_timed_cpu_stat_with(file.path(), || times.next().unwrap()).unwrap();
+        assert_eq!(snapshot.stats["usage_usec"], 10);
+        assert_eq!(snapshot.at_ns, 150);
+        assert_eq!(snapshot.read_duration_ns, 100);
     }
 
     #[test]
@@ -2070,7 +2863,8 @@ mod tests {
         let (directory, location) = fake_mount();
         let (membership, mountinfo) =
             fake_proc_cgroup_files(directory.path(), &location.mount_point, "/");
-        let mut observation = ScopeObservation::new(&location, &membership, &mountinfo);
+        let scope = Scope::Cgroup(location.clone());
+        let mut observation = ScopeObservation::new(&scope, &membership, &mountinfo);
 
         observation.sample(None);
         fs::write(
@@ -2102,7 +2896,8 @@ mod tests {
         let (directory, location) = fake_mount();
         let (membership, mountinfo) =
             fake_proc_cgroup_files(directory.path(), &location.mount_point, "/");
-        let mut observation = ScopeObservation::new(&location, &membership, &mountinfo);
+        let scope = Scope::Cgroup(location.clone());
+        let mut observation = ScopeObservation::new(&scope, &membership, &mountinfo);
         let mut bystander = Command::new("sleep").arg("30").spawn().unwrap();
 
         fs::write(
@@ -2126,7 +2921,8 @@ mod tests {
         let (directory, location) = fake_mount();
         let (membership, mountinfo) =
             fake_proc_cgroup_files(directory.path(), &location.mount_point, "/");
-        let mut observation = ScopeObservation::new(&location, &membership, &mountinfo);
+        let scope = Scope::Cgroup(location.clone());
+        let mut observation = ScopeObservation::new(&scope, &membership, &mountinfo);
         let mut helper = Command::new("sleep").arg("30").spawn().unwrap();
 
         fs::write(
@@ -2144,20 +2940,24 @@ mod tests {
 
     #[test]
     fn classify_ancestry_distinguishes_descendant_unrelated_and_vanished() {
+        let proc_root = Path::new(PROC_ROOT);
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         assert_eq!(
-            classify_ancestry(child.id(), Some(std::process::id())).0,
+            classify_ancestry(proc_root, child.id(), Some(std::process::id())).0,
             Ancestry::Descendant
         );
-        let (ancestry, chain) = classify_ancestry(child.id(), Some(4_000_000_000));
+        let (ancestry, chain) = classify_ancestry(proc_root, child.id(), Some(4_000_000_000));
         assert_eq!(ancestry, Ancestry::Unrelated);
         assert_eq!(chain.first(), Some(&child.id()));
         assert!(chain.contains(&std::process::id()));
-        assert_eq!(classify_ancestry(child.id(), None).0, Ancestry::Unrelated);
+        assert_eq!(
+            classify_ancestry(proc_root, child.id(), None).0,
+            Ancestry::Unrelated
+        );
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(
-            classify_ancestry(4_000_000_000, Some(std::process::id())).0,
+            classify_ancestry(proc_root, 4_000_000_000, Some(std::process::id())).0,
             Ancestry::Vanished
         );
     }
@@ -2211,7 +3011,8 @@ mod tests {
         .unwrap();
         let (membership, mountinfo) =
             fake_proc_cgroup_files(directory.path(), &location.mount_point, "/");
-        let mut observation = ScopeObservation::new(&location, &membership, &mountinfo);
+        let scope = Scope::Cgroup(location.clone());
+        let mut observation = ScopeObservation::new(&scope, &membership, &mountinfo);
 
         observation.sample(None);
         fs::write(&membership, "0::/migrated\n").unwrap();
@@ -2303,25 +3104,15 @@ mod tests {
     fn controlled_command_cancellation_terminates_only_its_owned_process_group() {
         let directory = tempdir().unwrap();
         let config = CurrentProfileConfig {
-            command: "sleep 30".to_owned(),
-            prepare_command: None,
-            output_dir: directory.path().join("output"),
-            workdir: directory.path().to_path_buf(),
-            shell: "/bin/bash".to_owned(),
-            environment: Vec::new(),
-            unset_environment: Vec::new(),
-            strace_mode: "none".to_owned(),
-            string_limit: 4096,
-            allocated_cpus: None,
-            exclusive: true,
             adopt_orphans: false,
+            ..test_config(directory.path(), "sleep 30")
         };
         fs::create_dir(&config.output_dir).unwrap();
         let environment = command_environment(&[], &[]).unwrap();
         let polls = AtomicUsize::new(0);
         let cancel = || polls.fetch_add(1, Ordering::SeqCst) >= 2;
         let result = execute_controlled_command(
-            configured_command(&config, &environment).unwrap(),
+            configured_command(&config, &environment, None).unwrap(),
             Some(&cancel),
             None,
         )
@@ -2369,26 +3160,20 @@ mod tests {
         )
         .unwrap();
         let after = "usage_usec 3000000\\nuser_usec 2100000\\nsystem_usec 900000\\nnr_periods 30\\nnr_throttled 6\\nthrottled_usec 1600000\\n";
-        let config = CurrentProfileConfig {
-            command: format!("printf '{after}' > {}", cgroup.join("cpu.stat").display()),
-            prepare_command: None,
-            output_dir: directory.path().join("profile"),
-            workdir: directory.path().to_path_buf(),
-            shell: "/bin/bash".to_owned(),
-            environment: Vec::new(),
-            unset_environment: Vec::new(),
-            strace_mode: "none".to_owned(),
-            string_limit: 4096,
-            allocated_cpus: None,
-            exclusive: true,
-            adopt_orphans: true,
-        };
+        let config = test_config(
+            directory.path(),
+            format!("printf '{after}' > {}", cgroup.join("cpu.stat").display()),
+        );
 
-        let report = run_current_profile_from(&config, &membership, &mountinfo, None).unwrap();
+        let fake_proc = directory.path().join("proc");
+        fs::create_dir(&fake_proc).unwrap();
+        let report =
+            run_current_profile_from(&config, &membership, &mountinfo, &fake_proc, None).unwrap();
         assert_eq!(report["runtime"], "current");
         assert_eq!(report["scope"], "current-container");
         assert_eq!(report["cpu"]["usage_sec"], 2.0);
         assert_eq!(report["cpu"]["throttling"]["throttled_periods"], 5);
+        assert!(report["cpu"]["reaped_process_cpu"]["usage_sec"].is_number());
         assert_eq!(
             report["measurement_validity"]["valid_for_average_cpu_reporting"],
             false
@@ -2412,24 +3197,16 @@ mod tests {
     fn orphaned_helper_parent(adopt_orphans: bool) -> (String, String) {
         let directory = tempdir().unwrap();
         let config = CurrentProfileConfig {
-            command: "helper=$(sh -c 'sleep 5 >/dev/null 2>&1 & echo $!'); sleep 0.3; \
-                      echo \"$$ $(cut -d' ' -f4 /proc/$helper/stat)\"; kill $helper"
-                .to_owned(),
-            prepare_command: None,
-            output_dir: directory.path().join("output"),
-            workdir: directory.path().to_path_buf(),
-            shell: "/bin/bash".to_owned(),
-            environment: Vec::new(),
-            unset_environment: Vec::new(),
-            strace_mode: "none".to_owned(),
-            string_limit: 4096,
-            allocated_cpus: None,
-            exclusive: true,
             adopt_orphans,
+            ..test_config(
+                directory.path(),
+                "helper=$(sh -c 'sleep 5 >/dev/null 2>&1 & echo $!'); sleep 0.3; \
+                 echo \"$$ $(cut -d' ' -f4 /proc/$helper/stat)\"; kill $helper",
+            )
         };
         let environment = command_environment(&[], &[]).unwrap();
         let result = execute_controlled_command(
-            configured_command(&config, &environment).unwrap(),
+            configured_command(&config, &environment, None).unwrap(),
             None,
             None,
         )
@@ -2453,5 +3230,284 @@ mod tests {
     fn without_adoption_orphaned_helpers_leave_the_measured_tree() {
         let (shell, helper_parent) = orphaned_helper_parent(false);
         assert_ne!(helper_parent, shell);
+    }
+
+    #[test]
+    fn kernel_threads_reveal_the_nodes_process_list() {
+        let directory = tempdir().unwrap();
+        let proc_root = directory.path();
+        assert!(!node_process_list_visible(proc_root));
+        fs::create_dir(proc_root.join("2")).unwrap();
+        fs::write(
+            proc_root.join("2/stat"),
+            "2 (sleep) S 1 2 2 0 -1 4194560 100 0 0 0",
+        )
+        .unwrap();
+        assert!(!node_process_list_visible(proc_root));
+        fs::write(
+            proc_root.join("2/stat"),
+            "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0",
+        )
+        .unwrap();
+        assert!(node_process_list_visible(proc_root));
+    }
+
+    #[test]
+    fn the_pid_namespace_request_resolves_against_the_visible_process_list() {
+        use PidNamespaceRequest::{Auto, Container, New};
+        for (request, shares_node_process_list, creates) in [
+            (Auto, true, true),
+            (Auto, false, false),
+            (New, false, true),
+            (Container, false, false),
+        ] {
+            assert_eq!(
+                resolve_pid_namespace(request, shares_node_process_list).unwrap(),
+                creates,
+                "{request:?}, shares the node's process list: {shares_node_process_list}"
+            );
+        }
+        let error = resolve_pid_namespace(Container, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shares the node's process list"), "{error}");
+        for value in ["auto", "new", "container"] {
+            assert_eq!(PidNamespaceRequest::parse(value).unwrap().as_str(), value);
+        }
+        assert_eq!(PidNamespaceRequest::parse("host"), None);
+    }
+
+    #[test]
+    fn cgroup_accounting_is_unavailable_on_cgroup_v1_and_in_a_created_namespace() {
+        let directory = tempdir().unwrap();
+        let v1 = directory.path().join("v1");
+        fs::write(&v1, "13:freezer:/\n2:cpu,cpuacct:/\n1:name=systemd:/\n").unwrap();
+        let mountinfo = directory.path().join("mountinfo");
+        fs::write(&mountinfo, "").unwrap();
+        let proc_root = directory.path();
+        let scope = resolve_scope(&v1, &mountinfo, proc_root, false).unwrap();
+        assert_eq!(scope.cpu_accounting(), "reaped-processes");
+        assert_eq!(scope.unavailable_reason(), Some(CGROUP_V1_REASON));
+
+        let cgroup = directory.path().join("cgroup");
+        fs::create_dir(&cgroup).unwrap();
+        fs::write(cgroup.join("cpu.stat"), "usage_usec 1\n").unwrap();
+        fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+        let v2 = directory.path().join("v2");
+        fs::write(&v2, "0::/\n").unwrap();
+        fs::write(
+            &mountinfo,
+            format!("29 23 0:26 / {} rw - cgroup2 cgroup rw\n", cgroup.display()),
+        )
+        .unwrap();
+        let created = resolve_scope(&v2, &mountinfo, proc_root, true).unwrap();
+        assert_eq!(created.unavailable_reason(), Some(CREATED_NAMESPACE_REASON));
+        let container = resolve_scope(&v2, &mountinfo, proc_root, false).unwrap();
+        assert_eq!(container.cpu_accounting(), "cgroup-v2");
+        assert_eq!(container.location().unwrap().path, cgroup);
+    }
+
+    #[test]
+    fn a_created_namespace_runs_the_measured_command_behind_the_helper() {
+        let launch = NamespaceLaunch {
+            unshare: ["/usr/bin/unshare", "--pid", "--fork"]
+                .map(String::from)
+                .to_vec(),
+            flavor: "unshare-pid-mount",
+            helper: PathBuf::from("/spike/bin/tasktrace"),
+            evidence_path: PathBuf::from("/out/container_profile/pid_namespace.json"),
+        };
+        let command = ["/bin/bash", "-c", "replay"].map(OsString::from);
+        let wrapped = launch
+            .wrap(&[PathBuf::from("/model")], command.to_vec())
+            .unwrap();
+        let helper = [
+            "/usr/bin/unshare",
+            "--pid",
+            "--fork",
+            "--",
+            "/spike/bin/tasktrace",
+            NAMESPACE_INTERNAL_COMMAND,
+        ]
+        .map(OsString::from);
+        assert_eq!(wrapped[..helper.len()], helper);
+        let (setup, helper_command) = namespace_setup(&wrapped[helper.len()..]).unwrap();
+        assert_eq!(
+            setup,
+            NamespaceSetup {
+                evidence_path: launch.evidence_path.clone(),
+                hide_paths: vec![PathBuf::from("/model")],
+            }
+        );
+        assert_eq!(helper_command, command);
+        assert!(namespace_setup(&wrapped[helper.len()..helper.len() + 1]).is_err());
+    }
+
+    #[test]
+    fn hidden_directories_must_exist_and_stay_clear_of_what_the_replay_needs() {
+        let directory = tempdir().unwrap();
+        let model = directory.path().join("model");
+        fs::create_dir(&model).unwrap();
+        let logs = directory.path().join("logs");
+        let output = logs.join("tasktrace");
+        fs::create_dir_all(&output).unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, "").unwrap();
+        let protected = [("profile output directory", output.as_path())];
+        validate_hide_paths(&[model], &protected).unwrap();
+        for (path, message) in [
+            (PathBuf::from("relative"), "must be absolute"),
+            (directory.path().join("missing"), "missing"),
+            (file, "is not a directory"),
+            (PathBuf::from("/"), "cannot hide /"),
+            (logs, "overlaps the profile output directory"),
+            (output.clone(), "overlaps the profile output directory"),
+        ] {
+            let error = validate_hide_paths(&[path], &protected)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_created_namespace_flags_processes_that_entered_it_from_outside() {
+        let directory = tempdir().unwrap();
+        let proc_root = directory.path();
+        let process = |pid: u32, ppid: u32, name: &str| {
+            fs::create_dir(proc_root.join(pid.to_string())).unwrap();
+            fs::write(
+                proc_root.join(format!("{pid}/stat")),
+                format!("{pid} ({name}) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0"),
+            )
+            .unwrap();
+            fs::write(proc_root.join(format!("{pid}/comm")), format!("{name}\n")).unwrap();
+        };
+        process(1, 0, "tasktrace");
+        process(7, 1, "bash");
+        process(9, 7, "python");
+        process(12, 0, "intruder");
+        let empty = directory.path().join("empty");
+        fs::write(&empty, "").unwrap();
+        let scope = Scope::Namespace {
+            reason: CREATED_NAMESPACE_REASON,
+            cgroup_membership: Vec::new(),
+        };
+        let mut observation = ScopeObservation::new(&scope, &empty, &empty);
+        observation.classify(proc_root, procfs_pids(proc_root).unwrap(), Some(1), false);
+        let unrelated = observation.observed_unrelated_details();
+        assert_eq!(unrelated.len(), 1, "{unrelated:?}");
+        assert_eq!(unrelated[0]["pid"], 12);
+        assert_eq!(unrelated[0]["name"], "intruder");
+    }
+
+    #[test]
+    fn without_cgroup_v2_cpu_counts_reaped_processes_and_scope_uses_procfs() {
+        let directory = tempdir().unwrap();
+        let membership = directory.path().join("membership");
+        fs::write(
+            &membership,
+            "13:freezer:/\n2:cpu,cpuacct:/\n1:name=systemd:/\n",
+        )
+        .unwrap();
+        let mountinfo = directory.path().join("mountinfo");
+        fs::write(&mountinfo, "").unwrap();
+        let fake_proc = directory.path().join("proc");
+        fs::create_dir(&fake_proc).unwrap();
+        let config = test_config(
+            directory.path(),
+            "(i=0; while [ $i -lt 200000 ]; do i=$((i + 1)); done)",
+        );
+        let report =
+            run_current_profile_from(&config, &membership, &mountinfo, &fake_proc, None).unwrap();
+        let validity = &report["measurement_validity"];
+        assert_eq!(validity["cpu_accounting"], "reaped-processes");
+        assert_eq!(validity["valid_for_average_cpu_reporting"], false);
+        assert_eq!(
+            validity["valid_for_wall_time_reporting"], true,
+            "{validity}"
+        );
+        assert_eq!(validity["pid_namespace"]["mode"], "container");
+        assert_eq!(validity["cgroup_filesystem_read_only"], Value::Null);
+        assert_eq!(
+            validity["scope_observation"]["method"],
+            "in-window-container-procfs-polling"
+        );
+        let cpu = &report["cpu"];
+        assert_eq!(cpu["method"], "reaped-process-rusage");
+        assert!(cpu["user_sec"].as_f64().unwrap() > 0.05, "{cpu}");
+        let usage = cpu["usage_sec"].as_f64().unwrap();
+        let parts = cpu["user_sec"].as_f64().unwrap() + cpu["system_sec"].as_f64().unwrap();
+        assert!((usage - parts).abs() < 1e-6, "{cpu}");
+        assert!(
+            cpu["average_logical_cores_used"].as_f64().unwrap() > 0.0,
+            "{cpu}"
+        );
+        assert!(cpu["wall_sec"].as_f64().unwrap() > 0.0);
+        assert_eq!(
+            cpu.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "method",
+                "scope_path",
+                "wall_sec",
+                "usage_sec",
+                "user_sec",
+                "system_sec",
+                "average_logical_cores_used",
+                "allocated_logical_cpus",
+                "allocated_cpu_source",
+                "effective_logical_cpu_ids",
+                "effective_logical_cpu_count",
+                "cgroup_cpuset",
+                "cgroup_cpuset_logical_cpu_ids",
+                "process_affinity_logical_cpu_ids",
+                "enforced_logical_cpu_limit",
+                "enforced_cpu_limit_source",
+                "cpu_max",
+                "cpu_max_hierarchy",
+                "utilization_fraction_of_allocation",
+                "utilization_percent_of_allocation",
+                "throttling",
+                "raw_cpu_stat_delta",
+                "snapshot_read_duration_ns",
+            ]
+        );
+        for key in [
+            "scope_path",
+            "cgroup_cpuset",
+            "enforced_logical_cpu_limit",
+            "enforced_cpu_limit_source",
+            "cpu_max",
+            "throttling",
+            "raw_cpu_stat_delta",
+            "snapshot_read_duration_ns",
+        ] {
+            assert_eq!(cpu[key], Value::Null, "{key}");
+        }
+        assert_eq!(cpu["cgroup_cpuset_logical_cpu_ids"], json!([]));
+        assert_eq!(cpu["cpu_max_hierarchy"], json!([]));
+        assert!(!config.output_dir.join("cpu.stat.before").exists());
+        assert_eq!(report["environment_identity"]["cgroup_v2"], Value::Null);
+        assert_eq!(
+            report["environment_identity"]["cgroup_membership"][2],
+            "1:name=systemd:/"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_report_holds_neither_validity_gate() {
+        for accounting in ["cgroup-v2", REAPED_PROCESSES] {
+            let mut report = json!({"measurement_validity": {
+                "cpu_accounting": accounting,
+                "valid_for_average_cpu_reporting": true,
+                "valid_for_wall_time_reporting": true,
+            }});
+            mark_cancelled(&mut report);
+            let validity = &report["measurement_validity"];
+            let gate = validity_gate(Some(validity));
+            assert_eq!(validity[gate.field], false, "{accounting}: {validity}");
+            assert_eq!(validity["cancelled"], true);
+            assert_eq!(report["cancellation"]["requested"], true);
+        }
     }
 }

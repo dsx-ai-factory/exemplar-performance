@@ -280,6 +280,10 @@ Arguments must be non-empty and cannot contain whitespace. No other validation i
 
 Arguments are ignored with a warning for non-Megatron-Bridge workloads. This is a raw debugging interface, and secrets should be passed with `--env` instead.
 
+#### Submitter attribution
+
+Set `LLMB_SUBMITTER` in the process running `llmb-run submit` to record the submitter in run metadata. This is useful when submitting from a Kubernetes pod that runs as `root`, which can otherwise be recorded as the user. If unset, empty, or whitespace-only, `llmb-run` uses its existing CI/sudo/OS user detection.
+
 #### Slurm Options
 
 These flags control Slurm submission parameters and apply to all `llmb-run submit` modes:
@@ -289,7 +293,7 @@ These flags control Slurm submission parameters and apply to all `llmb-run submi
 - `--exclude <LIST>`: Exclude specific nodes from the job.
 - `--reservation <NAME>`: Submit the job under a Slurm reservation.
 - `--segment <INT>`: Set the Slurm segment size for the job.
-- `--env <KEY=VALUE>`: Repeatable environment override for the submitted job. Use this when you need a variable treated as an explicit launcher/container override.
+- `--env <KEY=VALUE>`: Repeatable environment override for the submitted job. Use this when you need a variable treated as an explicit launcher/container override. For SRT-Slurm schema-v2 recipes, explicit overrides are applied to the recipe-wide environment, including workers. The workload’s recipe-selection variable is not applied as an explicit recipe-wide override; it may still pass through the submission environment. Values passed through this mechanism can appear in process arguments, generated configuration, and logs; do not use it for secrets. SRT-Slurm recipes must declare schema v2.
 - `--slurm-arg <KEY=VALUE>`: Pass an arbitrary Slurm parameter. Repeatable. Accepts `key=value` pairs or bare flags (e.g., `exclusive`). Do **not** include a leading `--`.
 
 **Examples:**
@@ -408,8 +412,7 @@ llmb-run exemplar
 
 #### Troubleshooting Missing Workloads
 
-If `llmb-run exemplar` fails due to missing workloads, do **not** use `llmb-install express`.
-Instead, verify your installed workloads and add missing ones:
+If `llmb-run exemplar` fails due to missing workloads, do **not** use `llmb-install express`. Instead, verify your installed workloads and add missing ones:
 
 ```bash
 cd $LLMB_INSTALL
@@ -466,50 +469,9 @@ For managed `configured_sbatch` workloads, `llmb-run` passes the experiment dire
 
 ### Config File Structure
 
-The `llmb-config_<JOBID>.yaml` file contains the following sections:
+The `llmb-config_<ID>.yaml` archive records run, workload, cluster, container, and target-specific execution metadata. It is generated automatically for debugging and analysis; most users do not need to edit it.
 
-```yaml
-job_info:
-  job_id: "3530909"                    # SLURM job ID
-  user: "jdoe"                         # User who launched the job (GITLAB_USER_LOGIN/GITHUB_ACTOR/SUDO_USER/OS user...)
-  launch_time: "2025-01-15T10:30:45"  # ISO timestamp of job launch
-
-workload_info:
-  framework: "nemo2"                   # Framework used (nemo2, maxtext, etc.)
-  gsw_version: "25.07"                 # GSW version
-  fw_version: "25.04.00"               # Framework version from container image
-  workload_type: "pretrain"            # Type of workload (pretrain, finetune, etc.)
-  synthetic_dataset: true              # Whether synthetic dataset is used
-
-model_info:
-  model_name: "llama3.1"               # Model name
-  model_size: "405b"                   # Model size
-  dtype: "fp8"                         # Data type (fp8, bf16)
-  scale: 256                           # Number of GPUs
-  gpu_type: "h100"                     # GPU type
-
-cluster_info:
-  cluster_name: "cluster1"             # Cluster name
-  gpus_per_node: "8"                   # GPUs per node configuration
-  llmb_install: "/path/to/install"     # LLMB installation path
-  llmb_repo: "/path/to/repo"           # Repository path
-  slurm_account: "account_name"        # SLURM account
-  slurm_gpu_partition: "partition"     # SLURM partition
-
-container_info:
-  images:                              # Container images used
-    - "nvcr.io#nvidia/nemo:25.11.01"
-
-job_config:
-  profile_enabled: true                # Whether profiling was enabled
-  proxy: false                         # Whether this run used proxy configuration
-  env_overrides:                       # Environment variable overrides
-    DEBUG: "true"
-  model_overrides:                     # Model parameter overrides (passed as env vars to recipes)
-    tp: 8
-```
-
-See [example_llmb_config.yaml](example_llmb_config.yaml) for a complete example.
+For a concise description and Slurm/Kubernetes examples, see the [run metadata reference](docs/llmb-config-schema.md). A full example is available in [example_llmb_config.yaml](example_llmb_config.yaml).
 
 ## Troubleshooting
 
@@ -564,6 +526,11 @@ See [example_llmb_config.yaml](example_llmb_config.yaml) for a complete example.
    - Check your Slurm account and partition settings in `cluster_config.yaml`
    - If your system does not support GRES, make sure `SBATCH_GPUS_PER_NODE` is not in your environment section
    - Re-run with verbose output to see detailed error messages, e.g. `llmb-run -v submit ...`
+
+7. **Debugging Megatron-Bridge Jobs**
+
+   - Add `--dump-env` to `llmb-run submit` to capture a rank-0 environment snapshot in a separate job log file. Compare snapshots to diagnose environment differences between runs.
+   - Common secret-like keys are redacted, but review snapshots before sharing them.
 
 ## Alternative Installation Methods
 
@@ -637,7 +604,7 @@ This project uses `uv` for dependency management and `tox` for multi-environment
 1. **Install uv**: [Follow official instructions](https://docs.astral.sh/uv/getting-started/installation/).
 2. **Sync environment**: Creates a virtualenv and installs runtime plus development dependencies from `uv.lock`.
    ```bash
-   uv sync --extra dev
+   uv sync
    ```
 
 ### Managing Dependencies
@@ -653,7 +620,7 @@ This project uses `uv` for dependency management and `tox` for multi-environment
 
 - **Quick (Current Python)**:
   ```bash
-  uv run --extra dev pytest
+  uv run pytest
   ```
 - **Full Matrix (Multiple Python versions)**: Requires `tox.ini`.
   ```bash

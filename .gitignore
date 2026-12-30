@@ -40,6 +40,12 @@ nsys_analysis_build/
 # Cloned repos
 **/NeMo
 
+# Kubernetes cases: the per-run RAW tier stays local; the curated/ tier beside it is tracked.
+inference/kubernetes/**/runs/*/raw/
+# The Kubernetes toolkit's previous folder. Per-user state left there (cluster profiles, install state,
+# results) stays out of git until llmb-k8s moves it to inference/tools/llmb-k8s/.
+inference/k8s_recipes/
+
 # AI agent files
 CLAUDE.local.md
 GEMINI.md

@@ -9,7 +9,7 @@ This directory contains performance recipes for DeepSeek V3 pre-training workloa
 - **Path**: [megatron_bridge/](megatron_bridge/README.md)
 - **Description**: Training using NeMo Megatron-Bridge framework
 - **Model Size**: 671B parameters
-- **Supported GPUs**: GB300, GB200, B300, B200, H100
+- **Supported GPUs**: VR, GB300, GB200, B300, B200, H100 (FP8 proxy only)
 - **Precision**: NVFP4, FP8, BF16
 
 ## Quick Start

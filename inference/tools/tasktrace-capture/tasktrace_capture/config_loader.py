@@ -55,6 +55,7 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "allow_private_api",
         "quiet",
         "runtime",
+        "openshell_gateway",
         "enroot_network_policy",
         "swebench_image_prefix",
         "swebench_sif_template",

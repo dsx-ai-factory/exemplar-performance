@@ -14,7 +14,6 @@ from tasktrace_capture import enroot_env
 from tasktrace_capture.enroot_env import (
     EnrootEnvironment,
     _enroot_process_env,
-    _mask_cmd_for_logging,
     image_env_exec_argv,
     pid_namespace_prefix,
 )
@@ -62,12 +61,15 @@ def test_value_with_spaces_and_equals_survives(tmp_path):
     assert result.stdout == "a b=c"
 
 
-def test_masks_bare_env_operands_of_the_exec_wrapper():
-    cmd = ["enroot", "start", "c", *image_env_exec_argv({"OPENAI_API_KEY": "sk-x", "MODE": "a"}, ["bash"])]
-    masked = _mask_cmd_for_logging(cmd)
-    assert "OPENAI_API_KEY=****" in masked
-    assert "OPENAI_API_KEY=sk-x" not in masked
-    assert "MODE=a" in masked
+def test_the_wrapper_takes_secrets_from_its_environment_not_its_arguments(tmp_path):
+    argv = image_env_exec_argv(
+        {"OPENAI_API_KEY": "sk-x", "MODE": "a"}, ["/bin/sh", "-c", 'printf "%s|%s" "$OPENAI_API_KEY" "$MODE"']
+    )
+    argv[2] = argv[2].replace("/etc/environment", str(tmp_path / "absent"))
+    assert not any("sk-x" in arg for arg in argv)
+    ambient = {"HOME": "/root", "PATH": "/usr/bin:/bin", "OPENAI_API_KEY": "sk-x"}
+    result = subprocess.run(argv, env=ambient, capture_output=True, text=True, check=True)
+    assert result.stdout == "sk-x|a"
 
 
 def test_enroot_processes_never_mount_the_host_home():
@@ -86,7 +88,7 @@ def _probe_results(monkeypatch, allowed):
 
     def fake_run(argv, **_):
         calls.append(argv[0])
-        return SimpleNamespace(returncode=0 if argv[0] in allowed else 1)
+        return SimpleNamespace(returncode=0 if argv[0] in allowed else 1, stderr=b"")
 
     monkeypatch.setattr(enroot_env.subprocess, "run", fake_run)
     return calls
@@ -134,6 +136,29 @@ def test_exec_runs_enroot_start_in_its_own_pid_namespace(monkeypatch, tmp_path, 
     assert tuple(command[:start]) == pid_namespace_prefix()
     assert command[start : start + 3] == ["enroot", "start", "--rw"]
     assert command[-3:-1] == ["bash", "-c"] and command[-1].endswith("ls /proc")
+
+
+def test_exec_puts_no_secret_value_on_the_command_line(monkeypatch, tmp_path, fresh_prefix):
+    monkeypatch.delenv("_TASKTRACE_CAPTURE_TRACE_SHELL_COMMANDS", raising=False)
+    _probe_results(monkeypatch, {"unshare"})
+    env = object.__new__(EnrootEnvironment)
+    env._container_name = "hb__secret"
+    env.trial_paths = SimpleNamespace(agent_dir=tmp_path)
+    env.logger = logging.getLogger("test.enroot.secret")
+    env._barrier_passed = True
+    env._mounts = []
+    env._workdir = None
+    env._resolve_user = lambda user: user
+    env._merge_env = lambda values: values or {}
+    env._run_cmd = mock.AsyncMock(return_value=ExecResult(return_code=0))
+
+    asyncio.run(env.exec("true", env={"OPENAI_API_KEY": "sk-x", "MODE": "a"}, user="root"))
+
+    command = env._run_cmd.await_args.args[0]
+    assert not any("sk-x" in arg for arg in command)
+    start = command.index("--rw") + 1
+    assert command[start : start + 4] == ["--env", "OPENAI_API_KEY", "--env", "MODE=a"]
+    assert env._run_cmd.await_args.kwargs["env"] == {"OPENAI_API_KEY": "sk-x"}
 
 
 def test_image_bash_env_only_when_requested(monkeypatch):

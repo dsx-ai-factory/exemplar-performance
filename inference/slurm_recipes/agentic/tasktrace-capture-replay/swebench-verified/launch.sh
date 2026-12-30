@@ -152,6 +152,9 @@ fi
 
 CPUSET=$(taskset -cp $$ | awk -F': ' '{print $2}' | "$PYTHON" "$RECIPE_PY" cpuset --count "$CPUS")
 
+"$PYTHON" "${LLMB_REPO:-}/inference/common/launch_stamp.py" "$LLMB_EXPERIMENT_DIR" --recipe "$RECIPE_DIR" \
+    || echo "[launch] WARNING: continuing without llmb_launch.json." >&2
+
 CAPTURE_DIR="$LLMB_EXPERIMENT_DIR/capture"
 STAGED_DIR="$LLMB_EXPERIMENT_DIR/trajectories/$TRACE_MODEL/$TRACE_HARNESS/$TRACE_DATASET/$TRACE_ID"
 PROFILE_DIR="$LLMB_EXPERIMENT_DIR/profile"
@@ -220,14 +223,15 @@ if [[ -n ${RUN_CONF_CAPTURE_ARGS:-} ]]; then
     CAPTURE_ARGS+=(${EXTRA_CAPTURE_ARGS[@]+"${EXTRA_CAPTURE_ARGS[@]}"})
 fi
 
-echo "[launch] capture: taskset -c $CPUSET tasktrace-capture ${CAPTURE_ARGS[*]} --agent-env OPENAI_API_BASE=$API_BASE --agent-env OPENAI_BASE_URL=$API_BASE --agent-env OPENAI_API_KEY=<\$$API_KEY_VAR>"
+echo "[launch] capture: taskset -c $CPUSET tasktrace-capture ${CAPTURE_ARGS[*]} --agent-env OPENAI_API_BASE=$API_BASE --agent-env OPENAI_BASE_URL=$API_BASE --agent-env OPENAI_API_KEY"
 CAPTURE_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 cd "$LLMB_EXPERIMENT_DIR"
 set +e
-taskset -c "$CPUSET" "$CAPTURE_BIN" "${CAPTURE_ARGS[@]}" \
+# A bare --agent-env NAME passes NAME from the environment, keeping the key off every long-lived command line.
+OPENAI_API_KEY="$API_KEY" taskset -c "$CPUSET" "$CAPTURE_BIN" "${CAPTURE_ARGS[@]}" \
     --agent-env "OPENAI_API_BASE=$API_BASE" \
     --agent-env "OPENAI_BASE_URL=$API_BASE" \
-    --agent-env "OPENAI_API_KEY=$API_KEY"
+    --agent-env OPENAI_API_KEY
 CAPTURE_EXIT=$?
 set -e
 CAPTURE_FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)

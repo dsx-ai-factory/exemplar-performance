@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+general:
+  workload: glm53flash_agentx_agg_gb300
+  display_name: GLM-5.3 Flash AgentX aggregated SGLang GB300
+  workload_type: inference
+  framework: sglang
+  model: GLM-5.3-Flash
+container:
+  images:
+  - url: lmsysorg/sglang:v0.5.22-cu130@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae
+    name: glm53flash-agentx-sglang
+repositories:
+  srt_slurm:
+    url: https://github.com/NVIDIA/srt-slurm.git
+    commit: acfb4dcc3bd48fd6a1e7b615e849e7954c0c3852
+downloads:
+  huggingface:
+    repos:
+    - repo_id: nvidia/GLM-5.3-Flash-NVFP4
+      repo_type: model
+      revision: 1d00738646cbb0c6d0a9eb403dac5f366f1473a7
+      target: workload
+      name: model
+    - repo_id: semianalysisai/cc-traces-weka-062126
+      repo_type: dataset
+      revision: 23f152f6f0f9399a85901b89a6458def0ef16729
+      target: workload
+      name: dataset
+setup:
+  venv_req: true
+  dependencies:
+    pip:
+    - package: srtctl
+      repo_key: srt_slurm
+      editable: true
+    - package: datasets==5.1.0
+  tasks:
+  - name: prepare_agentx
+    cmd: bash setup.sh
+    job_type: local
+run:
+  launcher_type: srt_slurm
+  srt_slurm:
+    recipe: recipes/glm53flash-agentx-gb300-c1.yaml
+    recipe_env: RUN_CONF_AGENTX_RECIPE
+  gpu_configs:
+    gb300:
+      model_configs:
+      - model_size: 320b
+        dtypes:
+        - nvfp4
+        scales:
+        - 4
+        exact_scales: true

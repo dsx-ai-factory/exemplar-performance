@@ -75,7 +75,7 @@ pub fn monotonic_resolution_ns() -> u64 {
         .max(1)
 }
 
-fn time_namespace_offsets(path: &Path) -> Option<(i64, Option<i64>)> {
+pub(crate) fn time_namespace_offsets(path: &Path) -> Option<(i64, Option<i64>)> {
     let text = fs::read_to_string(path).ok()?;
     let mut monotonic = None;
     let mut boottime = None;

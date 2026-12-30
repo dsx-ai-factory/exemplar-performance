@@ -7,6 +7,7 @@
 //! document contains canonical CPU sets, resolved paths, source digests, and
 //! (for v3 compact authoring) the fully expanded launch plan.
 
+use crate::step_range::StepRange;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use serde_yaml::{Mapping, Number, Value};
@@ -18,6 +19,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 
 pub const SCHEMA_VERSION_V1: &str = "tasktrace-run.v1";
@@ -26,7 +28,6 @@ pub const SCHEMA_VERSION_V3: &str = "tasktrace-run.v3";
 pub const SCHEMA_VERSION: &str = SCHEMA_VERSION_V1;
 
 const ROUND_ROBIN_SINGLE_CPU: &str = "round-robin-single-cpu";
-const PACING_MODES: &[&str] = &["recorded", "unpaced", "llm-gaps"];
 const PROFILE_SETS: &[&str] = &[
     "cpu-average",
     "cpu-peak",
@@ -37,7 +38,7 @@ const PROFILE_SETS: &[&str] = &[
 ];
 const NATIVE_CONTROLLER_RUNTIME: &str = "rust-host-mount";
 const RETIRED_CONTROLLER_RUNTIME_MODES: &[&str] = &["image", "host-mount"];
-const CONTAINER_RUNTIMES: &[&str] = &["docker", "enroot"];
+const CONTAINER_RUNTIMES: &[&str] = &["docker", "enroot", "openshell"];
 const NETWORK_MODES: &[&str] = &["public", "no-network", "allowlist"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +72,7 @@ pub struct RunTaskSpec {
     pub image: String,
     pub expected_image_id: Option<String>,
     pub action_timeout_sec: Option<f64>,
+    pub step_range: StepRange,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -657,6 +659,8 @@ fn load_tasks(
                 "expected_source_sha256",
                 "expected_image_id",
                 "action_timeout_sec",
+                "from_step",
+                "through_step",
             ],
         )?;
         let task_id = identifier(required(item, "id"), &format!("{field}.id"))?;
@@ -699,6 +703,19 @@ fn load_tasks(
             .filter(|value| !value.is_null())
             .map(|value| positive_timeout(value, &format!("{field}.action_timeout_sec")))
             .transpose()?;
+        let step = |name: &str| {
+            map_get(item, name)
+                .filter(|value| !value.is_null())
+                .map(|value| positive_integer(value, &format!("{field}.{name}")))
+                .transpose()
+                .map(|step| step.and_then(|step| NonZeroU64::new(step as u64)))
+        };
+        let step_range = StepRange {
+            from_step: step("from_step")?,
+            through_step: step("through_step")?,
+        }
+        .validate()
+        .map_err(|error| RunSpecError::new(format!("{field}: {error}")))?;
         let image = if let Some(image_base) = image_base {
             let resolved = path_value(
                 required(item, "image"),
@@ -718,6 +735,7 @@ fn load_tasks(
             image,
             expected_image_id,
             action_timeout_sec,
+            step_range,
         });
     }
     Ok(tasks)
@@ -747,14 +765,14 @@ fn load_defaults(value: &Value, input_root: &Path) -> Result<RunDefaultsSpec, Ru
             "environment_file_sha256",
         ],
     )?;
-    let pacing =
-        crate::pacing::canonical(&text(required(item, "pacing"), "defaults.pacing")?).to_owned();
-    if !PACING_MODES.contains(&pacing.as_str()) {
-        return Err(RunSpecError::new(format!(
-            "defaults.pacing must be one of: {}",
-            PACING_MODES.join(", ")
-        )));
-    }
+    let pacing = text(required(item, "pacing"), "defaults.pacing")?;
+    let pacing = crate::atif_replay::normalized_pacing(&pacing).ok_or_else(|| {
+        RunSpecError::new(format!(
+            "defaults.pacing must be one of: {}{}",
+            crate::atif_replay::PACING_CHOICES,
+            crate::pacing::former_name_note(&pacing)
+        ))
+    })?;
 
     let network_policy = text(required(item, "network_policy"), "defaults.network_policy")?;
     if !NETWORK_MODES.contains(&network_policy.as_str()) {
@@ -797,6 +815,11 @@ fn load_defaults(value: &Value, input_root: &Path) -> Result<RunDefaultsSpec, Ru
             "defaults.network_policy must be public or no-network for enroot runtime",
         ));
     }
+    if runtime == "openshell" && network_policy == "public" {
+        return Err(RunSpecError::new(
+            "defaults.network_policy must be no-network or allowlist for openshell runtime: OpenShell has no public mode",
+        ));
+    }
 
     let Some(raw_profile_sets) = required(item, "profile_sets").as_sequence() else {
         return Err(RunSpecError::new("defaults.profile_sets must be a list"));
@@ -830,6 +853,11 @@ fn load_defaults(value: &Value, input_root: &Path) -> Result<RunDefaultsSpec, Ru
     if runtime == "enroot" && !profile_sets.is_empty() {
         return Err(RunSpecError::new(
             "defaults.profile_sets must be empty for enroot runtime",
+        ));
+    }
+    if runtime == "openshell" && !profile_sets.is_empty() {
+        return Err(RunSpecError::new(
+            "defaults.profile_sets must be empty for openshell runtime: it reports task-cgroup CPU without coordinated profiler sets",
         ));
     }
     if runtime == "docker"
@@ -1801,6 +1829,67 @@ waves:
     }
 
     #[test]
+    fn v3_openshell_accepts_default_deny_networking_and_docker_image_references() {
+        for (network_policy, hosts) in [("no-network", None), ("allowlist", Some("[example.com]"))]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let mut payload = base_v3(root.path());
+            let defaults = get_mut(&mut payload, "defaults");
+            set(defaults, "runtime", Value::String("openshell".to_owned()));
+            set(
+                defaults,
+                "network_policy",
+                Value::String(network_policy.to_owned()),
+            );
+            if let Some(hosts) = hosts {
+                set(defaults, "allowed_hosts", yaml(hosts));
+            }
+            set(defaults, "profile_sets", Value::Sequence(Vec::new()));
+            set(defaults, "workdir", Value::String("/testbed".to_owned()));
+            let RunSpec::V3(spec) = load_run_spec(&write_manifest(root.path(), &payload)).unwrap()
+            else {
+                panic!("expected v3")
+            };
+            assert_eq!(spec.defaults.runtime, "openshell");
+            assert_eq!(spec.defaults.network_policy, network_policy);
+            assert!(spec.defaults.profile_sets.is_empty());
+            assert_eq!(spec.defaults.workdir.as_deref(), Some("/testbed"));
+            assert_eq!(spec.tasks[0].image, "image-one@sha256:one");
+        }
+    }
+
+    #[test]
+    fn v3_openshell_rejects_public_networking_and_profile_sets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut payload = base_v3(root.path());
+        let defaults = get_mut(&mut payload, "defaults");
+        set(defaults, "runtime", Value::String("openshell".to_owned()));
+        set(defaults, "profile_sets", Value::Sequence(Vec::new()));
+        assert!(error(root.path(), &payload)
+            .contains("network_policy must be no-network or allowlist for openshell runtime"));
+
+        let mut payload = base_v3(root.path());
+        let defaults = get_mut(&mut payload, "defaults");
+        set(defaults, "runtime", Value::String("openshell".to_owned()));
+        set(
+            defaults,
+            "network_policy",
+            Value::String("no-network".to_owned()),
+        );
+        assert!(error(root.path(), &payload)
+            .contains("profile_sets must be empty for openshell runtime"));
+
+        let mut payload = base_v3(root.path());
+        set(
+            get_mut(&mut payload, "defaults"),
+            "runtime",
+            Value::String("podman".to_owned()),
+        );
+        assert!(error(root.path(), &payload)
+            .contains("defaults.runtime must be one of: docker, enroot, openshell"));
+    }
+
+    #[test]
     fn compact_defaults_reject_missing_pair_overlap_and_bad_placement() {
         let root = tempfile::tempdir().unwrap();
         let mut payload = compact_v3(root.path());
@@ -1889,7 +1978,7 @@ waves:
             (
                 "runtime",
                 yaml("podman"),
-                "defaults.runtime must be one of: docker, enroot",
+                "defaults.runtime must be one of: docker, enroot, openshell",
             ),
             (
                 "network_policy",
@@ -2145,6 +2234,43 @@ waves:
             let task = &mut get_mut(&mut payload, "tasks").as_sequence_mut().unwrap()[0];
             set(task, "action_timeout_sec", invalid);
             assert!(error(root.path(), &payload).contains("action_timeout_sec"));
+        }
+    }
+
+    #[test]
+    fn tasks_accept_a_step_range_for_repeated_range_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut payload = base_v1(root.path());
+        set(&mut payload, "repetitions", yaml("5"));
+        let task = &mut get_mut(&mut payload, "tasks").as_sequence_mut().unwrap()[0];
+        set(task, "from_step", yaml("12"));
+        set(task, "through_step", yaml("20"));
+        let RunSpec::V1(spec) = load_run_spec(&write_manifest(root.path(), &payload)).unwrap()
+        else {
+            panic!("expected v1")
+        };
+        assert_eq!(spec.repetitions, 5);
+        assert_eq!(
+            spec.tasks[0].step_range.arguments(),
+            ["--from-step", "12", "--through-step", "20"]
+        );
+        assert!(!spec.tasks[1].step_range.is_bounded());
+
+        for (fields, expected) in [
+            (vec![("from_step", yaml("0"))], "tasks[0].from_step"),
+            (vec![("from_step", yaml("1.5"))], "tasks[0].from_step"),
+            (vec![("through_step", yaml("'3'"))], "tasks[0].through_step"),
+            (
+                vec![("from_step", yaml("4")), ("through_step", yaml("3"))],
+                "tasks[0]: from step 4 is after through step 3",
+            ),
+        ] {
+            let mut payload = base_v1(root.path());
+            let task = &mut get_mut(&mut payload, "tasks").as_sequence_mut().unwrap()[0];
+            for (field, value) in fields {
+                set(task, field, value);
+            }
+            assert!(error(root.path(), &payload).contains(expected));
         }
     }
 

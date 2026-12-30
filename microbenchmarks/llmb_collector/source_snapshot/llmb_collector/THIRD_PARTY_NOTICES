@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Third-Party Open Source Notices
+#
+# This file lists third-party open source software used by llmb-collector as
+# declared runtime dependencies in pyproject.toml. The packages are installed
+# unmodified; their source is not vendored in this repository.
+#
+# Exact resolved versions are recorded in uv.lock. Full license texts are
+# distributed with the corresponding packages.
+
+## Runtime dependencies
+
+| Package | License |
+| --- | --- |
+| llmb-capabilities | Apache-2.0 |
+| PyYAML | MIT |
+
+## Attribution notes
+
+- **llmb-capabilities**: Copyright (c) NVIDIA CORPORATION & AFFILIATES.
+  Licensed under Apache-2.0.
+- **PyYAML**: Copyright (c) Kirill Simonov and contributors.
+  Licensed under the MIT License.

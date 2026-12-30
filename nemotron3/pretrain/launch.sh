@@ -11,19 +11,20 @@ set -eu -o pipefail
 
 export WORKLOAD_TYPE=pretrain
 export MODEL_NAME=nemotron_3
-
 GPU_TYPE=${GPU_TYPE:?GPU_TYPE is a required variable.}
 GPU_TYPE=${GPU_TYPE,,}
 
-export FW_VERSION=26.08.01
+# Megatron-Bridge GPU name (e.g. vr -> vr200), exported by llmb-run.
+MBRIDGE_GPU_TYPE=${MBRIDGE_GPU_TYPE:?MBRIDGE_GPU_TYPE is a required variable.}
+
+export FW_VERSION=26.10.01
+export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
 
 export OPENBLAS_NUM_THREADS=1 # Required for login nodes with tight memory restrictions. Do not remove.
 
 export LLMB_WORKLOAD=$LLMB_INSTALL/workloads/${WORKLOAD_TYPE}_${MODEL_NAME}
 export NEMORUN_HOME=$LLMB_WORKLOAD
 export LLMB_REPO=$PWD
-
-export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
 
 DTYPE=${DTYPE:-bf16}
 DTYPE=${DTYPE,,}
@@ -85,6 +86,13 @@ if [[ -n ${RUN_CONF_MOUNTS:-""} ]]; then
 fi
 
 CONFIG_OVERRIDES=""
+# VR NVL72's default NCCL channel count is undertuned for MNNVL all-to-all.
+# Default to 32 channels while allowing explicit overrides for testing.
+if [[ $GPU_TYPE == "vr" ]]; then
+    CONFIG_OVERRIDES+=" -E NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-32} "
+    CONFIG_OVERRIDES+=" -E NCCL_MAX_NCHANNELS=${NCCL_MAX_NCHANNELS:-32} "
+fi
+
 if [[ -n ${CONTAINER_MOUNTS} ]]; then
     CONFIG_OVERRIDES+=" --custom_mounts $CONTAINER_MOUNTS"
 fi
@@ -112,12 +120,12 @@ fi
 
 CONFIG_OVERRIDES+=" --enable_pct_binding $ENABLE_PCT_BINDING "
 
-if [[ $GPU_TYPE == "gb300" ]] || [[ $GPU_TYPE == "gb200" ]]; then
+if [[ $GPU_TYPE == "vr" ]] || [[ $GPU_TYPE == "gb300" ]] || [[ $GPU_TYPE == "gb200" ]]; then
     GPUS_PER_NODE=4
 elif [[ $GPU_TYPE == "b300" ]] || [[ $GPU_TYPE == "b200" ]]; then
     GPUS_PER_NODE=8
 else
-    echo "Error: Invalid GPU_TYPE '$GPU_TYPE'. Supported values: gb300, gb200, b300, b200" >&2
+    echo "Error: Invalid GPU_TYPE '$GPU_TYPE'. Supported values: vr, gb300, gb200, b300, b200" >&2
     exit 1
 fi
 
@@ -146,7 +154,7 @@ pushd $LLMB_WORKLOAD/Megatron-Bridge
 python3 scripts/performance/setup_experiment.py \
     --container_image $IMAGE \
     --compute_dtype $COMPUTE_TYPE \
-    --gpu $GPU_TYPE \
+    --gpu "$MBRIDGE_GPU_TYPE" \
     --num_gpus $JOB_TOTAL_GPUS \
     --gpus_per_node $GPUS_PER_NODE \
     --offline \

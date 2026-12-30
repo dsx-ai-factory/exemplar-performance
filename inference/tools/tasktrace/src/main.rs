@@ -18,6 +18,7 @@ mod agentscry_comparison;
 mod atif_profile;
 mod atif_replay;
 mod ceiling_hitters;
+mod checkpoint;
 #[allow(dead_code)] // Includes current-container inspection and validation helpers.
 mod current_profile;
 #[allow(dead_code)] // Captures content-bound Enroot runtime/config/state identity for ordered runs.
@@ -34,9 +35,12 @@ mod network_enforcement;
 mod network_policy;
 #[allow(dead_code)] // Executed only inside the native allowlist sidecar.
 mod network_proxy;
+mod openshell_managed;
+mod openshell_runtime;
 #[allow(dead_code)] // Includes sampled host-pressure comparison helpers.
 mod pacing;
 mod proc_stat;
+mod process_accounting;
 mod process_bpf_reports;
 #[path = "profile_container/process_exec.rs"]
 mod process_exec;
@@ -56,6 +60,7 @@ mod scheduler_batch;
 #[allow(dead_code)]
 mod scheduler_bcc;
 mod scheduler_perf;
+mod step_range;
 mod task_catalog;
 mod tb2_profiles;
 mod timebase;
@@ -270,6 +275,9 @@ fn run(arguments: Vec<OsString>) -> i32 {
     }
     if first == enroot_runtime::enroot_network::INTERNAL_COMMAND {
         return enroot_runtime::enroot_network::internal_main(&remaining);
+    }
+    if first == current_profile::NAMESPACE_INTERNAL_COMMAND {
+        return current_profile::namespace_internal_main(&remaining);
     }
     if first == TOP_LEVEL.name {
         let public_program = format!("{program} {}", TOP_LEVEL.name);

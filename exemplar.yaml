@@ -5,19 +5,28 @@ config:
   repeats: 1
   profile: false
 workloads:
+  vr:
+  - pretrain_deepseek-v3_671b:
+      dtypes: [bf16, fp8, nvfp4]
+  - pretrain_gpt_oss_120b:
+      dtypes: [bf16, fp8]
+  - pretrain_nemotron_3_120b:
+      dtypes: [bf16, fp8]
+  - pretrain_nemotron_3_550b:
+      dtypes: [fp8]
   gb300:
   - pretrain_deepseek-v3_671b:
       dtypes: [bf16, fp8, nvfp4]
   - pretrain_deepseek-v4_284b:
       dtypes: [fp8]
-  - pretrain_gpt_oss_120b:
-      dtypes: [bf16, fp8]
   - pretrain_llama3.1_405b:
       dtypes: [fp8, nvfp4]
   - pretrain_llama3.1_70b:
       dtypes: [fp8, nvfp4]
   - pretrain_nemotron_3_120b:
       dtypes: [bf16, fp8]
+  - pretrain_nemotron_3_550b:
+      dtypes: [fp8]
   - pretrain_qwen3_235b:
       dtypes: [bf16, fp8, nvfp4]
   gb200:
@@ -25,14 +34,14 @@ workloads:
       dtypes: [bf16, fp8, nvfp4]
   - pretrain_deepseek-v4_284b:
       dtypes: [fp8]
-  - pretrain_gpt_oss_120b:
-      dtypes: [bf16, fp8]
   - pretrain_llama3.1_405b:
       dtypes: [fp8, nvfp4]
   - pretrain_llama3.1_70b:
       dtypes: [fp8, nvfp4]
   - pretrain_nemotron_3_120b:
       dtypes: [bf16, fp8]
+  - pretrain_nemotron_3_550b:
+      dtypes: [fp8]
   - pretrain_qwen3_235b:
       dtypes: [bf16, fp8, nvfp4]
   b300:
@@ -40,14 +49,12 @@ workloads:
       dtypes: [bf16, fp8, nvfp4]
   - pretrain_deepseek-v4_284b:
       dtypes: [fp8]
-  - pretrain_gpt_oss_120b:
-      dtypes: [bf16]
   - pretrain_llama3.1_405b:
       dtypes: [fp8, nvfp4]
   - pretrain_llama3.1_70b:
       dtypes: [fp8, nvfp4]
   - pretrain_nemotron_3_120b:
-      dtypes: [bf16]
+      dtypes: [bf16, fp8]
   - pretrain_qwen3_235b:
       dtypes: [bf16, fp8, nvfp4]
   b200:
@@ -55,20 +62,13 @@ workloads:
       dtypes: [bf16, fp8, nvfp4]
   - pretrain_deepseek-v4_284b:
       dtypes: [fp8]
-  - pretrain_gpt_oss_120b:
-      dtypes: [bf16]
   - pretrain_llama3.1_405b:
       dtypes: [fp8, nvfp4]
   - pretrain_llama3.1_70b:
       dtypes: [fp8, nvfp4]
   - pretrain_nemotron_3_120b:
       dtypes: [bf16]
+  - pretrain_nemotron_3_550b:
+      dtypes: [fp8]
   - pretrain_qwen3_235b:
       dtypes: [bf16, fp8, nvfp4]
-  h100:
-  - pretrain_gpt_oss_120b:
-      dtypes: [bf16]
-  - pretrain_llama3.1_70b:
-      dtypes: [bf16, fp8]
-  - pretrain_qwen3_235b:
-      dtypes: [bf16]

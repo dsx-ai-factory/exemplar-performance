@@ -636,7 +636,7 @@ pub fn parse_enroot_list(output: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn executable_file(path: &Path) -> bool {
+pub(crate) fn executable_file(path: &Path) -> bool {
     path.metadata()
         .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)

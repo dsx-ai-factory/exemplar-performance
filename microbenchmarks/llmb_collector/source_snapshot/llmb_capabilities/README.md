@@ -1,30 +1,20 @@
 # llmb-capabilities
 
-Cross-package contract for the LLMB capability registry. Defines the
-`llmb_capabilities` entry-point group, the canonical capability name
-constants, the `Capability` dataclass, per-capability `Protocol`s, and
-conformance helpers.
+Cross-package contract for the LLMB capability registry. Defines the `llmb_capabilities` entry-point group, the canonical capability name constants, the `Capability` dataclass, per-capability `Protocol`s, and conformance helpers.
 
-This package contains **no runtime logic and no advertised capabilities**
-of its own. Providers (e.g. `llmb-auth`, `llmb-collector`) and consumers
-(e.g. `llmb-uploader`) install it as a tiny shared dependency so they
-agree on the contract without depending on each other.
+This package contains **no runtime logic and no advertised capabilities** of its own. Providers (e.g. `llmb-auth`, `llmb-collector`) and consumers (e.g. `llmb-uploader`) install it as a tiny shared dependency so they agree on the contract without depending on each other.
 
 ## Why this package exists
 
 Three otherwise independent packages need to agree on:
 
 - The entry-point group name (`llmb_capabilities`).
-- The set of capability names (`oauth.bearer-token`, `oidc.id-token`,
-  `tls.ssl-context`, `system.collect`, `system.commands-config`,
-  `storage.upload`, `post-processor.process`).
+- The set of capability names (`oauth.bearer-token`, `oidc.id-token`, `tls.ssl-context`, `system.collect`, `system.commands-config`, `storage.upload`, `post-processor.process`).
 - The shape of the `Capability` advertisement object.
 - The `invoke` signature for each capability.
 - The per-capability `version: int` ceiling each consumer supports.
 
-Without this package, those agreements live as duplicated string
-literals and copy-pasted dataclasses. With it, the agreement is a
-versioned import.
+Without this package, those agreements live as duplicated string literals and copy-pasted dataclasses. With it, the agreement is a versioned import.
 
 ```mermaid
 flowchart LR
@@ -39,9 +29,7 @@ flowchart LR
     collector -.advertises via<br/>llmb_capabilities entry-point.-> uploader
 ```
 
-`llmb-auth` and `llmb-collector` never depend on each other or on
-`llmb-uploader`. `llmb-uploader` never depends on a specific provider.
-The only shared knowledge is this package.
+`llmb-auth` and `llmb-collector` never depend on each other or on `llmb-uploader`. `llmb-uploader` never depends on a specific provider. The only shared knowledge is this package.
 
 ## Install
 
@@ -49,8 +37,7 @@ The only shared knowledge is this package.
 uv pip install llmb-capabilities
 ```
 
-The package has zero runtime dependencies (stdlib only) and is safe to
-add to the install closure of any LLMB tool.
+The package has zero runtime dependencies (stdlib only) and is safe to add to the install closure of any LLMB tool.
 
 ## Usage
 
@@ -97,8 +84,7 @@ for ep in entry_points(group=CAPABILITY_GROUP):
                 token = cap.invoke(namespace, prefix=None, method="ssa")
 ```
 
-Use `discover_providers()` when a consumer needs the complete installed
-registry before applying its own capability/version/provider policy:
+Use `discover_providers()` when a consumer needs the complete installed registry before applying its own capability/version/provider policy:
 
 ```python
 from llmb_capabilities import discover_providers
@@ -109,12 +95,7 @@ for provider, capabilities in discover_providers().items():
 
 ### Model-first capabilities (e.g. `llmb-uploader`)
 
-`storage.upload` and `post-processor.process` are **model-first**:
-`invoke` takes an already-built model instance (`args_model`) rather
-than an `argparse.Namespace`. A storage upload's CLI surface
-(destination, credentials, compression, metadata, ...) is large and
-structured enough that re-deriving it inside every provider's `invoke`
-would duplicate the boundary logic once instead of centralizing it.
+`storage.upload` and `post-processor.process` are **model-first**: `invoke` takes an already-built model instance (`args_model`) rather than an `argparse.Namespace`. A storage upload's CLI surface (destination, credentials, compression, metadata, ...) is large and structured enough that re-deriving it inside every provider's `invoke` would duplicate the boundary logic once instead of centralizing it.
 
 Provider side — set `args_model` on the advertisement:
 
@@ -136,10 +117,7 @@ CAPABILITIES = (
 )
 ```
 
-Consumer side — build the model once via `resolve_capability_args`,
-then call `invoke` through `invoke_sync` / `invoke_async` so callers
-don't need to know whether a given provider implemented `invoke` as a
-plain function or as `async def`:
+Consumer side — build the model once via `resolve_capability_args`, then call `invoke` through `invoke_sync` / `invoke_async` so callers don't need to know whether a given provider implemented `invoke` as a plain function or as `async def`:
 
 ```python
 from llmb_capabilities import resolve_capability_args, invoke_sync
@@ -148,16 +126,11 @@ cli_args = resolve_capability_args(cap, namespace, prefix=None)
 result = invoke_sync(cap, cli_args)
 ```
 
-`invoke_async` is the same call from inside a running event loop; it
-awaits a coroutine `invoke` directly and offloads a plain-function
-`invoke` to a worker thread via `asyncio.to_thread` so it can't block
-the loop.
+`invoke_async` is the same call from inside a running event loop; it awaits a coroutine `invoke` directly and offloads a plain-function `invoke` to a worker thread via `asyncio.to_thread` so it can't block the loop.
 
 ### Conformance test (provider side)
 
-Drop a single test in your provider's suite and you get continuous
-verification that your `CAPABILITIES` tuple still satisfies the
-contract:
+Drop a single test in your provider's suite and you get continuous verification that your `CAPABILITIES` tuple still satisfies the contract:
 
 ```python
 from llmb_capabilities.conformance import assert_capability_conforms
@@ -170,9 +143,7 @@ def test_capabilities_conform():
 
 ## Versioning policy
 
-The contract is evolved **additively** between major bumps so that
-breaking-shape changes in one capability never force unrelated
-providers or consumers to release in lockstep.
+The contract is evolved **additively** between major bumps so that breaking-shape changes in one capability never force unrelated providers or consumers to release in lockstep.
 
 | Change                                                        | Bump  |
 | ------------------------------------------------------------- | ----- |
@@ -184,15 +155,9 @@ providers or consumers to release in lockstep.
 | Remove a constant or `Protocol` (after a deprecation period)  | major |
 | Change the `Capability` dataclass shape                       | major |
 
-Consumers and providers should pin `llmb-capabilities>=0.1,<1` while
-the package is pre-1.0. After the first stable release, switch guidance
-to `>=1,<2`. Major bumps are rare events that genuinely warrant a
-coordinated re-pin.
+Consumers and providers should pin `llmb-capabilities>=0.1,<1` while the package is pre-1.0. After the first stable release, switch guidance to `>=1,<2`. Major bumps are rare events that genuinely warrant a coordinated re-pin.
 
-The fine-grained drift knob is the per-capability `version: int` field
-on `Capability`. Bump it when a single capability's `invoke` signature
-changes non-additively; consumers compare against
-`llmb_capabilities.SUPPORTED` and skip versions they don't understand.
+The fine-grained drift knob is the per-capability `version: int` field on `Capability`. Bump it when a single capability's `invoke` signature changes non-additively; consumers compare against `llmb_capabilities.SUPPORTED` and skip versions they don't understand.
 
 ## Package layout
 
@@ -214,6 +179,14 @@ src/llmb_capabilities/
     conformance.py                 # assert_capability_conforms helper
     py.typed                       # PEP 561 marker
 ```
+
+## Publishing
+
+Release pipelines build once and require publication to the replacement Artifactory using `CI_ARTIFACTORY_USERNAME` and `CI_ARTIFACTORY_ACCESS_TOKEN`. A separate best-effort job publishes the same artifacts to legacy URM using `CI_URM_ACCESS_TOKEN`; a URM failure does not fail the pipeline.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and Developer Certificate of Origin requirements. Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately by following [SECURITY.md](SECURITY.md).
 
 ## License
 

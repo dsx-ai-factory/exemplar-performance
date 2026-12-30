@@ -32,6 +32,7 @@ from llmb_run.pretrain_log_parser import (
     parser_name_for_framework,
 )
 from llmb_run.rl_metrics_parser import parse_rl_metrics
+from llmb_run.run_config import normalize_run_metadata
 from llmb_run.slurm_utils import SlurmAccountingRecord, SlurmJob, get_slurm_job_statuses, parse_slurm_job_id
 from llmb_run.tasks import WorkloadTask
 
@@ -140,7 +141,7 @@ def record_job_submission(
             return
 
         model_name = metadata.get('general', {}).get('model', workload_info.get('workload', ''))
-        if launcher_type == 'sbatch':
+        if launcher_type == 'sbatch' and config.execution_target != ExecutionTarget.KUBERNETES:
             log_dir = None
 
         namespace = None
@@ -148,10 +149,13 @@ def record_job_submission(
         # Every task of a Kubernetes cluster goes through nvcre, whatever its metadata launcher_type.
         if config.execution_target == ExecutionTarget.KUBERNETES:
             k8s = config.extras.get('kubernetes', {})
-            namespace = k8s.get('namespace')
+            archived = _load_llmb_config(pathlib.Path(llmb_config_path)) if llmb_config_path else {}
+            submission = archived.get('kubernetes') or {}
+            namespace = submission.get('namespace') or k8s.get('namespace', 'default')
             # The WorkloadRun this submission registered, found by its own job directory
             # (the registry also holds every other submission's entry).
-            workloadrun_name = workloadrun_name_for(log_dir)
+            reference = submission.get('workload_reference') or {}
+            workloadrun_name = reference.get('name') or workloadrun_name_for(log_dir)
 
         record = JobRecord(
             job_id=job_id,
@@ -182,7 +186,10 @@ def upsert_static_job(config: ClusterConfig, record: JobRecord) -> None:
 
     with _open_history_db(config) as conn:
         # submit_time is INSERT-only so a follow-up rebuild can't clobber the
-        # canonical sacct value written by _update_slurm_record.
+        # canonical sacct value written by _update_slurm_record. A rebuild keeps the stored
+        # nvcre identity (name and namespace together) when the archive lacks a name: mostly
+        # runs from earlier releases, whose configs never recorded it and whose registry
+        # entry may be gone.
         conn.execute(
             """
             INSERT INTO jobs (
@@ -220,8 +227,8 @@ def upsert_static_job(config: ClusterConfig, record: JobRecord) -> None:
                 updated_at = excluded.updated_at,
                 env_overrides_json = excluded.env_overrides_json,
                 model_overrides_json = excluded.model_overrides_json,
-                namespace = excluded.namespace,
-                workloadrun_name = excluded.workloadrun_name
+                namespace = CASE WHEN excluded.workloadrun_name IS NULL THEN namespace ELSE excluded.namespace END,
+                workloadrun_name = COALESCE(excluded.workloadrun_name, workloadrun_name)
             """,
             (
                 record.job_id,
@@ -708,7 +715,7 @@ def rebuild_history(config: ClusterConfig, workloads: dict[str, Any]) -> Rebuild
 
     for config_path in sorted(workloads_root.glob("**/llmb-config_*.yaml")):
         scanned += 1
-        record = job_record_from_config(config.llmb_install, config_path, workloads)
+        record = job_record_from_config(config.llmb_install, config_path, workloads, cluster_config=config)
         if record is None:
             skipped += 1
             continue
@@ -717,26 +724,48 @@ def rebuild_history(config: ClusterConfig, workloads: dict[str, Any]) -> Rebuild
         imported += 1
         imported_job_ids.append(record.job_id)
 
-    _, refresh_error = _refresh_slurm_statuses(config, imported_job_ids)
-    if refresh_error is None:
-        _update_terminal_job_results(config)
+    if config.execution_target == ExecutionTarget.KUBERNETES:
+        # nvcre elapsed is approximate, so keep durations already recorded for terminal rows.
+        _, refresh_error = refresh_non_terminal_jobs(config) if imported else (0, None)
+    else:
+        _, refresh_error = _refresh_slurm_statuses(config, imported_job_ids)
+        if refresh_error is None:
+            _update_terminal_job_results(config)
     return RebuildStats(
         scanned=scanned, imported=imported, skipped=skipped, db_path=db_path, refresh_error=refresh_error
     )
 
 
 def job_record_from_config(
-    llmb_install: str | pathlib.Path, config_path: pathlib.Path, workloads: dict[str, Any]
+    llmb_install: str | pathlib.Path,
+    config_path: pathlib.Path,
+    workloads: dict[str, Any],
+    *,
+    cluster_config: ClusterConfig | None = None,
 ) -> JobRecord | None:
     config_data = _load_llmb_config(config_path)
     if not config_data:
         return None
 
-    job_info = config_data.get('job_info') or {}
-    model_info = config_data.get('model_info') or {}
-    job_config = config_data.get('job_config') or {}
+    run = config_data.get('run') or {}
+    workload = config_data.get('workload') or {}
+    model = workload.get('model') or {}
+    kubernetes = config_data.get('kubernetes') or {}
+    reference = kubernetes.get('workload_reference') or {}
+    if 'schema_version' in config_data:
+        raw_target = config_data.get('execution_target')
+        if raw_target is None:
+            logger.debug(f"Skipping v2 llmb config without execution_target: {config_path}")
+            return None
+    else:
+        raw_target = cluster_config.execution_target if cluster_config is not None else ExecutionTarget.SLURM
+    try:
+        execution_target = ExecutionTarget(raw_target or ExecutionTarget.SLURM)
+    except ValueError:
+        logger.debug(f"Skipping llmb config with unknown execution target: {config_path}")
+        return None
 
-    raw_job_id = job_info.get('job_id') or _job_id_from_config_filename(config_path)
+    raw_job_id = run.get('id') or _job_id_from_config_filename(config_path)
     try:
         job_id = parse_slurm_job_id(raw_job_id)
     except ValueError:
@@ -752,33 +781,37 @@ def job_record_from_config(
     except ValueError:
         pass
 
-    launcher_type = _launcher_type_for_workload(workloads, workload_key)
+    launcher_type = run.get('launcher_type') or _launcher_type_for_workload(workloads, workload_key)
     if not launcher_type:
         logger.debug(f"Skipping llmb config without a known launcher type: {config_path}")
         return None
-    if launcher_type == 'sbatch':
+    if launcher_type == 'sbatch' and execution_target != ExecutionTarget.KUBERNETES:
         logger.debug(f"Skipping legacy sbatch llmb config during rebuild: {config_path}")
         return None
 
-    # Older llmb-config files call submit_time launch_time, but it is recorded
-    # immediately after Slurm submission so the values are interchangeable.
-    submit_time = job_info.get('submit_time') or job_info.get('launch_time')
+    namespace = workloadrun_name = None
+    if execution_target == ExecutionTarget.KUBERNETES:
+        configured = (cluster_config.extras.get('kubernetes') or {}) if cluster_config else {}
+        namespace = kubernetes.get('namespace') or configured.get('namespace')
+        workloadrun_name = reference.get('name') or workloadrun_name_for(str(config_path.parent))
 
     return JobRecord(
         job_id=job_id,
         launcher_type=launcher_type,
         workload_key=workload_key,
-        model_name=model_info.get('model_name'),
-        model_size=model_info.get('model_size'),
-        dtype=model_info.get('dtype'),
-        scale=_as_int(model_info.get('scale')),
-        profile_enabled=bool(job_config.get('profile_enabled')),
-        proxy=bool(job_config.get('proxy')),
+        model_name=model.get('name'),
+        model_size=model.get('size'),
+        dtype=workload.get('dtype'),
+        scale=_as_int(run.get('scale')),
+        profile_enabled=bool(run.get('profile_enabled')),
+        proxy=bool(workload.get('proxy')),
         log_dir=str(config_path.parent),
         llmb_config_path=str(config_path),
-        submit_time=submit_time,
-        env_overrides_json=_json_dumps(job_config.get('env_overrides') or {}),
-        model_overrides_json=_json_dumps(job_config.get('model_overrides') or {}),
+        submit_time=run.get('submitted_at'),
+        env_overrides_json=_json_dumps(run.get('env_overrides') or {}),
+        model_overrides_json=_json_dumps(model.get('overrides') or {}),
+        namespace=namespace,
+        workloadrun_name=workloadrun_name,
     )
 
 
@@ -1196,7 +1229,7 @@ def _framework_from_llmb_config(config_path: str | pathlib.Path | None) -> str |
         return None
 
     config_data = _load_llmb_config(pathlib.Path(config_path))
-    framework = (config_data.get('workload_info') or {}).get('framework')
+    framework = (config_data.get('workload') or {}).get('framework')
     return str(framework) if framework else None
 
 
@@ -1278,11 +1311,10 @@ def _load_llmb_config(config_path: pathlib.Path) -> dict[str, Any]:
     try:
         with config_path.open('r') as f:
             data = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError) as e:
+        return normalize_run_metadata(data) if isinstance(data, dict) else {}
+    except (OSError, yaml.YAMLError, ValueError) as e:
         logger.debug(f"Unable to read llmb config {config_path}: {e}")
         return {}
-
-    return data if isinstance(data, dict) else {}
 
 
 def _launcher_type_for_workload(workloads: dict[str, Any], workload_key: str | None) -> str | None:

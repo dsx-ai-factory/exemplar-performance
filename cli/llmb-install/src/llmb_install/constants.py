@@ -111,3 +111,7 @@ UV_GNU_TARGETS = {
     'x86_64': 'x86_64-unknown-linux-gnu',
     'aarch64': 'aarch64-unknown-linux-gnu',
 }
+
+# NVCRE client release for Kubernetes installs.
+NVCRE_URL = 'https://github.com/NVIDIA/cluster-readiness-engine'
+NVCRE_VERSION = 'v0.16.0'

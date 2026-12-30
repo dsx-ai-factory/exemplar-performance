@@ -60,7 +60,7 @@ TaskTrace-capture is a benchmark harness that orchestrates concurrent agent runs
 | **Benchmarks**        | Terminal-Bench 2.0 <br>Terminal-Bench 1.0 <br>SWE-bench Pro <br>SWE-bench Verified <br>MedAgentBench <br>LawBench <br> [Full Harbor registry](https://github.com/laude-institute/harbor-datasets/tree/main/datasets) |
 | **Inference**         | **Local**: vLLM, SGLang, TRT-LLM, Dynamo <br>**Cloud APIs**: OpenAI-compatible, Anthropic-compatible                                                                                                                 |
 | **Hardware**          | x86 <br>ARM <br>Validated on NVIDIA Grace and x86 Slurm clusters                                                                                                                                                     |
-| **Container runtime** | Enroot <br>Docker <br>Apptainer <br>OpenSandbox <br>Current container (in place, e.g. a Kubernetes pod)                                                                                                              |
+| **Container runtime** | Enroot <br>Docker <br>Apptainer <br>OpenSandbox <br>OpenShell <br>Current container (in place, e.g. a Kubernetes pod)                                                                                                |
 
 ## Prerequisites
 
@@ -70,8 +70,9 @@ TaskTrace-capture is a benchmark harness that orchestrates concurrent agent runs
   - [Enroot](https://github.com/NVIDIA/enroot) (default, rootless, pre-installed on NVIDIA HPC clusters) — use `--runtime enroot`
   - Docker (workstations, CI, local dev) — use `--runtime docker`. Requires a reachable Docker daemon. GPU tasks are not yet supported with Docker.
   - [OpenSandbox](https://github.com/alibaba/OpenSandbox) (remote Kubernetes-backed sandboxes) — use `--runtime opensandbox`. Requires a reachable OpenSandbox controller and API key.
+  - [NVIDIA OpenShell](https://docs.nvidia.com/openshell/latest/) (local sandboxes with network allowlists) — use `--runtime openshell`. Requires Linux 6.2 or newer with Landlock and Docker 28 or newer; TaskTrace-capture downloads OpenShell itself.
   - [Apptainer](https://apptainer.org/) (rootless HPC) — use `--runtime apptainer`. TaskTrace-capture installs and selects a managed userspace Apptainer 1.5.2 by default; no system installation or sudo access is required.
-  - The current container (TaskTrace-capture runs inside the task image, for example in a Kubernetes pod) — use `--runtime current`.
+  - The current container (TaskTrace-capture runs inside the task image, for example in a Kubernetes pod or a Slurm job's pyxis container) — use `--runtime current`.
 - An API key and endpoint URL from a compatible inference provider, or access to a self-hosted OpenAI-compatible inference server
 
 > **Note:** Claude Code agent uses pinned version **2.1.121** (cached automatically on first run; override per-run with `--claude-code-version X.Y.Z` or edit `DEFAULT_CLAUDE_CODE_VERSION` in `tasktrace_capture/runtimes/_shared.py`)
@@ -86,7 +87,7 @@ uv sync
 
 ### Run `hello-world`
 
-Run this Quick Start on an Enroot-enabled Slurm compute node, not a login node. TaskTrace-capture launches containers and samples host `/proc`; choose the command that matches your endpoint and agent. The TaskTrace agentic recipes ([Slurm](../../slurm_recipes/agentic/README.md), [Kubernetes](../../k8s_recipes/recipes/agentic/)) set the agent themselves (mini-swe-agent), so this choice only applies when you run TaskTrace-capture on its own.
+Run this Quick Start on an Enroot-enabled Slurm compute node, not a login node. TaskTrace-capture launches containers and samples host `/proc`; choose the command that matches your endpoint and agent. The TaskTrace agentic recipes ([Slurm](../../slurm_recipes/agentic/README.md), [Kubernetes](../../kubernetes/agent-tools/)) set the agent themselves (mini-swe-agent), so this choice only applies when you run TaskTrace-capture on its own.
 
 **Anthropic-compatible endpoint with Claude Code:**
 
@@ -100,7 +101,7 @@ uv run tasktrace-capture \
     -d hello-world \
     --concurrency 1 \
     --agent-env "ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL" \
-    --agent-env "ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY"
+    --agent-env ANTHROPIC_API_KEY
 ```
 
 **OpenAI-compatible endpoint with mini-swe-agent:**
@@ -115,7 +116,7 @@ uv run tasktrace-capture \
     -d hello-world \
     --concurrency 1 \
     --agent-env "OPENAI_API_BASE=$OPENAI_API_BASE" \
-    --agent-env "OPENAI_API_KEY=$OPENAI_API_KEY"
+    --agent-env OPENAI_API_KEY
 ```
 
 ## Runtime options
@@ -161,6 +162,35 @@ uv run tasktrace-capture \
 
 OpenSandbox requires a prebuilt Linux OCI image. GPU tasks, Docker Compose, forced builds, and Dockerfile build steps such as `RUN` and `COPY` are not currently supported. Sandboxes are automatically cleaned up after each trial.
 
+### OpenShell (local sandboxes with network allowlists)
+
+OpenShell is opt-in; Enroot remains the default. `--runtime openshell` runs each Harbor trial in an [NVIDIA OpenShell](https://docs.nvidia.com/openshell/latest/) sandbox on this host. It requires x86_64 or aarch64 Linux 6.2 or newer with Landlock, glibc 2.28 or newer, Docker Engine 28 or newer that your user can run without `sudo`, and access to GitHub releases and `ghcr.io` on the first run. Run with `--check` to check the host without starting a sweep.
+
+```bash
+uv run tasktrace-capture \
+    --runtime openshell \
+    --agent claude-code \
+    -m azure/anthropic/claude-sonnet-4-5 \
+    -d hello-world \
+    --concurrency 1 \
+    --agent-env "ANTHROPIC_BASE_URL=<your-inference-endpoint>" \
+    --agent-env "ANTHROPIC_API_KEY=<your-api-key>"
+```
+
+You do not need to install OpenShell. On first use TaskTrace-capture downloads it into `~/.cache/tasktrace/openshell/` (set `TASKTRACE_OPENSHELL_CACHE_DIR` to use another directory; `tasktrace` reads the same variable) and runs it only for the length of the invocation, leaving any OpenShell setup of your own untouched. When the run ends, including on Ctrl+C, TaskTrace-capture removes its sandboxes and saves OpenShell's log as `openshell-gateway.log` in the output directory.
+
+Inference endpoints on `localhost` or another loopback or link-local address are not supported; TaskTrace-capture rejects them before the first trial.
+
+To use an OpenShell gateway you already run instead, pass `--openshell-gateway existing`. TaskTrace-capture then uses the `openshell` CLI on `PATH`, or the one at `TASKTRACE_CAPTURE_OPENSHELL_BIN`, and deletes only the sandboxes it created. The gateway must use the Docker compute driver, and OpenShell v0.1.4 and v0.1.5 are the tested versions; see the [OpenShell installation guide](https://docs.nvidia.com/openshell/latest/about/installation).
+
+Differences from Docker:
+
+- Sandboxes run as a non-root user whose home is `/sandbox`. Tasks that need root at run time fail; the system packages Harbor installs for claude-code, mini-swe-agent, Terminus, and the verifier are preinstalled instead.
+- Tasks that request GPUs are rejected.
+- Each task runs from an image built from the task image for the selected agent and cached in Docker; remove these images with `docker image prune -a --filter label=tasktrace-capture.openshell.image`.
+- Sandboxes can reach only allowlisted hosts: the inference endpoint, the agent installer's download hosts, and, for tasks that allow public network access, a fixed list of package indexes, GitHub, Hugging Face, and similar hosts. A task that needs another host fails.
+- Shell-command traces record the derived image as `environment.runtime_image`. To replay on it, see [Profiling Inside an OpenShell Sandbox](../tasktrace/README.md#profiling-inside-an-openshell-sandbox).
+
 ### Apptainer (Docker-free HPC)
 
 Apptainer is opt-in; Enroot remains the default. Apptainer requires a `.sif` file whose architecture matches the compute node. TaskTrace-capture selects its managed userspace Apptainer automatically, but it does not pull or build the evaluation image.
@@ -193,9 +223,9 @@ export TASKTRACE_CAPTURE_APPTAINER_BIN=/opt/apptainer/bin/apptainer
 
 An invalid explicit path is a hard error; TaskTrace-capture never silently falls back to another binary.
 
-### Current container (Kubernetes pods)
+### Current container (Kubernetes pods, Slurm containers)
 
-Use `--runtime current` when TaskTrace-capture already runs inside the task's container, for example in a Kubernetes pod created from the task image. The trial runs in place.
+Use `--runtime current` when TaskTrace-capture already runs inside the task's container, for example in a Kubernetes pod created from the task image or in a Slurm job step's pyxis container. The trial runs in place.
 
 ```bash
 export TASKTRACE_CAPTURE_CURRENT_IMAGE_REF="<registry>/<task-image>:<tag>@sha256:<digest>"
@@ -207,10 +237,12 @@ uv run tasktrace-capture \
     -m "openai/<provider>/<your-model>" \
     --concurrency 1 \
     --agent-env "OPENAI_API_BASE=$OPENAI_API_BASE" \
-    --agent-env "OPENAI_API_KEY=$OPENAI_API_KEY"
+    --agent-env OPENAI_API_KEY
 ```
 
 Set `TASKTRACE_CAPTURE_CURRENT_IMAGE_REF` to the image the container was created from; the trial is refused when it does not match the task's image. Concurrency must be 1; run more trials in more containers. Agent commands start from the container's own environment, not TaskTrace-capture's. `/logs/agent`, `/logs/verifier` and `/logs/artifacts` must not already contain files. GPU tasks are not currently supported.
+
+In a pyxis or enroot container, each agent command automatically gets its own process list and starts from the image's environment. To hide directories the task image never had, such as a launcher's mounts, set `TASKTRACE_CAPTURE_CURRENT_HIDE_PATHS=dir1:dir2`; `report.json` records what applied under `system_info.versions.current_process_isolation`.
 
 ## Output folder structure
 
@@ -293,7 +325,7 @@ uv run tasktrace-capture \
     -m "openai/<provider>/<your-model>" \
     -d hello-world \
     --concurrency 1 \
-    --agent-env "OPENAI_API_KEY=$OPENAI_API_KEY" \
+    --agent-env OPENAI_API_KEY \
     --agent-env "OPENAI_API_BASE=$OPENAI_API_BASE" \
     --agent-kwarg "config_file=<path-to-mini-swe-config>.yaml"
 ```
@@ -359,7 +391,7 @@ uv run tasktrace-capture \
     --n-tasks 4 \
     --trials 1 \
     --concurrency 4 \
-    --agent-env "OPENAI_API_KEY=$OPENAI_API_KEY" \
+    --agent-env OPENAI_API_KEY \
     --agent-env "OPENAI_API_BASE=$OPENAI_API_BASE" \
     --agent-kwarg "config_file=<path-to-mini-swe-config>.yaml"
 ```
@@ -416,8 +448,7 @@ Available options:
 - `--prompt TEXT` — provide the prompt directly
 - `--prompt-file PATH` — read the prompt from a file
 - `--prompt-image IMAGE` — select the task image; defaults to `ubuntu:24.04`
-- `--prompt-name NAME` — select the sweep directory label; defaults to
-  `tasktrace-capture-adhoc`
+- `--prompt-name NAME` — select the sweep directory label; defaults to `tasktrace-capture-adhoc`
 
 `--prompt` and `--prompt-file` are mutually exclusive. Neither can be combined with `--task` or `--dataset`.
 
@@ -510,7 +541,8 @@ Ad hoc prompts use a no-op verifier, so their reward is always `1.0`. Use them f
 | `--agent-env K=V`                | Environment variables for the agent container (repeatable)                                           |
 | `--agent-kwarg K=V`              | Extra keyword arguments passed to the Harbor agent (repeatable)                                      |
 | `--output-dir DIR`               | Where to write results (default: `./jobs/<timestamp>__sweep__<name>/`)                               |
-| `--runtime NAME`                 | Container runtime: `enroot` (default), `docker`, `apptainer`, `opensandbox`, or `current`            |
+| `--runtime NAME`                 | Runtime: `enroot` (default), `docker`, `apptainer`, `opensandbox`, `openshell`, or `current`         |
+| `--openshell-gateway MODE`       | With `--runtime openshell`: `managed` (default) runs OpenShell for you; `existing` uses your gateway |
 | `--allow-parallel-docker`        | Allow multiple isolated Docker experiments on one node                                               |
 | `--swebench-image-prefix PREFIX` | Map SWE-bench task IDs to OCI tags for Enroot or Docker                                              |
 | `--swebench-sif-template PATH`   | Existing SIF template for Apptainer; supports `{instance_id}`                                        |
@@ -543,6 +575,8 @@ See [docs/metrics.md](./docs/metrics.md) for field definitions, calculation meth
 
 Add `--instrument-shell-commands` to record individual Bash-command timing and generate a Perfetto-compatible timeline for `terminus`, `claude-code`, and `mini-swe-agent` runs.
 
+With `--runtime docker`, the trace header's `environment.task_image` records the image the running main container was created from, including when the task's own `docker-compose.yaml` replaces the configured image: `image`, pinned by registry digest (`repository@sha256:<digest>`), and `platform`, such as `linux/amd64`. For a tag that covers several CPU architectures, the digest identifies the multi-architecture index, so pull it with `docker pull --platform <platform> <image>` to get the image that ran. When the task's resolved Compose configuration builds the main image from a Dockerfile, only `platform` is recorded, because that image is in no registry, even though Docker's containerd image store gives it a digest.
+
 Add `--trajectory-timings omit` as well for a trajectory you plan to share without its measurements. The finalized trajectory then has no start, finish, or wall time on any record, and each command records the LLM call it followed instead, which is enough for `tasktrace` to replay it in order. No Perfetto timeline is written, and the run's own reports still measure time as usual.
 
 ### Live CPU and peak-concurrency profiling
@@ -568,6 +602,8 @@ tasktrace_capture/
   enroot_env.py        # Harbor BaseEnvironment plugin using Enroot
   docker_env.py        # Harbor BaseEnvironment plugin using Docker
   opensandbox_env.py   # Harbor BaseEnvironment plugin using remote OpenSandbox
+  openshell_env.py     # Harbor BaseEnvironment plugin using NVIDIA OpenShell sandboxes
+  openshell/           # OpenShell CLI client, managed gateway, derived images, and sandbox policy
   apptainer_env.py     # Harbor BaseEnvironment plugin using Apptainer (see apptainer/)
   apptainer/           # Apptainer image, lifecycle, transfer, and policy components
 ```
@@ -582,9 +618,10 @@ The CLI adds this import path automatically.
 
 ## Current Limitations
 
-- Run only one Enroot or Apptainer TaskTrace-capture instance per node. Concurrent instances can interfere with each other and distort CPU metrics, so use separate Slurm jobs for parallel sweeps.
+- Run only one Enroot, Apptainer, or OpenShell TaskTrace-capture instance per node. Concurrent instances can interfere with each other and distort CPU metrics, so use separate Slurm jobs for parallel sweeps.
 - Docker supports multiple instances with `--allow-parallel-docker`.
 - OpenSandbox runs remotely and is not subject to the one-instance-per-node restriction.
+- OpenShell sandboxes run as a non-root user behind a network allowlist, and each task runs from an image built from the task image; see [OpenShell](#openshell-local-sandboxes-with-network-allowlists).
 - `network_mode="no-network"` and legacy `allow_internet=False` are rejected by default because Enroot requires privileges unavailable on typical HPC targets to isolate networking. For compatibility testing only, `--enroot-network-policy best-effort` runs with public host networking, emits a warning, and records the unenforced policy in each trial's `network_policy.json`.
 - Enroot does not support arbitrary multi-stage Dockerfile builds; it uses the base image and supported task setup paths.
 - Apptainer requires a prepared, native-architecture SIF and direct-SIF host support.

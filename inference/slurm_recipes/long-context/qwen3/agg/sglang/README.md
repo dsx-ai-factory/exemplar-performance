@@ -1,19 +1,12 @@
 # Agentic Inference Long-Context Benchmark
 
-Benchmarks the LLM side of an **agentic coding workload** as a performance test.
-Handling many concurrent sessions with long context, many turns, and tool delays
-requires KV-cache management and offload to maintain efficiency.
+Benchmarks the LLM side of an **agentic coding workload** as a performance test. Handling many concurrent sessions with long context, many turns, and tool delays requires KV-cache management and offload to maintain efficiency.
 
 - **Model**: Qwen3-32B (bf16) configured for 128k context
-- **Backend**: sglang aggregated config with hierarchical cache (hicache) enabled
-  for offloading to CPU
+- **Backend**: sglang aggregated config with hierarchical cache (hicache) enabled for offloading to CPU
 - **Driver**: srt-slurm
-- **Benchmarking tool**: [AIPerf](https://github.com/ai-dynamo/aiperf) agentic
-  coding test scenario. This scenario runs a fixed-time test,
-  while maintaining a fixed number of concurrent multi-turn agentic sessions,
-  creating requests based on Wekka-style session traces with "tool call" delays.
-- **Dataset**: custom dataset built from a collection of agentic-coding benchmark
-  execution trajectories.
+- **Benchmarking tool**: [AIPerf](https://github.com/ai-dynamo/aiperf) agentic coding test scenario. This scenario runs a fixed-time test, while maintaining a fixed number of concurrent multi-turn agentic sessions, creating requests based on Wekka-style session traces with "tool call" delays.
+- **Dataset**: custom dataset built from a collection of agentic-coding benchmark execution trajectories, pinned to the revision `metadata.yaml` downloads.
 - **SKU**: gb200
 
 ## Install
@@ -33,11 +26,9 @@ cd $LLMB_INSTALL
 llmb-run submit -w inference_qwen3_long --scale 1
 ```
 
-The script runs a sweep over session concurrencies (4,8,16,24,32,48,64), as separate slurm jobs,
-one node each. The jobs currently take about 1 hour to run.
+The script runs a sweep over session concurrencies (4,8,16,24,32,48,64), as separate slurm jobs, one node each. The jobs currently take about 1 hour to run.
 
-Currently AIPerf is pulled from github at run time, so the compute nodes need
-network access.
+Currently AIPerf is pulled from github at run time, so the compute nodes need network access. Every request switches the chat template's thinking on (`chat_template_kwargs` `{"enable_thinking": true}`). aiperf's `--random-seed` is fixed, so every run replays the same requests from the trace.
 
 ### Choosing the concurrency sweep
 
@@ -51,8 +42,7 @@ llmb-run submit -w inference_qwen3_long --scale 1
 
 ## Where outputs land
 
-Each concurrency's benchmark writes under
-`$LLMB_WORKLOAD/srt-slurm/outputs/<benchmark-jobid>/`:
+Each concurrency's benchmark writes under `$LLMB_WORKLOAD/srt-slurm/outputs/<benchmark-jobid>/`:
 
 ```text
 outputs/
@@ -65,8 +55,7 @@ outputs/
 
 ## Viewing results
 
-Once the sweep finishes, render the summary table (concurrency, p50 request
-latency, effective total throughput) with the bundled helper:
+Once the sweep finishes, render the summary table (concurrency, p50 request latency, effective total throughput) with the bundled helper:
 
 ```bash
 export LLMB_WORKLOAD="$LLMB_INSTALL/workloads/inference_qwen3_long"

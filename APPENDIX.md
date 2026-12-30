@@ -32,7 +32,7 @@ An optimization algorithm used to minimize the loss function by iteratively upda
 
 ### 8. **Gradient Accumulation (GA)**
 
-A training technique where gradients are accumulated over multiple microbatches before performing a single optimizer step
+A training technique where gradients are accumulated over multiple microbatches before performing a single optimizer step.
 
 ### 9. **Global Batch Size (GBS)**
 
@@ -40,11 +40,11 @@ The total number of samples processed across all GPUs before a parameter update 
 
 ### 10. **Microbatch Size (MBS)**
 
-The number of samples processed in a single step(forward+backward only) on a single GPU.
+The number of samples processed in a single step (forward+backward only) on a single GPU.
 
 ### 11. **DataParallel (DP)**
 
-A parallelization technique where each DP worker works on different input data and the model parameters are updated with an average of the gradients across all the DP workers. For MOE models, DP here referrers to DP on the Attention block.
+A parallelization technique where each DP worker works on different input data and the model parameters are updated with an average of the gradients across all the DP workers. For MoE models, DP here refers to DP on the Attention block.
 
 ### 12. **TensorParallel (TP)**
 
@@ -56,11 +56,11 @@ A parallelization technique that divides consecutive layers of the model across 
 
 ### 14. **Virtual Pipeline Parallelism (VP)**
 
-A technique that is used to reduce the pipeline bubbles or a measure of the time the GPUS spend idle when pipeline parallelism is enabled. See more information [here](https://docs.nvidia.com/nemo-framework/user-guide/24.09/nemotoolkit/features/parallelisms.html#interleaved-pipeline-parallel-schedule)
+A technique that is used to reduce the pipeline bubbles or a measure of the time the GPUs spend idle when pipeline parallelism is enabled. See more information [here](https://docs.nvidia.com/nemo-framework/user-guide/24.09/nemotoolkit/features/parallelisms.html#interleaved-pipeline-parallel-schedule).
 
 ### 15. **Fully Sharded Data Parallel (FSDP)**
 
-A parallelism technique that enables GPU memory savings by sharding the model parameters, gradients, and optimizer states across GPUs
+A parallelism technique that enables GPU memory savings by sharding the model parameters, gradients, and optimizer states across GPUs.
 
 ### 16. **Model FLOP Utilization (MFU)**
 
@@ -68,7 +68,7 @@ A metric that measures the efficiency of GPU usage in AI computations by compari
 
 ### 17. **Expert Parallelism (EP)**
 
-The model parallelism strategy used in Mixture of Experts (MoE) architectures, that distributes experts of an MoE model across GPUs.
+The model parallelism strategy used in Mixture of Experts (MoE) architectures that distributes experts of an MoE model across GPUs.
 
 ### 18. **Expert Tensor Parallelism (ETP)**
 

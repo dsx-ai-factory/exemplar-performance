@@ -125,9 +125,59 @@ When the installer runs the setup for this recipe, it prepares the Llama 2 70B f
 - It requires GPU resources. Ensure your SLURM partition has available GPUs.
 - To verify that the checkpoint has been downloaded successfully, refer to the [Storage Requirements and Verification](#storage-requirements-and-verification) section.
 
+### Kubernetes (GB300)
+
+On Kubernetes the installer skips this setup task, so convert the checkpoint once with the provided Job. It writes the checkpoint to the workdir PVC at `checkpoints/llama2_70b`, which the training pods read as `/nemo_run/checkpoints/llama2_70b`. A workdir PVC is required, with about 140 GiB free. The conversion runs on CPU on a single arm64 node and needs about 300 GiB of memory; the Hugging Face download goes to node-local storage and is removed when the Job pod is deleted.
+
+```bash
+sed -e 's/<NAMESPACE>/my-namespace/' -e 's/<WORKDIR_PVC>/my-workdir-pvc/' \
+    -e 's/<HF_TOKEN_SECRET>/hf-token/' -e 's/<HF_TOKEN_SECRET_KEY>/token/' \
+    k8s_convert_checkpoint.yaml | kubectl apply -f -
+kubectl logs -n my-namespace -f job/llama2-70b-convert-checkpoint
+```
+
+Use the namespace, PVC and Hugging Face token secret from the `kubernetes:` block of your `cluster_config.yaml`. If your cluster needs registry credentials to pull the image, uncomment `imagePullSecrets` in the Job and set it to one of your `image_pull_secrets`.
+
+The Job does not retry. If it fails, delete it before applying it again:
+
+```bash
+kubectl delete job -n my-namespace llama2-70b-convert-checkpoint --ignore-not-found
+```
+
+To read the checkpoint from a different path in the pods, set `LLAMA2_CHECKPOINT_PATH` when you submit.
+
 ## Prepare Dataset
 
-This workload uses MLPerf mock training data by default (`MLPERF_DATA=mock`). No manual dataset preparation is required for standard benchmark runs.
+This workload uses mock training data by default (`MLPERF_DATA=mock`). No dataset files are required for those runs. Real MLPerf datasets are not supported on Kubernetes yet; Kubernetes runs use mock data.
+
+To finetune on packed SCROLLS GovReport, download the public Hugging Face snapshot with the helper script.
+
+```bash
+cd $LLMB_INSTALL/llmb_repo/llama2/finetune
+./download_dataset.sh
+```
+
+The helper pulls `regisss/scrolls_gov_report_preprocessed_mlperf_2` and writes:
+
+```text
+$LLMB_WORKLOAD/datasets/gov_report/train.npy
+$LLMB_WORKLOAD/datasets/gov_report/validation.npy
+```
+
+To use a different destination, export `GOV_REPORT_DIR` before running the download helper and keep it exported (or pass it with `--env GOV_REPORT_DIR=...` when using `llmb-run`) when you launch the workload; both `download_dataset.sh` and `launch.sh` read it, and the launcher otherwise looks in the default location.
+
+```bash
+export GOV_REPORT_DIR=/path/to/gov_report
+./download_dataset.sh
+```
+
+To replace existing files, prefix the download command with `FORCE_DATASET_DOWNLOAD=true`:
+
+```bash
+FORCE_DATASET_DOWNLOAD=true ./download_dataset.sh
+```
+
+Then submit with `MLPERF_DATA=gov_report`.
 
 # Run Finetuning
 
@@ -146,6 +196,9 @@ llmb-run submit -w finetune_llama2_mlperf --dtype fp8 --scale 8
 
 # Run a benchmark with llmb-run (FP8, 72 GPUs)
 llmb-run submit -w finetune_llama2_mlperf --dtype fp8 --scale 72
+
+# Run on packed SCROLLS GovReport after ./download_dataset.sh
+llmb-run submit -w finetune_llama2_mlperf --dtype fp8 --scale 8 --env MLPERF_DATA=gov_report
 ```
 
 ### Additional SLURM Parameters
@@ -190,7 +243,13 @@ Alternatively, you can run finetuning directly using the launch script. This met
 ### Command Template
 
 ```shell
-JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
+JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [MLPERF_DATA=mock|gov_report] [ADDITIONAL_SLURM_PARAMS=<params>] ./launch.sh
+```
+
+GovReport example (after `./download_dataset.sh`):
+
+```shell
+MLPERF_DATA=gov_report JOB_TOTAL_GPUS=8 GPU_TYPE=gb200 ./launch.sh
 ```
 
 ### Environment Variables
@@ -206,7 +265,8 @@ JOB_TOTAL_GPUS=<number> GPU_TYPE=<type> [DTYPE=<precision>] [ADDITIONAL_SLURM_PA
 
 - `DTYPE`: Precision format (default: `fp8`). Supported: `fp8`.
   - Note: `launch.sh` also contains an experimental `nvfp4` code path. It is not exposed through `llmb-run` (the workload metadata lists only FP8) and is not validated for this release; it is reachable only by invoking `launch.sh` directly with `DTYPE=nvfp4`.
-- `MLPERF_DATA`: Dataset mode (default: `mock`)
+- `MLPERF_DATA`: Dataset mode (default: `mock`). Supported: `mock`, `gov_report`.
+  - `gov_report` requires packed files from `./download_dataset.sh`. Override the location with `GOV_REPORT_DIR` if they are not at `$LLMB_WORKLOAD/datasets/gov_report`.
 - `MAX_STEPS`: Number of training steps (default: `500`)
 - `ADDITIONAL_SLURM_PARAMS`: Extra `sbatch` flags (e.g. `--nodelist`, `--reservation`), semicolon-separated
   - Example: `"nodelist=node001,node002;reservation=my_reservation;exclusive"`
@@ -262,14 +322,14 @@ llmb-run submit -w finetune_llama2_mlperf --dtype fp8 --scale 8 -p
 
 - Specify job steps to profile:
   - `PROFILE_START_STEP`: start profiling on this job step.
-  * Default: 495
+    - Default: 495
   - `PROFILE_STOP_STEP`: stop profiling on this job step.
-  * Default: 500
+    - Default: 500
 - Enable GPU metrics collection:
   - `ENABLE_GPU_METRICS`: Enable GPU metrics collection during Nsight profiling (default: false)
-  * When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
-  * Provides additional GPU utilization, memory usage, and compute efficiency data
-  * May require additional system configuration for GPU device metrics to work properly
+    - When set to `true` along with `ENABLE_PROFILE=true`, captures detailed GPU performance metrics
+    - Provides additional GPU utilization, memory usage, and compute efficiency data
+    - May require additional system configuration for GPU device metrics to work properly
 
 **Example command with GPU metrics:**
 
@@ -316,6 +376,6 @@ checkpoint/
 └── llama2_70b/        # Megatron-Bridge checkpoint converted from meta-llama/Llama-2-70b-hf
 ```
 
-Since this workload uses MLPerf mock training data by default (`MLPERF_DATA=mock`), no dataset files are downloaded or cached — mock batches are generated synthetically at runtime, so there is no `datasets/` folder under `checkpoint/`.
+Mock runs (`MLPERF_DATA=mock`) do not download dataset files. GovReport runs store packed artifacts at `${LLMB_WORKLOAD}/datasets/gov_report/` (`train.npy` and `validation.npy`) after `./download_dataset.sh`.
 
 The training configuration is passed the converted checkpoint directly via `--pretrained_checkpoint $LLMB_WORKLOAD/checkpoint/llama2_70b`, loaded for LoRA finetuning (`--task lora`).

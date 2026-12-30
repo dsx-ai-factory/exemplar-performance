@@ -29,7 +29,7 @@ A trajectory has to be captured once, somewhere, before anything can be replayed
 
 ## Available recipes
 
-All recipes run on NVIDIA Grace CPUs (Arm Neoverse V2) with enroot, and have been tested only in GB300 and GB200 nodes.
+All recipes run on NVIDIA Grace CPUs (Arm Neoverse V2) and have been tested only in GB300 and GB200 nodes. The CPU recipes are Slurm batch scripts that start their containers with enroot. The GPU recipes run through [srt-slurm](https://github.com/NVIDIA/srt-slurm).
 
 | Workload key                             | GPUs             | What runs                                                                                                                                                   | Path                                              |
 | ---------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
@@ -38,13 +38,13 @@ All recipes run on NVIDIA Grace CPUs (Arm Neoverse V2) with enroot, and have bee
 | `inference_tasktrace_capture_replay_gpu` | 4 GB300 or GB200 | vLLM (Nemotron 3 Ultra NVFP4, TP4) on the node; live mini-swe-agent run on `django__django-11490` against it, then replay of both halves of that trajectory | `tasktrace-capture-replay-gpu/swebench-verified/` |
 | `inference_tasktrace_replay_gpu`         | 4 GB300 or GB200 | vLLM on the node; replay of both halves of the shipped `django__django-11490` trajectory                                                                    | `tasktrace-replay-gpu/swebench-verified/`         |
 
-The GPU recipes also need about 356 GB of model weights, downloaded once per install.
+The GPU recipes also need about 356 GB of model weights, downloaded once per install and shared by both.
 
 See the per-recipe `README.md` inside each folder for prerequisites, overrides, outputs and trajectory provenance.
 
 ## Viewing results
 
-All four recipes write `summary.json` into the job's experiment directory and share one command to read it. `llmb-run jobs` shows Slurm status only; the verdict command adds the outcome and why.
+All four recipes write `summary.json` into the job's run directory (the GPU recipes under its `logs/tasktrace/`) and share one command to read it. `llmb-run jobs` shows Slurm status only; the verdict command adds the outcome and why.
 
 ### One run
 
@@ -72,14 +72,14 @@ Summary     : .../summary.json
 
 `PASS` means every recorded tool call re-ran with its recorded outcome. An action that the recorded run never executed is skipped, so `91/92 actions` can still pass.
 
-`Tool time` is the replay's tool time divided by the capture's. A capture recorded without timings (`RUN_CONF_CAPTURE_TRAJECTORY_TIMINGS=omit`) has nothing to divide by: the row shows the replay's own time, and `llm wait` and `tool busy` show `n/a`. `reward` is the verifier's score for the agent's answer. Neither affects PASS or FAIL.
+`Tool time` is the replay's tool time divided by the capture's. A capture recorded without timings (always on the GPU recipe, with `RUN_CONF_CAPTURE_TRAJECTORY_TIMINGS=omit` on the CPU one) has nothing to divide by: the row shows the replay's own time, and `llm wait` and `tool busy` show `n/a`. `reward` is the verifier's score for the agent's answer. Neither affects PASS or FAIL.
 
 The replay-only report omits the `Model`, `Capture`, and `Image` rows, and its `Tool time` row shows only the replay's own time (`<sec> replay`).
 
-The GPU recipes add two rows. `Server` describes the vLLM server the run brought up. `LLM time` is the LLM side's counterpart of `Tool time`: a ratio on a capture+replay with timings, otherwise the replay's own time. For a PASS, every recorded LLM call must replay. Example output for a GPU replay run:
+The GPU recipes add two rows. `Server` describes the vLLM server the run used. `LLM time` is the LLM side's counterpart of `Tool time`; their trajectories carry no timings, so it shows the replay's own time. For a PASS, every recorded LLM call must replay. Example output for a GPU replay run:
 
 ```text
-Server      : vllm 0.20.1  |  nemotron-3-ultra-nvfp4  |  TP4  |  4x NVIDIA GB300  |  ready in <sec>
+Server      : vllm 0.20.1  |  nemotron-3-ultra-nvfp4  |  TP4  |  4x NVIDIA GB300
 LLM time    : <sec> replay  |  111/111 calls  |  pacing unpaced
 ```
 
@@ -111,7 +111,7 @@ Job ID    Outcome  Mode            LLM wait  Tool busy  Replay                  
 - `Mode` is `capture+replay` or `replay`; GPU runs append `gpu` (shown as `replay gpu`).
 - `LLM wait` and `Tool busy` are the live run's time waiting on the model and running tool calls; replay-only runs have no live phase, and a capture recorded without timings shows `n/a`.
 - `Tool time` is the capture+replay ratio from the single-run report; `-` for replay-only runs and captures recorded without timings.
-- `LLM time` is the same ratio for the LLM side of a capture+replay GPU run; `-` otherwise.
+- `LLM time` is the same ratio for the LLM side of a GPU run; `-` when there is nothing to compare, as for the GPU recipes' trajectories without timings.
 - `Notes` is the first diagnosed cause of a failure; empty for a passing run.
 - Jobs that are submitted but not started show as `PENDING`, and started jobs without a summary yet as `RUNNING`; neither affects the exit code. For a single run in those states the report says so and exits 2, so a script cannot mistake an unfinished run for PASS (0) or FAIL (1).
 
@@ -122,8 +122,8 @@ Job ID    Outcome  Mode            LLM wait  Tool busy  Replay                  
 - **The job runs on nodes that aren't NVIDIA Grace, or is rejected with "Cannot find GPU specification".** The CPU recipes go to the install's CPU partition, which on some clusters holds other Arm CPUs (for example Ampere or Graviton), or to a GPU partition that only accepts jobs that request GPUs. Run on the GB300/GB200 GPU partition instead:
   - For one run: `--slurm-arg partition=<gpu-partition> --slurm-arg gres=gpu:4`.
   - For every run: set the install's CPU partition to the GPU partition with 4 GPUs. Choose it when `llmb-install` asks, set `cpu_partition` and `cpu_partition_gres: 4` in a [headless playfile](../../../cli/llmb-install/docs/headless-installation.md), or change `slurm.cpu.partition` and `slurm.cpu.gres` in an existing `cluster_config.yaml`.
-- **The install stops with "Could not detect the NVLink domain"** (or reports a size other than NVL72) on a GB200/GB300 cluster. In an interactive install, choose NVL72 when asked. In a headless install, add `nvl_domain: 72` to the playfile. The CPU recipes use no GPU, so for them the value doesn't matter; it does for the GPU recipes.
+- **The install stops with "Could not detect the NVLink domain"** (or reports a size other than NVL72) on a GB200/GB300 cluster. In an interactive install, choose NVL72 when asked. In a headless install, add `nvl_domain: 72` to the playfile. Each of these recipes uses one node, so the value doesn't affect them.
 
 ## Repository layout
 
-Trajectories are stored under `inference/trajectories/<model>/<agent-harness>/<dataset>/<task>/`, each with a `trace.json` manifest that the launch scripts resolve the `-s` selector against. Two ship today: `nemotron-3-ultra-nvfp4/`, recorded against the public NVIDIA API for the CPU recipes, and `nemotron-3-ultra-vllm/`, recorded by the GPU capture recipe for the GPU recipes. Both were recorded without their timings: each tool call keeps its command, its outcome and the LLM call it followed. The capture recipes stage their output in that same layout with a provenance record, with timings unless `RUN_CONF_CAPTURE_TRAJECTORY_TIMINGS=omit`.
+Trajectories are stored under `inference/trajectories/<model>/<agent-harness>/<dataset>/<task>/`, each with a `trace.json` manifest that the recipes resolve the `-s` selector against. Two ship today: `nemotron-3-ultra-nvfp4/`, recorded against the public NVIDIA API for the CPU recipes, and `nemotron-3-ultra-vllm/`, recorded by the GPU capture recipe for the GPU recipes. Both were recorded without their timings: each tool call keeps its command, its outcome and the LLM call it followed. The capture recipes stage their output in that same layout with a provenance record: the GPU one without timings, the CPU one with timings unless `RUN_CONF_CAPTURE_TRAJECTORY_TIMINGS=omit`.

@@ -710,6 +710,75 @@ fn raw_artifact(
     }))
 }
 
+/// List AgentScry's per-action attribution beside replay-actions: both are
+/// derived from retained evidence without running the workload again.
+fn add_action_attribution(
+    bundle: &mut Value,
+    attribution: &Value,
+    output_dir: &Path,
+) -> Result<(), PipelineError> {
+    if let Some(path) = attribution.get("path").and_then(Value::as_str) {
+        let artifact = raw_artifact(
+            "agentscry-action-processes",
+            &output_dir.join(path),
+            output_dir,
+            crate::process_accounting::ATTRIBUTION_PROFILER_ID,
+        )?;
+        bundle
+            .get_mut("artifacts")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| PipelineError::new("coordinator artifacts must be a list"))?
+            .push(artifact);
+    }
+    bundle
+        .get_mut("profilers")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| PipelineError::new("coordinator profilers must be a list"))?
+        .push(crate::process_accounting::attribution_profiler_row(
+            attribution,
+        ));
+    Ok(())
+}
+
+/// The augmented bundle's verdict, with the statuses of the rows the pipeline
+/// added that can lower it from the coordinator's. Read it before
+/// `finish_bundle_provenance` replaces the coordinator's `evidence_status`.
+fn augmented_evidence_status(bundle: &Value) -> (&'static str, Value) {
+    let status_of = |profiler_id: &str| {
+        bundle
+            .get("profilers")
+            .and_then(Value::as_array)
+            .and_then(|profilers| {
+                profilers.iter().find(|profiler| {
+                    profiler.get("profiler_id").and_then(Value::as_str) == Some(profiler_id)
+                })
+            })
+            .and_then(|profiler| profiler.get("status"))
+            .cloned()
+    };
+    let replay_status =
+        status_of("replay-actions").unwrap_or_else(|| Value::String("missing".to_owned()));
+    let attribution_status = status_of(crate::process_accounting::ATTRIBUTION_PROFILER_ID);
+    let combined = match (
+        bundle
+            .pointer("/extensions/evidence_status")
+            .and_then(Value::as_str),
+        replay_status.as_str(),
+        attribution_status.as_ref().and_then(Value::as_str),
+    ) {
+        (Some("invalid"), _, _) | (_, Some("invalid" | "dropped"), _) | (_, _, Some("invalid")) => {
+            "invalid"
+        }
+        (Some("partial"), _, _) | (_, Some("missing" | "unalignable"), _) => "partial",
+        _ => "valid",
+    };
+    let mut statuses = json!({"replay-actions": replay_status});
+    if let Some(status) = attribution_status {
+        statuses[crate::process_accounting::ATTRIBUTION_PROFILER_ID] = status;
+    }
+    (combined, statuses)
+}
+
 fn finish_bundle_provenance(
     bundle: &mut Value,
     output_dir: &Path,
@@ -779,17 +848,7 @@ fn finish_bundle_provenance(
                 "phase_log": Value::Null,
             }),
         );
-    let replay_status = bundle
-        .get("profilers")
-        .and_then(Value::as_array)
-        .and_then(|profilers| {
-            profilers.iter().find(|profiler| {
-                profiler.get("profiler_id").and_then(Value::as_str) == Some("replay-actions")
-            })
-        })
-        .and_then(|profiler| profiler.get("status"))
-        .cloned()
-        .unwrap_or_else(|| Value::String("missing".to_owned()));
+    let (combined, augmentation_statuses) = augmented_evidence_status(bundle);
     let extensions = bundle
         .get_mut("extensions")
         .and_then(Value::as_object_mut)
@@ -798,18 +857,13 @@ fn finish_bundle_provenance(
         .get("evidence_status")
         .cloned()
         .unwrap_or(Value::Null);
-    let combined = match (coordinator_status.as_str(), replay_status.as_str()) {
-        (Some("invalid"), _) | (_, Some("invalid" | "dropped")) => "invalid",
-        (Some("partial"), _) | (_, Some("missing" | "unalignable")) => "partial",
-        _ => "valid",
-    };
     extensions.insert(
         "augmentation_schema_version".to_owned(),
         Value::String(AUGMENTATION_VERSION.to_owned()),
     );
     extensions.insert(
         "augmentation_profiler_statuses".to_owned(),
-        json!({"replay-actions": replay_status}),
+        augmentation_statuses,
     );
     extensions.insert("coordinator_evidence_status".to_owned(), coordinator_status);
     extensions.insert(
@@ -939,6 +993,54 @@ fn summary_is_valid(
     }
 }
 
+/// Judge the replay of the steps before a measured step range and record the
+/// verdict in `prefix`. The measured steps start from the state it leaves, so
+/// a prefix that diverged from the recording, or left background work running
+/// at the cut, invalidates the range.
+fn judge_prefix_replay(
+    output_dir: &Path,
+    prefix: &mut Map<String, Value>,
+    fields: &Map<String, Value>,
+    checkpoint: bool,
+) -> bool {
+    let path = PathBuf::from(
+        prefix
+            .get("replay_report")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let reasons = validated_output_file(output_dir, &path, "prefix replay report")
+        .and_then(|path| read_object(&path, "prefix replay report"))
+        .and_then(|replay| {
+            let summary = object(&replay["summary"], "prefix replay summary")?;
+            let mut reasons = Vec::new();
+            if !summary_is_valid(&replay, summary, fields) {
+                reasons.push("prefix replay did not reproduce every recorded tool outcome");
+            }
+            // ATIF replays end the background sessions they started; trace
+            // replays kill the helper processes their commands left running.
+            // A checkpoint, which holds files and not processes, records them
+            // and warns instead.
+            if !checkpoint
+                && [
+                    &replay["summary"]["sessions_terminated_at_end"],
+                    &replay["orphan_adoption"]["helpers_killed_after_last_action"],
+                ]
+                .iter()
+                .any(|left| left.as_array().is_some_and(|left| !left.is_empty()))
+            {
+                reasons
+                    .push("prefix replay left background work running at the start of the range");
+            }
+            prefix.insert("replay_summary".to_owned(), Value::Object(summary.clone()));
+            Ok(reasons.into_iter().map(str::to_owned).collect())
+        })
+        .unwrap_or_else(|error| vec![error.to_string()]);
+    prefix.insert("valid".to_owned(), json!(reasons.is_empty()));
+    prefix.insert("invalid_reasons".to_owned(), json!(reasons));
+    reasons.is_empty()
+}
+
 fn copy_optional(report: &mut Map<String, Value>, source: &Value, field: &str) {
     if let Some(value) = source.get(field).filter(|value| !value.is_null()) {
         report.insert(field.to_owned(), value.clone());
@@ -1022,6 +1124,20 @@ pub fn finish_profiled_replay(
             .cloned()
             .unwrap_or(Value::Null),
     );
+    if let Some(section) = container_report
+        .get("process_accounting")
+        .filter(|value| !value.is_null())
+    {
+        report.insert(
+            "process_accounting".to_owned(),
+            crate::process_accounting::pipeline_section(
+                section,
+                &output_dir.join("container_profile"),
+                "container_profile",
+                &replay_path,
+            ),
+        );
+    }
     report.insert(
         "warning".to_owned(),
         container_report
@@ -1057,6 +1173,21 @@ pub fn finish_profiled_replay(
             );
         }
     }
+    if container_report.get("runtime").and_then(Value::as_str) == Some("openshell") {
+        for (source, target) in [
+            ("measurement_scope", "scope"),
+            ("execution_plan", "execution_plan"),
+            ("execution_plan_digest", "execution_plan_digest"),
+            ("openshell", "openshell"),
+        ] {
+            if let Some(value) = container_report
+                .get(source)
+                .filter(|value| !value.is_null())
+            {
+                report.insert(target.to_owned(), value.clone());
+            }
+        }
+    }
     for field in [
         "network_policy",
         "network",
@@ -1072,31 +1203,44 @@ pub fn finish_profiled_replay(
         "cancellation",
         "profiling_valid",
         "profiling_invalid_reasons",
+        "checkpoint_image",
+        "launch_pause",
     ] {
         copy_optional(&mut report, container_report, field);
     }
-    if report.get("runtime").and_then(Value::as_str) == Some("current")
-        && report
-            .get("measurement_validity")
-            .and_then(|value| value.get("valid_for_average_cpu_reporting"))
-            != Some(&Value::Bool(true))
-    {
-        let reason = json!({
-            "profiler_id": "current-container-cgroup-cpu",
-            "status": "invalid",
-            "reasons": ["current-container measurement is not valid for average CPU reporting"],
-        });
-        let reasons = report
-            .entry("profiling_invalid_reasons".to_owned())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if !reasons.is_array() {
-            *reasons = Value::Array(Vec::new());
+    if report.get("runtime").and_then(Value::as_str) == Some("current") {
+        let validity = report.get("measurement_validity");
+        let gate = crate::current_profile::validity_gate(validity);
+        if validity.and_then(|validity| validity.get(gate.field)) != Some(&Value::Bool(true)) {
+            let reason = json!({
+                "profiler_id": gate.profiler_id,
+                "status": "invalid",
+                "reasons": [gate.invalid_reason],
+            });
+            let reasons = report
+                .entry("profiling_invalid_reasons".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !reasons.is_array() {
+                *reasons = Value::Array(Vec::new());
+            }
+            let reasons = reasons.as_array_mut().expect("normalized invalid reasons");
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+            report.insert("profiling_valid".to_owned(), Value::Bool(false));
         }
-        let reasons = reasons.as_array_mut().expect("normalized invalid reasons");
-        if !reasons.contains(&reason) {
-            reasons.push(reason);
-        }
-        report.insert("profiling_valid".to_owned(), Value::Bool(false));
+    }
+    let attribution = report
+        .get("process_accounting")
+        .and_then(|section| section.get("action_attribution"))
+        .filter(|attribution| attribution.get("valid") != Some(&Value::Bool(true)))
+        .cloned();
+    if let Some(attribution) = attribution {
+        crate::process_accounting::invalidate_profile(
+            &mut report,
+            crate::process_accounting::ATTRIBUTION_PROFILER_ID,
+            &attribution["reasons"],
+        );
     }
     let coordinated = coordinated_baseline
         || !profile_sets.is_empty()
@@ -1161,7 +1305,25 @@ pub fn finish_profiled_replay(
         .and_then(Value::as_object)
         .ok_or_else(|| PipelineError::new("replay report summary must be an object"))?;
     report.insert("replay_summary".to_owned(), Value::Object(summary.clone()));
+    let judged = |prefix: Option<&mut Value>, checkpoint: bool| {
+        prefix
+            .and_then(Value::as_object_mut)
+            .map_or(true, |prefix| {
+                let checkpoint = checkpoint || prefix.contains_key("checkpoint");
+                judge_prefix_replay(output_dir, prefix, fields, checkpoint)
+            })
+    };
+    let prefix_valid = judged(
+        report
+            .get_mut("step_range")
+            .and_then(|range| range.get_mut("prefix")),
+        false,
+    );
+    // A checkpoint's replay is the prefix of the range that resumes from it.
+    let checkpoint_valid = judged(report.get_mut("checkpoint"), true);
     if !summary_is_valid(&replay, summary, fields)
+        || !prefix_valid
+        || !checkpoint_valid
         || report.get("profiling_valid") == Some(&Value::Bool(false))
     {
         report.insert("status".to_owned(), Value::String("invalid".to_owned()));
@@ -1169,8 +1331,14 @@ pub fn finish_profiled_replay(
 
     let mut augmented_bundle = None;
     if coordinated {
-        let (direct_attachment, bundle, direct_path, direct_sha256) =
+        let (direct_attachment, mut bundle, direct_path, direct_sha256) =
             direct_bundle(container_report, output_dir, &replay, &replay_path)?;
+        if let Some(attribution) = report
+            .get("process_accounting")
+            .and_then(|section| section.get("action_attribution"))
+        {
+            add_action_attribution(&mut bundle, attribution, output_dir)?;
+        }
         let bundle_path = output_dir.join("evidence_bundle.json");
         report.insert(
             "coordinator_evidence_bundle".to_owned(),
@@ -1193,6 +1361,9 @@ pub fn finish_profiled_replay(
         if let Some(plan) = bundle.pointer("/provenance/execution_plan") {
             report.insert("execution_plan".to_owned(), plan.clone());
         }
+        // This entry describes the augmented bundle, so it carries that
+        // bundle's verdict; the coordinator's own stays in its attachment.
+        let (evidence_status, _) = augmented_evidence_status(&bundle);
         report.insert(
             "evidence_bundle".to_owned(),
             json!({
@@ -1201,7 +1372,7 @@ pub fn finish_profiled_replay(
                 "generation_method": "verified-direct-coordinator-bundle-augmentation",
                 "coordinator_source": "coordinator_evidence_bundle",
                 "coordination_status": direct_attachment.get("coordination_status").cloned().unwrap_or(Value::Null),
-                "evidence_status": direct_attachment.get("evidence_status").cloned().unwrap_or(Value::Null),
+                "evidence_status": evidence_status,
                 "all_selected_profilers_valid": direct_attachment.get("all_selected_profilers_valid").cloned().unwrap_or(Value::Null),
                 "profile_sets": profile_sets,
                 "sha256_manifest": output_dir.join("unified_profile_artifacts.json").to_string_lossy(),
@@ -1541,17 +1712,124 @@ mod tests {
     }
 
     #[test]
-    fn current_runtime_projects_scope_and_fails_closed_on_invalid_exclusivity() {
+    fn a_failed_action_attribution_invalidates_the_replay_profile() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("replay")).unwrap();
         write_json(
             &root.path().join("replay/replay_report.json"),
             &json!({
-                "schema_version": "offline-atif-trajectory-replay.v1",
-                "summary": {
-                    "actions_timed_out": 0,
-                    "source_outcome_mismatch_count": 0,
-                },
+                "schema_version": "offline-trace-replay.v1",
+                "summary": {"actions_timed_out": 0, "source_outcome_mismatch_count": 0},
+            }),
+        )
+        .unwrap();
+        let finish = |container: &Value| {
+            finish_profiled_replay(
+                container,
+                root.path(),
+                Path::new("replay/replay_report.json"),
+                json!({"schema_version": "trace-profile.v1"}),
+                &[],
+                false,
+            )
+            .unwrap()
+        };
+        let mut container = json!({
+            "image_identity": null,
+            "cpu": {"usage_sec": 1.0, "wall_sec": 2.0},
+            "strace": {"mode": "none"},
+            "warning": "diagnostic",
+            "command_exit_code": 0,
+        });
+        assert_eq!(finish(&container)["status"], "valid");
+        // No processes.json was written, so the attribution cannot be built.
+        container["process_accounting"] = json!({"status": "valid", "reasons": [], "files": {}});
+        let report = finish(&container);
+        assert_eq!(
+            report["process_accounting"]["action_attribution"]["valid"],
+            false
+        );
+        assert_eq!(report["profiling_valid"], false);
+        assert_eq!(report["status"], "invalid");
+        assert_eq!(
+            report["profiling_invalid_reasons"][0]["profiler_id"],
+            "agentscry-action-attribution"
+        );
+    }
+
+    #[test]
+    fn a_failed_action_attribution_invalidates_the_augmented_bundle() {
+        use crate::process_accounting::ATTRIBUTION_PROFILER_ID;
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path();
+        for name in [
+            "direct.json",
+            "pipeline.json",
+            "container.json",
+            "actions.json",
+        ] {
+            fs::write(output.join(name), "{}").unwrap();
+        }
+        let augmented = |attribution: Value| {
+            let mut bundle = json!({
+                "profilers": [{"profiler_id": "replay-actions", "status": "valid"}],
+                "artifacts": [],
+                "provenance": {},
+                "extensions": {"evidence_status": "valid"},
+            });
+            add_action_attribution(&mut bundle, &attribution, output).unwrap();
+            // The pipeline report is written first and takes its verdict here.
+            let (reported, _) = augmented_evidence_status(&bundle);
+            finish_bundle_provenance(
+                &mut bundle,
+                output,
+                &output.join("pipeline.json"),
+                &output.join("direct.json"),
+                "direct-sha",
+                &output.join("container.json"),
+            )
+            .unwrap();
+            assert_eq!(bundle["extensions"]["evidence_status"], reported);
+            bundle
+        };
+        let valid = augmented(json!({"path": "actions.json", "valid": true, "reasons": []}));
+        assert_eq!(
+            valid["artifacts"][0]["artifact_id"],
+            "agentscry-action-processes"
+        );
+        assert_eq!(
+            valid["profilers"][1]["profiler_id"],
+            ATTRIBUTION_PROFILER_ID
+        );
+        let extensions = &valid["extensions"];
+        assert_eq!(extensions["evidence_status"], "valid");
+        assert_eq!(
+            extensions["augmentation_profiler_statuses"][ATTRIBUTION_PROFILER_ID],
+            "valid"
+        );
+        let invalid = augmented(json!({"valid": false, "reasons": ["process_accounting_invalid"]}));
+        assert_eq!(invalid["profilers"][1]["status"], "invalid");
+        assert_eq!(
+            invalid["profilers"][1]["reasons"],
+            json!(["process_accounting_invalid"])
+        );
+        assert_eq!(
+            invalid["extensions"]["coordinator_evidence_status"],
+            "valid"
+        );
+        assert_eq!(invalid["extensions"]["evidence_status"], "invalid");
+        assert_eq!(invalid["extensions"]["all_bundle_evidence_valid"], false);
+    }
+
+    /// A current-runtime profile joined to a trace replay that reproduced every outcome.
+    fn finish_current_profile(measurement_validity: Value) -> Value {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("replay")).unwrap();
+        write_json(
+            &root.path().join("replay/replay_report.json"),
+            &json!({
+                "schema_version": "offline-trace-replay.v1",
+                "summary": {"actions_timed_out": 0, "source_outcome_mismatch_count": 0},
             }),
         )
         .unwrap();
@@ -1559,26 +1837,31 @@ mod tests {
             "runtime": "current",
             "scope": "current-container",
             "image_identity": null,
-            "cpu": {"usage_sec": 1.0},
+            "cpu": {"usage_sec": 1.5, "wall_sec": 2.0},
             "environment_identity": {"runtime": "current"},
             "task_environment": {"unset_variables": ["VIRTUAL_ENV"]},
-            "measurement_validity": {
-                "valid_for_average_cpu_reporting": false,
-                "exclusive_single_task_container_asserted": false,
-            },
+            "measurement_validity": measurement_validity,
             "strace": {"mode": "none"},
             "warning": "diagnostic",
             "command_exit_code": 0,
         });
-        let report = finish_profiled_replay(
+        finish_profiled_replay(
             &container,
             root.path(),
             Path::new("replay/replay_report.json"),
-            json!({"schema_version": "atif-trajectory-profile.v1"}),
+            json!({"schema_version": "trace-profile.v1"}),
             &[],
             false,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn current_runtime_projects_scope_and_fails_closed_on_invalid_exclusivity() {
+        let report = finish_current_profile(json!({
+            "valid_for_average_cpu_reporting": false,
+            "exclusive_single_task_container_asserted": false,
+        }));
         assert_eq!(report["runtime"], "current");
         assert_eq!(report["measurement_scope"], "current-container");
         assert_eq!(report["environment_identity"]["runtime"], "current");
@@ -1590,14 +1873,146 @@ mod tests {
         );
     }
     #[test]
-    fn atif_summary_requires_complete_comparable_tool_replay() {
-        let valid = json!({
+    fn current_runtime_without_cgroup_accounting_is_judged_on_wall_time_and_scope() {
+        let validity = |wall_time_valid: bool| {
+            json!({
+                "cpu_accounting": "reaped-processes",
+                "valid_for_wall_time_reporting": wall_time_valid,
+                "valid_for_average_cpu_reporting": false,
+            })
+        };
+        let valid = finish_current_profile(validity(true));
+        assert_eq!(valid["status"], "valid");
+        assert_ne!(valid["profiling_valid"], false);
+        assert_eq!(valid["container_cpu"]["usage_sec"], 1.5);
+
+        let invalid = finish_current_profile(validity(false));
+        assert_eq!(invalid["status"], "invalid");
+        assert_eq!(invalid["profiling_valid"], false);
+        assert_eq!(
+            invalid["profiling_invalid_reasons"][0]["profiler_id"],
+            "current-container-scope"
+        );
+    }
+
+    fn valid_atif_summary(actions: u64) -> Value {
+        json!({
             "actions_timed_out": 0, "actions_skipped_after_timeout": 0,
             "actions_launch_failed": 0, "actions_source_argument_parse_failed": 0,
             "source_outcome_mismatch_count": 0,
             "source_outcome_comparison_unavailable_count": 0,
-            "tool_actions_recorded": 2, "tool_actions_replayed": 2, "actions_executed": 2,
+            "tool_actions_recorded": actions, "tool_actions_replayed": actions,
+            "actions_executed": actions,
+            "sessions_terminated_at_end": [],
+        })
+    }
+
+    #[test]
+    fn step_range_prefix_must_replay_cleanly_for_a_valid_range() {
+        let summary = valid_atif_summary(1);
+        let atif = |summary: &Value| {
+            json!({
+                "schema_version": "offline-atif-trajectory-replay.v1",
+                "summary": summary,
+            })
+        };
+        let profile = |prefix: Option<Value>| {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(root.path().join("replay/prefix")).unwrap();
+            write_json(
+                &root.path().join("replay/replay_report.json"),
+                &atif(&summary),
+            )
+            .unwrap();
+            let prefix_path = root.path().join("replay/prefix/replay_report.json");
+            if let Some(prefix) = &prefix {
+                write_json(&prefix_path, prefix).unwrap();
+            }
+            let fields = json!({
+                "step_range": {
+                    "from_step": 2,
+                    "prefix": {
+                        "through_step": 1,
+                        "replay_report": prefix_path.to_string_lossy(),
+                    },
+                },
+            });
+            finish_profiled_replay(
+                &json!({"cpu": {"valid_for_cpu_performance": true}, "command_exit_code": 0}),
+                root.path(),
+                Path::new("replay/replay_report.json"),
+                fields,
+                &[],
+                false,
+            )
+            .unwrap()
+        };
+
+        let clean = profile(Some(atif(&summary)));
+        assert_eq!(clean["status"], "valid");
+        assert_eq!(clean["step_range"]["prefix"]["valid"], true);
+        assert_eq!(clean["step_range"]["prefix"]["replay_summary"], summary);
+        let trace = json!({
+            "schema_version": "offline-trace-replay.v1",
+            "summary": {"source_outcome_mismatch_count": 0},
         });
+        assert_eq!(profile(Some(trace.clone()))["status"], "valid");
+
+        let mut mismatched = summary.clone();
+        mismatched["source_outcome_mismatch_count"] = json!(1);
+        let mut left_running = summary.clone();
+        left_running["sessions_terminated_at_end"] = json!(["44"]);
+        let mut killed_helpers = trace;
+        killed_helpers["orphan_adoption"] =
+            json!({"helpers_killed_after_last_action": [{"pid": 7, "name": "sleep"}]});
+        for (prefix, reason) in [
+            (Some(atif(&mismatched)), "did not reproduce"),
+            (Some(atif(&left_running)), "left background work running"),
+            (Some(killed_helpers), "left background work running"),
+            (None, "prefix replay report is unavailable"),
+        ] {
+            let report = profile(prefix);
+            assert_eq!(report["status"], "invalid");
+            assert_eq!(report["step_range"]["prefix"]["valid"], false);
+            let reasons = report["step_range"]["prefix"]["invalid_reasons"].to_string();
+            assert!(reasons.contains(reason), "{reasons}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_replay_is_judged_on_its_recorded_outcomes() {
+        // A session left running is recorded with the checkpoint, not judged.
+        for (field, value, valid) in [
+            ("sessions_terminated_at_end", json!(["44"]), true),
+            ("source_outcome_mismatch_count", json!(1), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut summary = valid_atif_summary(1);
+            summary[field] = value;
+            let replay = root.path().join("replay/replay_report.json");
+            fs::create_dir_all(replay.parent().unwrap()).unwrap();
+            write_json(
+                &replay,
+                &json!({"schema_version": "offline-atif-trajectory-replay.v1", "summary": summary}),
+            )
+            .unwrap();
+            let report = finish_profiled_replay(
+                &json!({"cpu": {"valid_for_cpu_performance": true}, "command_exit_code": 0}),
+                root.path(),
+                Path::new("replay/replay_report.json"),
+                json!({"checkpoint": {"replay_report": replay.to_string_lossy()}}),
+                &[],
+                false,
+            )
+            .unwrap();
+            assert_eq!(report["checkpoint"]["valid"], valid);
+            assert_eq!(report["status"], if valid { "valid" } else { "invalid" });
+        }
+    }
+
+    #[test]
+    fn atif_summary_requires_complete_comparable_tool_replay() {
+        let valid = valid_atif_summary(2);
         assert!(atif_summary_is_valid(valid.as_object().unwrap()));
         for field in [
             "actions_timed_out",

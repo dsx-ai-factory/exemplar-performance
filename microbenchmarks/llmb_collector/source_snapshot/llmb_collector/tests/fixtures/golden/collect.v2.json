@@ -1,0 +1,672 @@
+{
+  "version": "2",
+  "collected_at": "2026-10-31T20:50:03.893253+00:00",
+  "system": {
+    "domains": {
+      "cpu": {
+        "commands": {
+          "lscpu": {
+            "id": "lscpu",
+            "description": "CPU topology and capabilities.",
+            "argv": [
+              "lscpu",
+              "--json"
+            ],
+            "command": "lscpu --json",
+            "exit_code": 0,
+            "stdout": "{\"lscpu\": [{\"field\": \"CPU(s):\", \"data\": \"8\"}]}\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": {
+              "architecture": null,
+              "vendor_id": null,
+              "model_name": null,
+              "cpus": 8,
+              "threads_per_core": null,
+              "cores_per_socket": null,
+              "sockets": null,
+              "numa_nodes": null,
+              "numa_node_cpus": {},
+              "flags": [],
+              "class_name": "LscpuInfo",
+              "class_version": 1
+            },
+            "parse_error": null
+          }
+        }
+      },
+      "gpu": {
+        "commands": {
+          "nvidia_smi": {
+            "id": "nvidia_smi",
+            "description": "NVIDIA GPU status and configuration.",
+            "argv": [
+              "nvidia-smi",
+              "-q"
+            ],
+            "command": "nvidia-smi -q",
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": "",
+            "exception": "[Errno 2] No such file or directory: 'nvidia-smi'",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          },
+          "nvidia_smi_topology": {
+            "id": "nvidia_smi_topology",
+            "description": "GPU and NIC topology, including NVLink, PCIe and NUMA affinity.",
+            "argv": [
+              "bash",
+              "-c",
+              "set -o pipefail; nvidia-smi topo -m | sed 's/\\x1b\\[[0-9;]*m//g'"
+            ],
+            "command": "bash -c set -o pipefail; nvidia-smi topo -m | sed 's/\\x1b\\[[0-9;]*m//g'",
+            "exit_code": 0,
+            "stdout": "output of bash -c set -o pipefail; nvidia-smi topo -m | sed 's/\\x1b\\[[0-9;]*m//g'\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          }
+        }
+      },
+      "hardware": {
+        "commands": {
+          "lspci": {
+            "id": "lspci",
+            "description": "PCI devices and their drivers.",
+            "argv": [
+              "lspci",
+              "-v"
+            ],
+            "command": "lspci -v",
+            "exit_code": 0,
+            "stdout": "output of lspci -v\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          }
+        }
+      },
+      "memory": {
+        "commands": {
+          "free": {
+            "id": "free",
+            "description": "System memory usage.",
+            "argv": [
+              "free",
+              "-h",
+              "--si"
+            ],
+            "command": "free -h --si",
+            "exit_code": 0,
+            "stdout": "output of free -h --si\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "free: no Mem: row found"
+          },
+          "numa_topology": {
+            "id": "numa_topology",
+            "description": "NUMA nodes, CPU and memory assignments, and node distances.",
+            "argv": [
+              "numactl",
+              "-H"
+            ],
+            "command": "numactl -H",
+            "exit_code": 0,
+            "stdout": "output of numactl -H\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          },
+          "page_size": {
+            "id": "page_size",
+            "description": "Operating system memory page size in bytes.",
+            "argv": [
+              "getconf",
+              "PAGE_SIZE"
+            ],
+            "command": "getconf PAGE_SIZE",
+            "exit_code": 0,
+            "stdout": "output of getconf PAGE_SIZE\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          },
+          "numa_balancing": {
+            "id": "numa_balancing",
+            "description": "Linux automatic NUMA balancing setting.",
+            "argv": [
+              "sysctl",
+              "-n",
+              "kernel.numa_balancing"
+            ],
+            "command": "sysctl -n kernel.numa_balancing",
+            "exit_code": 0,
+            "stdout": "output of sysctl -n kernel.numa_balancing\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          }
+        }
+      },
+      "os": {
+        "commands": {
+          "dmi": {
+            "id": "dmi",
+            "description": "System, BIOS and board identification from DMI, without serials or UUIDs.",
+            "argv": [
+              "grep",
+              "-s",
+              "-H",
+              ".",
+              "/sys/class/dmi/id/sys_vendor",
+              "/sys/class/dmi/id/product_name",
+              "/sys/class/dmi/id/product_family",
+              "/sys/class/dmi/id/product_version",
+              "/sys/class/dmi/id/bios_vendor",
+              "/sys/class/dmi/id/bios_version",
+              "/sys/class/dmi/id/bios_date",
+              "/sys/class/dmi/id/chassis_type",
+              "/sys/class/dmi/id/board_vendor",
+              "/sys/class/dmi/id/board_name"
+            ],
+            "command": "grep -s -H . /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/product_family /sys/class/dmi/id/product_version /sys/class/dmi/id/bios_vendor /sys/class/dmi/id/bios_version /sys/class/dmi/id/bios_date /sys/class/dmi/id/chassis_type /sys/class/dmi/id/board_vendor /sys/class/dmi/id/board_name",
+            "exit_code": 0,
+            "stdout": "output of grep -s -H . /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/product_family /sys/class/dmi/id/product_version /sys/class/dmi/id/bios_vendor /sys/class/dmi/id/bios_version /sys/class/dmi/id/bios_date /sys/class/dmi/id/chassis_type /sys/class/dmi/id/board_vendor /sys/class/dmi/id/board_name\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "dmi: no DMI fields found"
+          },
+          "hostnamectl": {
+            "id": "hostnamectl",
+            "description": "Host operating system and chassis metadata.",
+            "argv": [
+              "hostnamectl",
+              "--json=pretty"
+            ],
+            "command": "hostnamectl --json=pretty",
+            "exit_code": 0,
+            "stdout": "output of hostnamectl --json=pretty\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "hostnamectl: stdout is not JSON (Expecting value: line 1 column 1 (char 0))"
+          },
+          "lsb_release": {
+            "id": "lsb_release",
+            "description": "Linux distribution release information.",
+            "argv": [
+              "lsb_release",
+              "-a"
+            ],
+            "command": "lsb_release -a",
+            "exit_code": 0,
+            "stdout": "output of lsb_release -a\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "lsb_release: no lsb_release fields found"
+          },
+          "os_release": {
+            "id": "os_release",
+            "description": "Operating system identification from /etc/os-release, or /usr/lib/os-release when it is absent.",
+            "argv": [
+              "sh",
+              "-c",
+              "if [ -e /etc/os-release ]; then cat /etc/os-release; else cat /usr/lib/os-release; fi"
+            ],
+            "command": "sh -c if [ -e /etc/os-release ]; then cat /etc/os-release; else cat /usr/lib/os-release; fi",
+            "exit_code": 0,
+            "stdout": "output of sh -c if [ -e /etc/os-release ]; then cat /etc/os-release; else cat /usr/lib/os-release; fi\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "os_release: no os-release fields found"
+          },
+          "uname": {
+            "id": "uname",
+            "description": "Kernel name, release, version and machine architecture.",
+            "argv": [
+              "uname",
+              "-s",
+              "-r",
+              "-v",
+              "-m"
+            ],
+            "command": "uname -s -r -v -m",
+            "exit_code": 0,
+            "stdout": "output of uname -s -r -v -m\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "uname: expected one uname line, got 2"
+          },
+          "kernel_cmdline": {
+            "id": "kernel_cmdline",
+            "description": "Linux kernel boot arguments.",
+            "argv": [
+              "cat",
+              "/proc/cmdline"
+            ],
+            "command": "cat /proc/cmdline",
+            "exit_code": 0,
+            "stdout": "output of cat /proc/cmdline\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          },
+          "virtualization": {
+            "id": "virtualization",
+            "description": "Detected virtualization technology, or none on bare metal.",
+            "argv": [
+              "sh",
+              "-c",
+              "output=$(systemd-detect-virt); status=$?; if [ -n \"$output\" ]; then printf '%s\\n' \"$output\"; fi; if [ \"$status\" -eq 1 ] && [ \"$output\" = none ]; then exit 0; fi; exit \"$status\""
+            ],
+            "command": "sh -c output=$(systemd-detect-virt); status=$?; if [ -n \"$output\" ]; then printf '%s\\n' \"$output\"; fi; if [ \"$status\" -eq 1 ] && [ \"$output\" = none ]; then exit 0; fi; exit \"$status\"",
+            "exit_code": 0,
+            "stdout": "output of sh -c output=$(systemd-detect-virt); status=$?; if [ -n \"$output\" ]; then printf '%s\\n' \"$output\"; fi; if [ \"$status\" -eq 1 ] && [ \"$output\" = none ]; then exit 0; fi; exit \"$status\"\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          },
+          "smmu_messages": {
+            "id": "smmu_messages",
+            "description": "SMMU, CMDQV, and NVDA200C messages from the kernel log, if readable.",
+            "argv": [
+              "bash",
+              "-c",
+              "set -o pipefail; dmesg | awk 'tolower($0) ~ /smmu|cmdqv|nvda200c/ && tolower($0) !~ /command line:|unknown kernel command line parameters/'"
+            ],
+            "command": "bash -c set -o pipefail; dmesg | awk 'tolower($0) ~ /smmu|cmdqv|nvda200c/ && tolower($0) !~ /command line:|unknown kernel command line parameters/'",
+            "exit_code": 0,
+            "stdout": "output of bash -c set -o pipefail; dmesg | awk 'tolower($0) ~ /smmu|cmdqv|nvda200c/ && tolower($0) !~ /command line:|unknown kernel command line parameters/'\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          }
+        }
+      },
+      "software": {
+        "commands": {
+          "enroot_version": {
+            "id": "enroot_version",
+            "description": "Enroot runtime version.",
+            "argv": [
+              "enroot",
+              "version"
+            ],
+            "command": "enroot version",
+            "exit_code": 0,
+            "stdout": "output of enroot version\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "version: no version string found in 'output of enroot version'"
+          },
+          "sinfo_version": {
+            "id": "sinfo_version",
+            "description": "Slurm sinfo client version.",
+            "argv": [
+              "sinfo",
+              "--version"
+            ],
+            "command": "sinfo --version",
+            "exit_code": 0,
+            "stdout": "slurm 23.02.5\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": {
+              "name": "slurm",
+              "version": "23.02.5",
+              "class_name": "VersionInfo",
+              "class_version": 1
+            },
+            "parse_error": null
+          },
+          "slurm_topology_config": {
+            "id": "slurm_topology_config",
+            "description": "Slurm TopologyPlugin and TopologyParam settings.",
+            "argv": [
+              "bash",
+              "-c",
+              "set -o pipefail; scontrol show config | { grep -Ei '^[[:space:]]*(TopologyPlugin|TopologyParam)[[:space:]]*=' || test \"$?\" -eq 1; }"
+            ],
+            "command": "bash -c set -o pipefail; scontrol show config | { grep -Ei '^[[:space:]]*(TopologyPlugin|TopologyParam)[[:space:]]*=' || test \"$?\" -eq 1; }",
+            "exit_code": 0,
+            "stdout": "output of bash -c set -o pipefail; scontrol show config | { grep -Ei '^[[:space:]]*(TopologyPlugin|TopologyParam)[[:space:]]*=' || test \"$?\" -eq 1; }\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          }
+        }
+      },
+      "storage": {
+        "commands": {
+          "lsblk": {
+            "id": "lsblk",
+            "description": "Block device topology and attributes.",
+            "argv": [
+              "lsblk",
+              "-O",
+              "--json"
+            ],
+            "command": "lsblk -O --json",
+            "exit_code": 0,
+            "stdout": "output of lsblk -O --json\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "lsblk: stdout is not JSON (Expecting value: line 1 column 1 (char 0))"
+          }
+        }
+      }
+    }
+  },
+  "network": {
+    "domains": {
+      "infiniband": {
+        "commands": {
+          "ibstat": {
+            "id": "ibstat",
+            "description": "InfiniBand device and port state.",
+            "argv": [
+              "ibstat"
+            ],
+            "command": "ibstat",
+            "exit_code": 0,
+            "stdout": "output of ibstat\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "ibstat: no ibstat CA found"
+          },
+          "ibstat_list": {
+            "id": "ibstat_list",
+            "description": "List InfiniBand CAs.",
+            "argv": [
+              "ibstat",
+              "-l"
+            ],
+            "command": "ibstat -l",
+            "exit_code": 0,
+            "stdout": "output of ibstat -l\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "ibstat_list: unexpected ibstat -l line 'output of ibstat -l'"
+          },
+          "ibv_devices": {
+            "id": "ibv_devices",
+            "description": "List RDMA devices.",
+            "argv": [
+              "ibv_devices"
+            ],
+            "command": "ibv_devices",
+            "exit_code": 0,
+            "stdout": "output of ibv_devices\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "ibv_devices: no ibv_devices header found"
+          },
+          "ibv_devinfo": {
+            "id": "ibv_devinfo",
+            "description": "RDMA device capabilities and port info.",
+            "argv": [
+              "ibv_devinfo"
+            ],
+            "command": "ibv_devinfo",
+            "exit_code": 0,
+            "stdout": "output of ibv_devinfo\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "ibv_devinfo: no ibv_devinfo device found"
+          },
+          "ibv_devinfo_verbose": {
+            "id": "ibv_devinfo_verbose",
+            "description": "Verbose RDMA device information.",
+            "argv": [
+              "ibv_devinfo",
+              "-v"
+            ],
+            "command": "ibv_devinfo -v",
+            "exit_code": 0,
+            "stdout": "output of ibv_devinfo -v\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "ibv_devinfo: no ibv_devinfo device found"
+          },
+          "rdma_link": {
+            "id": "rdma_link",
+            "description": "RDMA link state.",
+            "argv": [
+              "rdma",
+              "link"
+            ],
+            "command": "rdma link",
+            "exit_code": 0,
+            "stdout": "output of rdma link\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "rdma_link: no rdma link lines found"
+          },
+          "rdma_dev": {
+            "id": "rdma_dev",
+            "description": "RDMA device list.",
+            "argv": [
+              "rdma",
+              "dev"
+            ],
+            "command": "rdma dev",
+            "exit_code": 0,
+            "stdout": "output of rdma dev\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "rdma_dev: no rdma dev lines found"
+          },
+          "rdma_statistic": {
+            "id": "rdma_statistic",
+            "description": "RDMA statistics.",
+            "argv": [
+              "rdma",
+              "statistic"
+            ],
+            "command": "rdma statistic",
+            "exit_code": 0,
+            "stdout": "output of rdma statistic\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "rdma_statistic: no rdma link lines found"
+          }
+        }
+      },
+      "interfaces": {
+        "commands": {
+          "ip": {
+            "id": "ip",
+            "description": "Network interface link state.",
+            "argv": [
+              "ip",
+              "link"
+            ],
+            "command": "ip link",
+            "exit_code": 0,
+            "stdout": "output of ip link\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "ip_link: no ip link interfaces found"
+          },
+          "ethtool": {
+            "id": "ethtool",
+            "description": "Ethernet device details for all interfaces.",
+            "argv": [
+              "bash",
+              "-c",
+              "ls -1 /sys/class/net | xargs -I{} ethtool {}"
+            ],
+            "command": "bash -c ls -1 /sys/class/net | xargs -I{} ethtool {}",
+            "exit_code": 0,
+            "stdout": "output of bash -c ls -1 /sys/class/net | xargs -I{} ethtool {}\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "ethtool: no ethtool settings found"
+          }
+        }
+      }
+    }
+  },
+  "container": {
+    "domains": {
+      "gpu": {
+        "commands": {
+          "container_nvidia_smi": {
+            "id": "container_nvidia_smi",
+            "description": "NVIDIA GPU status and configuration inside the container.",
+            "argv": [
+              "nvidia-smi",
+              "-q"
+            ],
+            "command": "nvidia-smi -q",
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": "",
+            "exception": "[Errno 2] No such file or directory: 'nvidia-smi'",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          }
+        }
+      },
+      "libraries": {
+        "commands": {
+          "container_dpkg_libnccl2": {
+            "id": "container_dpkg_libnccl2",
+            "description": "Installed libnccl2 package metadata inside the container.",
+            "argv": [
+              "dpkg",
+              "-s",
+              "libnccl2"
+            ],
+            "command": "dpkg -s libnccl2",
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "dpkg-query: package 'libnccl2' is not installed\n",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": null
+          }
+        }
+      },
+      "runtime": {
+        "commands": {
+          "container_python3_version": {
+            "id": "container_python3_version",
+            "description": "Python runtime version inside the container.",
+            "argv": [
+              "python3",
+              "--version"
+            ],
+            "command": "python3 --version",
+            "exit_code": 0,
+            "stdout": "output of python3 --version\n\tsecond line\n",
+            "stderr": "",
+            "started_at": "2026-10-31T20:50:03.893253+00:00",
+            "duration_s": 0.0,
+            "timed_out": false,
+            "parsed": null,
+            "parse_error": "version: no version string found in 'output of python3 --version'"
+          }
+        }
+      }
+    }
+  },
+  "env": {
+    "CUDA_VISIBLE_DEVICES": "0,1",
+    "SLURM_JOB_ID": "123456",
+    "SLURM_JOB_TOKEN": "<redacted>"
+  }
+}

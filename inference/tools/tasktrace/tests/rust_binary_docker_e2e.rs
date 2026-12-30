@@ -16,12 +16,15 @@
 //! `TASKTRACE_LEGACY_PYTHON` is forced to a nonexistent executable as a negative
 //! canary: the native public path must never try to start it.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn binary() -> &'static str {
@@ -137,6 +140,57 @@ fn scoped_profile_containers(output_dir: &Path) -> Vec<String> {
         }
     }
     matched
+}
+
+fn labelled_containers(label: &str, status: Option<&str>) -> Vec<String> {
+    let mut command = Command::new("docker");
+    command
+        .arg("ps")
+        .arg("--all")
+        .arg("--quiet")
+        .arg("--filter")
+        .arg(format!("label=tasktrace.pause-on-launch={label}"));
+    if let Some(status) = status {
+        command.arg("--filter").arg(format!("status={status}"));
+    }
+    let listed = command_output(&mut command, "list labelled profiler containers");
+    assert_success(&listed, "Docker labelled-container listing");
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// User plus system CPU ticks a process has used, from `/proc/PID/stat`.
+fn cpu_ticks(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("read profiler CPU time");
+    let (_, fields) = stat.rsplit_once(')').expect("stat names the command");
+    // The split starts at field 3, so utime and stime (fields 14 and 15) are 11 and 12.
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    fields[11].parse::<u64>().expect("utime") + fields[12].parse::<u64>().expect("stime")
+}
+
+/// Profiles still running when the test ends: SIGTERM lets each one remove its
+/// paused container, so a failed assertion leaves nothing behind.
+struct RunningProfiles(Vec<Child>);
+
+impl RunningProfiles {
+    fn cpu_ticks(&self) -> Vec<u64> {
+        self.0.iter().map(|child| cpu_ticks(child.id())).collect()
+    }
+}
+
+impl Drop for RunningProfiles {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            if matches!(child.try_wait(), Ok(None)) {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 #[test]
@@ -522,5 +576,616 @@ fn rust_atif_controller_runs_inside_measured_container_and_cleans_up() {
     assert!(
         scoped_profile_containers(&output_dir).is_empty(),
         "native Rust ATIF controller left its disposable container behind"
+    );
+}
+
+#[test]
+#[ignore = "requires Docker, cgroup v2, and runner-owned logical CPUs"]
+fn paused_profiles_idle_while_held_and_start_together() {
+    let image = env::var("TASKTRACE_RUST_DOCKER_TEST_IMAGE")
+        .expect("set TASKTRACE_RUST_DOCKER_TEST_IMAGE to a preloaded immutable image");
+    assert!(
+        immutable_digest(&image),
+        "TASKTRACE_RUST_DOCKER_TEST_IMAGE must be repo@sha256:<64 lowercase hex> or a local image ID"
+    );
+    let cpuset = env::var("TASKTRACE_RUST_DOCKER_CPUSET")
+        .expect("set TASKTRACE_RUST_DOCKER_CPUSET to runner-owned logical CPUs");
+    let temp = TempDir::new().expect("create temporary pause Docker E2E root");
+    let label = format!("tasktrace-pause-e2e-{}", std::process::id());
+    let output_dirs: Vec<PathBuf> = (1..=3)
+        .map(|index| temp.path().join(format!("paused-{index}")))
+        .collect();
+    let log = |index: usize| {
+        fs::read_to_string(output_dirs[index].with_extension("log")).unwrap_or_default()
+    };
+    // The guard exists before the first start, so a later failed start still
+    // stops the profiles already running.
+    let mut profiles = RunningProfiles(Vec::new());
+    for output_dir in &output_dirs {
+        let log_file =
+            File::create(output_dir.with_extension("log")).expect("create paused profile log");
+        profiles.0.push(
+            Command::new(binary())
+                .arg("profile")
+                .arg("atif")
+                .arg(representative_atif_fixture())
+                .arg("--image")
+                .arg(&image)
+                .arg("--cpuset-cpus")
+                .arg(&cpuset)
+                .arg("--controller-runtime")
+                .arg("rust-host-mount")
+                .arg("--pacing")
+                .arg("unpaced")
+                .arg("--network-policy")
+                .arg("no-network")
+                .arg("--workdir")
+                .arg("/tmp")
+                .arg("--patch-root")
+                .arg("/tmp")
+                .arg("--strace-mode")
+                .arg("none")
+                .arg("--profile-set")
+                .arg("cpu-average")
+                .arg("--pause-on-launch")
+                .arg(&label)
+                .arg("--output-dir")
+                .arg(output_dir)
+                .env(
+                    "TASKTRACE_LEGACY_PYTHON",
+                    temp.path().join("python-fallback-must-not-run"),
+                )
+                .stdout(log_file.try_clone().expect("share paused profile log"))
+                .stderr(log_file)
+                .spawn()
+                .expect("start a paused ATIF profile"),
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let paused = loop {
+        let paused = labelled_containers(&label, Some("paused"));
+        if paused.len() == profiles.0.len() {
+            break paused;
+        }
+        for (index, child) in profiles.0.iter_mut().enumerate() {
+            assert!(
+                child.try_wait().expect("poll a paused profile").is_none(),
+                "profile {index} exited before pausing:\n{}",
+                log(index)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {} profiles paused",
+            paused.len(),
+            profiles.0.len()
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+
+    // Each held profile waits in poll() for the thaw; it must not spin meanwhile.
+    let held = Duration::from_secs(2);
+    let before = profiles.cpu_ticks();
+    let holding = Instant::now();
+    thread::sleep(held);
+    let after = profiles.cpu_ticks();
+    let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    for (index, (before, after)) in before.iter().zip(&after).enumerate() {
+        let busy = (after - before) as f64 / ticks_per_sec / holding.elapsed().as_secs_f64();
+        assert!(
+            busy < 0.25,
+            "held profile {index} used {:.0}% of a CPU",
+            busy * 100.0
+        );
+    }
+
+    let unpaused = command_output(
+        Command::new("docker").arg("unpause").args(&paused),
+        "unpause the held profiles",
+    );
+    assert_success(&unpaused, "Docker unpause");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    for (index, child) in profiles.0.iter_mut().enumerate() {
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll a released profile") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "released profile {index} did not finish:\n{}",
+                log(index)
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            status.success(),
+            "released profile {index} failed with {status:?}:\n{}",
+            log(index)
+        );
+    }
+
+    let mut seen_ns = Vec::new();
+    for output_dir in &output_dirs {
+        let report: Value = serde_json::from_slice(
+            &fs::read(output_dir.join("pipeline_report.json"))
+                .expect("read paused ATIF pipeline report"),
+        )
+        .expect("parse paused ATIF pipeline report JSON");
+        assert_eq!(report["status"].as_str(), Some("valid"));
+        let pause = &report["launch_pause"];
+        assert_eq!(pause["label"].as_str(), Some(label.as_str()));
+        assert!(pause["held_sec"].as_f64().unwrap_or_default() >= held.as_secs_f64());
+        let unpaused_ns = pause["unpaused_ns"].as_u64().expect("unpause time");
+        assert!(
+            report["container_cpu"]["window_start_ns"]
+                .as_u64()
+                .expect("measured window start")
+                >= unpaused_ns,
+            "the measured window opened before the unpause"
+        );
+        seen_ns.push(unpaused_ns);
+    }
+    // One docker unpause thaws the containers within about a millisecond, and each
+    // profile wakes on the thaw itself; a 10 ms poll spreads them up to 10 ms.
+    let spread_ms = (seen_ns.iter().max().unwrap() - seen_ns.iter().min().unwrap()) as f64 / 1e6;
+    assert!(
+        spread_ms < 5.0,
+        "profiles saw one docker unpause {spread_ms:.2} ms apart"
+    );
+    assert!(
+        labelled_containers(&label, None).is_empty(),
+        "paused profiles left containers behind"
+    );
+}
+
+/// Write an ATIF trajectory of `commands`, one Codex `exec_command` per step,
+/// each recorded as exiting 0.
+fn write_steps_trajectory(path: &Path, commands: &[&str]) {
+    let steps: Vec<Value> = commands
+        .iter()
+        .enumerate()
+        .map(|(index, command)| {
+            json!({
+                "step_id": index + 1,
+                "timestamp": format!("2026-05-24T01:00:0{index}+00:00"),
+                "tool_calls": [{
+                    "tool_call_id": format!("c{index}"),
+                    "function_name": "exec_command",
+                    "arguments": {"cmd": command},
+                }],
+                "observation": {"content": "Process exited with code 0"},
+            })
+        })
+        .collect();
+    let trajectory = json!({
+        "schema_version": "ATIF-v1.5",
+        "session_id": "checkpoint-e2e",
+        "agent": {"name": "codex"},
+        "steps": steps,
+    });
+    fs::write(path, trajectory.to_string()).expect("write ATIF trajectory");
+}
+
+/// Run this as a non-root user that can reach Docker, with an image whose
+/// default user is root, to cover the container-runtime signal path; as root
+/// it covers the host `kill()` path.
+#[test]
+#[ignore = "requires Docker, cgroup v2, and runner-owned logical CPUs"]
+fn rust_atif_profile_stops_leftover_processes_the_runner_does_not_own() {
+    let image = env::var("TASKTRACE_RUST_DOCKER_TEST_IMAGE")
+        .expect("set TASKTRACE_RUST_DOCKER_TEST_IMAGE to a preloaded immutable image");
+    assert!(
+        immutable_digest(&image),
+        "TASKTRACE_RUST_DOCKER_TEST_IMAGE must be repo@sha256:<64 lowercase hex> or a local image ID"
+    );
+    let cpuset = env::var("TASKTRACE_RUST_DOCKER_CPUSET")
+        .expect("set TASKTRACE_RUST_DOCKER_CPUSET to runner-owned logical CPUs");
+    let user = command_output(
+        Command::new("docker")
+            .args(["image", "inspect", "--format", "{{.Config.User}}"])
+            .arg(&image),
+        "inspect the image's default user",
+    );
+    assert_success(&user, "image user inspection");
+    let through_runtime_expected = unsafe { libc::geteuid() } != 0
+        && matches!(
+            String::from_utf8_lossy(&user.stdout).trim(),
+            "" | "0" | "root" | "0:0" | "root:root"
+        );
+    let temp = TempDir::new().expect("create temporary leftover-process E2E root");
+    // Kept apart from the output directory, which may not share a bind mount.
+    let trajectory = temp.path().join("input/trajectory.json");
+    fs::create_dir(temp.path().join("input")).expect("create input directory");
+    // The second leftover ignores SIGTERM, so only SIGKILL stops it.
+    write_steps_trajectory(
+        &trajectory,
+        &[
+            "setsid sleep 4761 </dev/null >/dev/null 2>&1 &",
+            "setsid sh -c 'trap \"\" TERM; exec sleep 4762' </dev/null >/dev/null 2>&1 &",
+        ],
+    );
+    let output_dir = temp.path().join("profile");
+    let result = command_output(
+        Command::new("timeout")
+            .args(["--signal=TERM", "--kill-after=5s", "120s", binary()])
+            .args(["profile", "atif"])
+            .arg(&trajectory)
+            .args(["--image", &image, "--cpuset-cpus", &cpuset])
+            .args(["--pacing", "unpaced", "--network-policy", "no-network"])
+            .args(["--workdir", "/tmp", "--profile-set", "cpu-average"])
+            .arg("--output-dir")
+            .arg(&output_dir)
+            .env(
+                "TASKTRACE_LEGACY_PYTHON",
+                temp.path().join("python-fallback-must-not-run"),
+            ),
+        "profile an ATIF trajectory that leaves processes running",
+    );
+    assert_success(&result, "ATIF profile with leftover processes");
+
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(output_dir.join(name)).expect("read report"))
+            .expect("parse report")
+    };
+    let status = read("pipeline_report.json")["status"].clone();
+    assert_eq!(status, "valid");
+    let evidence = read("evidence_bundle.json");
+    let runtime = &evidence["extensions"]["runtime_report"];
+    let pid_of = |command: &str| {
+        runtime["descendant_processes_at_finish_gate"]
+            .as_array()
+            .expect("finish-gate process list")
+            .iter()
+            .find(|process| process["cmdline"].as_str() == Some(command))
+            .and_then(|process| process["pid"].as_u64())
+            .unwrap_or_else(|| panic!("{command} was not running at the finish gate: {runtime}"))
+    };
+    let (exits_on_term, ignores_term) = (pid_of("sleep 4761"), pid_of("sleep 4762"));
+    let pids = |value: &Value| -> Vec<u64> {
+        value
+            .as_array()
+            .expect("PID list")
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+    let signaled = &runtime["descendants_signaled_at_finish"];
+    let sigterm = pids(&signaled["sigterm"]);
+    assert!(
+        sigterm.contains(&exits_on_term) && sigterm.contains(&ignores_term),
+        "{runtime}"
+    );
+    assert_eq!(pids(&signaled["sigkill"]), [ignores_term], "{runtime}");
+    assert!(
+        pids(&runtime["remaining_descendant_pids_at_finish_gate"]).is_empty(),
+        "{runtime}"
+    );
+    if through_runtime_expected {
+        let through_runtime = &signaled["through_container_runtime"];
+        let sigkill = pids(&through_runtime["sigkill"]);
+        assert_eq!(pids(&through_runtime["sigterm"]), sigterm, "{runtime}");
+        assert_eq!(sigkill, [ignores_term], "{runtime}");
+    }
+    assert!(
+        scoped_profile_containers(&output_dir).is_empty(),
+        "the profile left its container behind"
+    );
+}
+
+#[test]
+#[ignore = "requires Docker, cgroup v2, and runner-owned logical CPUs"]
+fn rust_atif_checkpoint_resumes_from_the_saved_files_without_the_env_values() {
+    let image = env::var("TASKTRACE_RUST_DOCKER_TEST_IMAGE")
+        .expect("set TASKTRACE_RUST_DOCKER_TEST_IMAGE to a preloaded immutable image");
+    assert!(
+        immutable_digest(&image),
+        "TASKTRACE_RUST_DOCKER_TEST_IMAGE must be repo@sha256:<64 lowercase hex> or a local image ID"
+    );
+    let cpuset = env::var("TASKTRACE_RUST_DOCKER_CPUSET")
+        .expect("set TASKTRACE_RUST_DOCKER_CPUSET to runner-owned logical CPUs");
+    let temp = TempDir::new().expect("create temporary checkpoint E2E root");
+    // The profile mounts the trajectory's directory, so keep it apart from
+    // the output directories.
+    let trajectory = temp.path().join("input/trajectory.json");
+    fs::create_dir(temp.path().join("input")).expect("create input directory");
+    // Step 3 passes only if the resumed profile starts from step 1's file, and
+    // step 2 only if it passes the `--env` value again.
+    write_steps_trajectory(
+        &trajectory,
+        &[
+            "printf a > log.txt",
+            "test \"$TASKTRACE_E2E_SECRET\" = checkpoint-secret && printf b >> log.txt",
+            "test \"$(cat log.txt)\" = ab",
+        ],
+    );
+    let checkpoint = temp.path().join("checkpoint");
+    let profile = |output: &Path, extra: &[&OsStr]| {
+        command_output(
+            Command::new("timeout")
+                .arg("--signal=TERM")
+                .arg("--kill-after=5s")
+                .arg("120s")
+                .arg(binary())
+                .arg("profile")
+                .arg("atif")
+                .arg(&trajectory)
+                .arg("--cpuset-cpus")
+                .arg(&cpuset)
+                .arg("--pacing")
+                .arg("unpaced")
+                .arg("--network-policy")
+                .arg("no-network")
+                .arg("--workdir")
+                .arg("/tmp")
+                .arg("--env")
+                .arg("TASKTRACE_E2E_SECRET=checkpoint-secret")
+                .args(extra)
+                .arg("--output-dir")
+                .arg(output)
+                .env(
+                    "TASKTRACE_LEGACY_PYTHON",
+                    temp.path().join("python-fallback-must-not-run"),
+                ),
+            "run an ATIF checkpoint profile",
+        )
+    };
+
+    let save_dir = temp.path().join("save");
+    let saved = profile(
+        &save_dir,
+        &[
+            OsStr::new("--image"),
+            OsStr::new(&image),
+            OsStr::new("--through-step"),
+            OsStr::new("1"),
+            OsStr::new("--save-checkpoint"),
+            checkpoint.as_os_str(),
+        ],
+    );
+    assert_success(&saved, "ATIF checkpoint save");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(checkpoint.join("checkpoint.json")).expect("read checkpoint manifest"),
+    )
+    .expect("parse checkpoint manifest");
+    assert_eq!(manifest["valid"].as_bool(), Some(true), "{manifest}");
+    let tag = manifest["saved_image"]["tag"]
+        .as_str()
+        .expect("checkpoint manifest names the saved image")
+        .to_owned();
+    assert!(tag.starts_with("tasktrace-checkpoint:checkpoint-"), "{tag}");
+    assert!(
+        scoped_profile_containers(&save_dir).is_empty(),
+        "the save run left its container behind"
+    );
+    let config = command_output(
+        Command::new("docker")
+            .args(["image", "inspect", "--format", "{{json .Config}}"])
+            .arg(&tag),
+        "inspect the checkpoint image",
+    );
+    assert_success(&config, "checkpoint image inspection");
+    let config = String::from_utf8_lossy(&config.stdout);
+    assert!(config.contains("\"TASKTRACE_E2E_SECRET=\""), "{config}");
+    assert!(!config.contains("checkpoint-secret"), "{config}");
+    assert!(
+        config.contains("\"tasktrace.pause-on-launch\":\"\""),
+        "{config}"
+    );
+
+    let resume_dir = temp.path().join("resume");
+    let resumed = profile(
+        &resume_dir,
+        &[OsStr::new("--checkpoint"), checkpoint.as_os_str()],
+    );
+    let removed = command_output(
+        Command::new("docker").args(["image", "rm"]).arg(&tag),
+        "remove the checkpoint image",
+    );
+    assert_success(&resumed, "ATIF profile resumed from the checkpoint");
+    assert_success(&removed, "checkpoint image removal");
+    let report: Value = serde_json::from_slice(
+        &fs::read(resume_dir.join("pipeline_report.json")).expect("read resumed pipeline report"),
+    )
+    .expect("parse resumed pipeline report");
+    assert_eq!(report["status"].as_str(), Some("valid"), "{report}");
+    assert_eq!(report["step_range"]["from_step"].as_u64(), Some(2));
+    assert!(report["step_range"]["prefix"]["checkpoint"].is_string());
+    assert_eq!(
+        report["replay_summary"]["tool_actions_replayed"].as_u64(),
+        Some(2)
+    );
+    assert_eq!(
+        report["replay_summary"]["source_outcome_mismatch_count"].as_u64(),
+        Some(0)
+    );
+    assert!(
+        scoped_profile_containers(&resume_dir).is_empty(),
+        "the resumed profile left its container behind"
+    );
+}
+
+/// Opt-in privileged gate for AgentScry process accounting. It runs only when
+/// `TASKTRACE_AGENTSCRY_DIR` is set, so the Docker gate above still passes
+/// with its image and cpuset alone. Besides those, it needs BCC and BTF on the
+/// Docker host, permission to run privileged containers, and:
+///
+/// ```text
+/// TASKTRACE_AGENTSCRY_DIR=<absolute directory holding agentscry.py and asidentity.py>
+/// TASKTRACE_AGENTSCRY_IMAGE=<trusted image containing /usr/sbin/chroot>
+/// ```
+#[test]
+#[ignore = "requires Docker, host BCC and BTF, privileged containers, and a reviewed AgentScry"]
+fn agentscry_accounts_every_replay_process_and_assigns_it_to_its_action() {
+    let Ok(agentscry_dir) = env::var("TASKTRACE_AGENTSCRY_DIR") else {
+        eprintln!("skipping: TASKTRACE_AGENTSCRY_DIR is not set");
+        return;
+    };
+    let image = env::var("TASKTRACE_RUST_DOCKER_TEST_IMAGE")
+        .expect("set TASKTRACE_RUST_DOCKER_TEST_IMAGE to a preloaded image with Bash");
+    let cpuset = env::var("TASKTRACE_RUST_DOCKER_CPUSET")
+        .expect("set TASKTRACE_RUST_DOCKER_CPUSET to runner-owned logical CPUs");
+    let agentscry_image =
+        env::var("TASKTRACE_AGENTSCRY_IMAGE").expect("set TASKTRACE_AGENTSCRY_IMAGE");
+    let temp = TempDir::new().expect("create temporary AgentScry E2E root");
+    // The profile refuses a trajectory mount that overlaps its output.
+    let trajectory = temp.path().join("trajectory/trajectory.json");
+    fs::create_dir_all(trajectory.parent().unwrap()).unwrap();
+    fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("offline_replayer/tests/fixtures/representative_atif")
+            .join("claude-code__fixture/agent/trajectory.json"),
+        &trajectory,
+    )
+    .expect("copy the Claude Code ATIF fixture");
+    let output_dir = temp.path().join("profile");
+
+    let result = command_output(
+        Command::new("timeout")
+            .arg("--signal=TERM")
+            .arg("--kill-after=5s")
+            .arg("300s")
+            .arg(binary())
+            .arg("profile")
+            .arg("atif")
+            .arg(&trajectory)
+            .arg("--image")
+            .arg(&image)
+            .arg("--cpuset-cpus")
+            .arg(&cpuset)
+            .arg("--controller-runtime")
+            .arg("rust-host-mount")
+            .arg("--pacing")
+            .arg("unpaced")
+            .arg("--network-policy")
+            .arg("no-network")
+            .arg("--workdir")
+            .arg("/tmp")
+            .arg("--strace-mode")
+            .arg("none")
+            .arg("--agentscry-dir")
+            .arg(&agentscry_dir)
+            .arg("--agentscry-image")
+            .arg(&agentscry_image)
+            .arg("--output-dir")
+            .arg(&output_dir),
+        "run an ATIF profile with AgentScry process accounting",
+    );
+    assert_success(&result, "ATIF profile with AgentScry");
+
+    let read = |path: &Path| -> Value {
+        serde_json::from_slice(
+            &fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+        )
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+    };
+    let report = read(&output_dir.join("pipeline_report.json"));
+    assert_eq!(report["status"].as_str(), Some("valid"));
+    let accounting = &report["process_accounting"];
+    assert_eq!(accounting["status"].as_str(), Some("valid"), "{accounting}");
+    assert_eq!(accounting["capture"]["lost_events"].as_u64(), Some(0));
+    let collector = &accounting["collector"];
+    assert_eq!(collector["exit_code"].as_i64(), Some(0));
+    // The sidecar ran the run's own copies of the scripts, by image ID, and
+    // is gone; the host read the container's clock with no offset.
+    assert!(
+        collector["image_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("sha256:")),
+        "{collector}"
+    );
+    let copies = output_dir.join("container_profile/process_accounting/collector");
+    for (name, digest) in collector["scripts"].as_object().expect("script digests") {
+        assert_eq!(
+            Some(file_sha256(&copies.join(name)).as_str()),
+            digest.as_str()
+        );
+    }
+    assert!(
+        collector["arguments"][2]
+            .as_str()
+            .is_some_and(|script| script.ends_with("process_accounting/collector/agentscry.py")),
+        "{collector}"
+    );
+    assert_eq!(
+        collector["attribution_root_clock"]["time_namespace_monotonic_offset_ns"].as_i64(),
+        Some(0),
+        "{collector}"
+    );
+    let leftover = command_output(
+        Command::new("docker")
+            .args(["ps", "--all", "--quiet", "--filter"])
+            .arg(format!(
+                "label=tasktrace.agentscry-sidecar={}",
+                collector["attribution_root_host_pid"]
+            )),
+        "list AgentScry sidecars",
+    );
+    assert_success(&leftover, "Docker sidecar listing");
+    assert!(
+        leftover.stdout.is_empty(),
+        "the AgentScry sidecar was left behind"
+    );
+    let attribution = &accounting["action_attribution"];
+    assert_eq!(attribution["valid"].as_bool(), Some(true), "{attribution}");
+    for descriptor in accounting["files"]
+        .as_object()
+        .expect("process accounting lists its files")
+        .values()
+        .chain([attribution])
+    {
+        let path = output_dir.join(descriptor["path"].as_str().unwrap());
+        assert_eq!(
+            Some(file_sha256(&path).as_str()),
+            descriptor["sha256"].as_str()
+        );
+    }
+
+    let processes = read(&output_dir.join("container_profile/process_accounting/processes.json"));
+    let actions = read(&output_dir.join(attribution["path"].as_str().unwrap()));
+    let rows = processes["processes"].as_array().unwrap();
+    let row = |id: &Value| rows.iter().find(|row| &row["process_id"] == id).unwrap();
+    // The kernel's process name survives even when AgentScry's argv read fails.
+    let controller = row(&actions["controller_process_id"]);
+    assert!(
+        controller["execs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|exec| exec["comm"].as_str() == Some("tasktrace")),
+        "{controller}"
+    );
+    let replayed = actions["actions"].as_array().unwrap();
+    assert_eq!(replayed.len(), 6);
+    for action in replayed {
+        if action["tool"].as_str() == Some("exec_command") {
+            assert!(!action["root_process_ids"].as_array().unwrap().is_empty());
+            assert_eq!(action["processes_without_exit"].as_u64(), Some(0));
+            for id in action["process_ids"].as_array().unwrap() {
+                let exit = &row(id)["exit"];
+                assert_eq!(exit["exit_code"].as_u64(), Some(0), "{exit}");
+                assert!(exit["accounting"]["user"].is_number(), "{exit}");
+            }
+        } else {
+            // Claude Code's file tools run inside the controller.
+            assert_eq!(action["process_count"].as_u64(), Some(0), "{action}");
+        }
+    }
+
+    let sidecars = command_output(
+        Command::new("docker").args([
+            "ps",
+            "--all",
+            "--quiet",
+            "--filter",
+            "name=tasktrace-agentscry-",
+        ]),
+        "list AgentScry sidecars",
+    );
+    assert_success(&sidecars, "AgentScry sidecar listing");
+    assert!(
+        sidecars.stdout.is_empty(),
+        "AgentScry sidecar left behind: {}",
+        String::from_utf8_lossy(&sidecars.stdout)
     );
 }

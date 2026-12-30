@@ -95,6 +95,7 @@ llmb-run submit -w inference_tasktrace_capture_replay -s nemotron-3-ultra_minisw
 - `profile/pipeline_report.json`: image identity, runtime, replay outcome.
 - `profile/replay/replay_report.json`: per-action status, return codes, live and replay wall times, `outcome_matches_source`.
 - `secret_scan.json`: files scanned for the API key's value and for the `nvapi-` key pattern, and any redactions made.
+- `llmb_launch.json`: the LLMB commit the launch ran (for an install made without `-d`, the commit its copy of the repository was made from) and the recipe folder's digest.
 - `slurm-<jobid>.out`: job log.
 
 ## Viewing results

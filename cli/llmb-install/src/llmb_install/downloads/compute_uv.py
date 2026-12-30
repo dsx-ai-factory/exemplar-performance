@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from llmb_install.constants import UV_BASE_URL, UV_GNU_TARGETS
+from llmb_install.constants import MIN_PYTHON_VERSION, UV_BASE_URL, UV_GNU_TARGETS
 from llmb_install.environment.detector import normalize_architecture
 from llmb_install.utils.download import download_file
 from llmb_install.utils.logging import get_logger
@@ -55,12 +55,39 @@ def setup_compute_uv_binaries(install_path: str, compute_arch: str) -> None:
 
     bin_root = Path(install_path) / "bin"
 
-    print("\nConfiguring per-architecture uv binaries.")
-    print("-----------------------------------------")
+    heading = "Configuring per-architecture uv and managed Python."
+    print(f"\n{heading}\n{'-' * len(heading)}")
     print(f"uv version: {version}")
 
     for arch in arch_list:
         _ensure_uv_for_arch(install_path, bin_root, arch, host_arch, version, active_uv)
+
+
+def setup_compute_managed_python(install_path: str, compute_arch: str) -> None:
+    """Install managed Python for the login and compute architectures."""
+    no_managed = os.environ.get("UV_NO_MANAGED_PYTHON", "").lower() in ("1", "true", "yes", "on")
+    if no_managed or os.environ.get("UV_PYTHON_PREFERENCE") in ("system", "only-system"):
+        print("Skipping managed Python -- system Python requested")
+        return
+
+    host_arch = normalize_architecture(platform.machine())
+    compute_arch = normalize_architecture(compute_arch)
+    install_root = Path(install_path).absolute()
+    arches = dict.fromkeys((host_arch, compute_arch))
+    requests = [f"cpython-{MIN_PYTHON_VERSION}-linux-{arch}-gnu" for arch in arches]
+    uv = install_root / "bin" / host_arch / "uv"
+    print(f"Installing managed Python {MIN_PYTHON_VERSION} for {', '.join(arches)}...", flush=True)
+    try:
+        subprocess.run(
+            [str(uv), "python", "install", "--no-bin", *requests],
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(
+            f"Could not install managed Python ({', '.join(requests)}). "
+            "Allow uv Python downloads or install the requested interpreters in uv's Python directory "
+            "before re-running llmb-install."
+        ) from exc
 
 
 def _detect_active_uv() -> ActiveUv:

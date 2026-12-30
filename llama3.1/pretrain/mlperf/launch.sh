@@ -13,11 +13,13 @@ export WORKLOAD_TYPE=pretrain
 export WORKLOAD=llama3.1_mlperf
 export MODEL_FAMILY=llama
 export MODEL_RECIPE=llama31_8b
-export FW_VERSION=26.08.01
+export FW_VERSION=26.10.01
 export IMAGE=${RUN_CONF_IMAGE:-$LLMB_INSTALL/images/nvidia+nemo+$FW_VERSION.sqsh}
 
 export OPENBLAS_NUM_THREADS=1 # Required for login nodes with tight memory restrictions. Do not remove.
+export LLMB_WORKLOAD=${LLMB_WORKLOAD:-$LLMB_INSTALL/workloads/${WORKLOAD_TYPE}_${WORKLOAD}}
 export NEMORUN_HOME=$LLMB_WORKLOAD
+export LLMB_RECIPE_ROOT=${LLMB_RECIPE_ROOT:-$PWD}
 
 CLUSTER_TYPE=${CLUSTER_TYPE:-slurm}
 DTYPE=${DTYPE:-nvfp4}
@@ -67,10 +69,6 @@ if [[ -n ${RUN_CONF_MOUNTS:-""} ]]; then
     CONTAINER_MOUNTS+="${RUN_CONF_MOUNTS}"
 fi
 
-if [[ -n ${CONTAINER_MOUNTS} ]]; then
-    CONFIG_OVERRIDES+=" --custom_mounts=$CONTAINER_MOUNTS "
-fi
-
 TIME_LIMIT=${TIME_LIMIT:-"00:30:00"}
 MAX_STEPS=${MAX_STEPS:-1000}
 CPU_PER_TASK_PINNING=${CPU_PER_TASK_PINNING:-0}
@@ -102,11 +100,6 @@ if [[ -n ${MBS-} ]]; then
 fi
 if [[ -n ${GBS-} ]]; then
     CONFIG_OVERRIDES+=" -gb $GBS "
-fi
-
-if [[ $CLUSTER_TYPE != "slurm" ]]; then
-    echo "Only SLURM is supported for this workload"
-    exit 1
 fi
 
 CONFIG_OVERRIDES+=" --max_steps=$MAX_STEPS "
@@ -186,6 +179,64 @@ else
     GPUS_PER_NODE=8
 fi
 
+if [[ $CLUSTER_TYPE == "kubernetes" ]] && [[ $MLPERF_DATA == "c4" ]]; then
+    echo "MLPERF_DATA=c4 is only supported on Slurm; Kubernetes runs use mock data." >&2
+    exit 1
+fi
+
+# MLPERF_DATA=c4: same mmap C4 blend as optimized llama31_8b (shard 6 + val).
+# C4_ROOT is the preproc directory (DATADIR/8b in optimized).
+if [[ $MLPERF_DATA == "c4" ]]; then
+    C4_ROOT=${C4_ROOT:-$LLMB_INSTALL/datasets/c4}
+    C4_ROOT=${C4_ROOT%/}
+    if [[ ! -f $C4_ROOT/c4-train.en_6_text_document.bin || ! -f $C4_ROOT/c4-validation-91205-samples.en_text_document.bin ]]; then
+        echo "C4 mmap files not found in $C4_ROOT." >&2
+        echo "Run ./download_dataset.sh first, or set C4_ROOT to a preprocessed C4 directory (see README.md 'Prepare Dataset')." >&2
+        exit 1
+    fi
+    C4_TOKENIZER=${C4_TOKENIZER:-$C4_ROOT/tokenizer}
+    if [[ ! -d $C4_TOKENIZER ]]; then
+        echo "C4 tokenizer not found at $C4_TOKENIZER." >&2
+        echo "Run ./download_dataset.sh first, or set C4_TOKENIZER to the llama-3.1-8b tokenizer directory." >&2
+        exit 1
+    fi
+    C4_INDEX_MAPPING_DIR=${C4_INDEX_MAPPING_DIR:-$LLMB_INSTALL/.cache/c4_index_mapping}
+    mkdir -p "$C4_INDEX_MAPPING_DIR"
+    CONFIG_OVERRIDES+=" --data c4 --c4_root $C4_ROOT --c4_train_shards 6 --index_mapping_dir $C4_INDEX_MAPPING_DIR "
+    CONFIG_OVERRIDES+=" --tokenizer_type HuggingFaceTokenizer --tokenizer_model $C4_TOKENIZER "
+    CONTAINER_MOUNTS+=",$C4_ROOT,$C4_INDEX_MAPPING_DIR"
+    if [[ $C4_TOKENIZER != "$C4_ROOT" && $C4_TOKENIZER != "$C4_ROOT/"* ]]; then
+        CONTAINER_MOUNTS+=",$C4_TOKENIZER"
+    fi
+elif [[ $MLPERF_DATA != "mock" ]]; then
+    echo "MLPERF_DATA must be mock or c4 (got: $MLPERF_DATA)" >&2
+    exit 1
+fi
+
+if [[ -n ${CONTAINER_MOUNTS} ]]; then
+    CONFIG_OVERRIDES+=" --custom_mounts=$CONTAINER_MOUNTS"
+fi
+
+# Build executor-specific arguments: nvcre flags for kubernetes, slurm flags otherwise.
+EXECUTOR_ARGS=()
+if [[ $CLUSTER_TYPE == "kubernetes" ]]; then
+    EXECUTOR_ARGS=(--nvcre_namespace "${NVCRE_NAMESPACE:?NVCRE_NAMESPACE required for kubernetes}")
+    [[ -n ${NVCRE_IMAGE_PULL_SECRET:-} ]] && EXECUTOR_ARGS+=(--nvcre_image_pull_secret "$NVCRE_IMAGE_PULL_SECRET")
+    [[ -n ${NVCRE_WORKDIR_PVC:-} ]] && EXECUTOR_ARGS+=(--nvcre_workdir_pvc "$NVCRE_WORKDIR_PVC")
+    [[ -n ${NVCRE_NODE_SELECTOR_JSON:-} ]] && EXECUTOR_ARGS+=(--nvcre_node_selector_json "$NVCRE_NODE_SELECTOR_JSON")
+    EXECUTOR_ARGS+=(--nvcre_timeout_per_job "${NVCRE_TIMEOUT_PER_JOB:-12h}")
+    [[ -n ${NVCRE_GANG_SCHEDULER_NAME:-} ]] && EXECUTOR_ARGS+=(--nvcre_gang_scheduler_name "$NVCRE_GANG_SCHEDULER_NAME")
+    # Run this checkout's Megatron-Bridge commit in the pods instead of the image's copy.
+    EXECUTOR_ARGS+=(--nvcre_use_mbridge_commit --packager none)
+    [[ -n ${NVCRE_HF_TOKEN_SECRET_NAME:-} ]] && EXECUTOR_ARGS+=(--nvcre_hf_token_secret_name "$NVCRE_HF_TOKEN_SECRET_NAME" --nvcre_hf_token_secret_key "${NVCRE_HF_TOKEN_SECRET_KEY:-token}")
+elif [[ $CLUSTER_TYPE == "slurm" ]]; then
+    read -ra SLURM_ARG_WORDS <<< "$SLURM_ARGS"
+    EXECUTOR_ARGS=(--account "$SBATCH_ACCOUNT" --partition "$SBATCH_PARTITION" --time_limit "$TIME_LIMIT" ${SLURM_ARG_WORDS[@]+"${SLURM_ARG_WORDS[@]}"})
+else
+    echo "Unsupported CLUSTER_TYPE=${CLUSTER_TYPE}. Aborting"
+    exit 1
+fi
+
 # run command
 pushd $LLMB_WORKLOAD/Megatron-Bridge
 
@@ -200,10 +251,7 @@ python scripts/performance/setup_experiment.py \
     --enable_vboost $ENABLE_VBOOST \
     --offline \
     $CONFIG_OVERRIDES \
-    --account $SBATCH_ACCOUNT \
-    --partition $SBATCH_PARTITION \
     --log_dir $NEMORUN_HOME \
-    --time_limit $TIME_LIMIT \
-    $SLURM_ARGS \
+    "${EXECUTOR_ARGS[@]}" \
     ${LLMB_MBRIDGE_EXTRA_ARGS:-}
 popd
